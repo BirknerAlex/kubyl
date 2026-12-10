@@ -20,7 +20,10 @@ use kubyl_flux_core::ownership;
 use kubyl_resources::{
     ResourceSelection, ResourceStore, ResourceStores, StoreHandle, StoreKey, object_key,
 };
-use kubyl_ui::{ActiveColors, Button, IconName, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, IconName, KvList, Section, StatusPill, h_flex, kv_link, kv_mono, kv_text,
+    u, v_flex,
+};
 use serde_json::Value;
 
 use crate::actions;
@@ -243,14 +246,14 @@ impl Render for ManagedSection {
             }
             _ => revert_note(&manager, object.as_ref()),
         };
-        widgets::section("Flux", &colors)
+        let section = Section::new("flux-managed", "Flux")
             .child(
                 h_flex()
                     .gap(u(6.0))
                     .text_size(u(12.0))
                     .child(format!("Managed by Flux {}", manager.kind_name))
                     .child(match target {
-                        Some(target) => widgets::link(
+                        Some(target) => kv_link(
                             "flux-managed-by",
                             manager.key(),
                             &colors,
@@ -265,7 +268,10 @@ impl Render for ManagedSection {
                     h_flex()
                         .gap(u(10.0))
                         .text_size(u(12.0))
-                        .child(widgets::state_pill(object.state(), &colors))
+                        .child(StatusPill::new(
+                            object.state().label(),
+                            widgets::state_tone(object.state()),
+                        ))
                         .when_some(object.revision(), |this, r| {
                             this.child(widgets::mono(short_revision(&r)))
                         }),
@@ -286,7 +292,12 @@ impl Render for ManagedSection {
                     .text_size(u(12.0))
                     .text_color(colors.text_dim)
                     .child(note),
-            )
+            );
+        div()
+            .px(u(12.0))
+            .pt(u(10.0))
+            .pb(u(4.0))
+            .child(section)
             .into_any_element()
     }
 }
@@ -379,12 +390,12 @@ impl Render for FluxDock {
                 .label("Open")
                 .on_click(move |_, window, cx| actions::open_object(open.clone(), window, cx)),
         );
-        let status = widgets::section(format!("Flux {}", self.kind), &colors)
+        let status = Section::new("flux-dock-status", format!("Flux {}", self.kind))
             .child(
                 h_flex()
                     .gap(u(10.0))
                     .text_size(u(12.0))
-                    .child(widgets::state_pill(state, &colors))
+                    .child(StatusPill::new(state.label(), widgets::state_tone(state)))
                     .when_some(object.revision(), |this, r| {
                         this.child(widgets::mono(short_revision(&r)))
                     }),
@@ -400,25 +411,32 @@ impl Render for FluxDock {
                     .child(object.message()),
             )
             .child(buttons);
-        let mut facts: Vec<(&'static str, gpui::AnyElement)> = Vec::new();
-        if let Some(source) = &object.source {
-            facts.push(("Source", widgets::kv_mono(source.label(&object.namespace))));
-        }
-        if let Some(interval) = &object.interval {
-            facts.push(("Interval", widgets::kv_mono(interval.clone())));
-        }
-        if let Some(last) = object.last_reconcile() {
-            facts.push((
+        let facts = KvList::new()
+            .row_opt(
+                "Source",
+                object
+                    .source
+                    .as_ref()
+                    .map(|source| kv_mono("source", source.label(&object.namespace))),
+            )
+            .row_opt(
+                "Interval",
+                object
+                    .interval
+                    .clone()
+                    .map(|interval| kv_mono("interval", interval)),
+            )
+            .row_opt(
                 "Last change",
-                widgets::kv_text(format!("{} ago", widgets::age(Some(&last)))),
-            ));
-        }
-        if let Some(entries) = kubyl_flux_core::inventory::entries(&object.raw) {
-            facts.push((
+                object
+                    .last_reconcile()
+                    .map(|last| kv_text("last", format!("{} ago", widgets::age(Some(&last))))),
+            )
+            .row_opt(
                 "Applied",
-                widgets::kv_text(format!("{} objects", entries.len())),
-            ));
-        }
+                kubyl_flux_core::inventory::entries(&object.raw)
+                    .map(|entries| kv_text("applied", format!("{} objects", entries.len()))),
+            );
         // Only objects that aren't Ready (or suspended) wait, as in the overview.
         let waiting = match &self.same_kind {
             Some(same) if !object.depends_on.is_empty() => {
@@ -432,10 +450,14 @@ impl Render for FluxDock {
             _ => None,
         };
         v_flex()
+            .px(u(12.0))
+            .pt(u(10.0))
+            .pb(u(4.0))
+            .gap(u(14.0))
             .child(status)
             .when_some(waiting, |this, dep| {
                 this.child(
-                    widgets::section("Dependencies", &colors).child(
+                    Section::new("flux-dock-deps", "Dependencies").child(
                         div()
                             .text_size(u(12.0))
                             .text_color(colors.yellow)
@@ -448,7 +470,7 @@ impl Render for FluxDock {
                 )
             })
             .when(!facts.is_empty(), |this| {
-                this.child(widgets::section("Details", &colors).child(widgets::kv(facts, &colors)))
+                this.child(Section::new("flux-dock-details", "Details").child(facts))
             })
             .into_any_element()
     }

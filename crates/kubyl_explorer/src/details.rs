@@ -25,8 +25,9 @@ use kubyl_charts::Sparkline;
 use kubyl_core::actions::{ForwardPort, OpenView, StopForward};
 use kubyl_core::forwards::ActiveForwards;
 use kubyl_core::{
-    ChromeRegistry, ClusterCaps, ClusterId, DockPanel, DockPosition, Gvr, Notification,
-    NotificationCenter, ResourceRef, TabHandle, TabView, Tone, ViewKind, ViewRegistry, ViewRequest,
+    ActiveView, ChromeRegistry, ClusterCaps, ClusterId, DockPanel, DockPosition, Gvr, Inspector,
+    Notification, NotificationCenter, ResourceRef, TabHandle, TabView, Tone, ViewKind,
+    ViewRegistry, ViewRequest,
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::columns::{
@@ -43,8 +44,9 @@ use kubyl_resources::{
     ResourceSelection, ResourceStore, ResourceStores, StoreHandle, StoreKey, object_key,
 };
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconButton, IconName, Selectable, SelectionScope, StatusDot,
-    StatusPill, fonts, h_flex, tone_color, u, v_flex,
+    ActiveColors, Button, Chip, Colors, EmptyState, Icon, IconButton, IconName, IssueCard, KvList,
+    Pill, QuickAction, Selectable, SelectionScope, StatusDot, StatusPill, UnderlineTab, fonts,
+    h_flex, kv_text, quick_actions, tone_color, truncate_middle, u, underline_tabs, v_flex,
 };
 use serde_json::Value;
 
@@ -98,6 +100,8 @@ impl Target {
 pub enum Mode {
     Summary,
     Describe,
+    /// Every event about the object, newest first (the Overview shows the last few).
+    Events,
     /// Inline YAML editor sub-tab (built on demand via [`ViewRegistry`]).
     Yaml,
     /// Inline logs sub-tab (built on demand via [`ViewRegistry`]).
@@ -116,7 +120,7 @@ fn extra_view_kind(mode: Mode) -> Option<ViewKind> {
         Mode::Logs => Some(ViewKind::Logs),
         Mode::Terminal => Some(ViewKind::Terminal),
         Mode::Files => Some(ViewKind::Files),
-        Mode::Summary | Mode::Describe => None,
+        Mode::Summary | Mode::Describe | Mode::Events => None,
     }
 }
 
@@ -223,7 +227,21 @@ pub struct DetailsContent {
     /// Sections other crates contribute (`ChromeRegistry::add_details_section`), built once per
     /// target.
     sections: Option<(Target, Vec<AnyView>)>,
+    /// The last lines of the crashed container's previous instance, for the crash card.
+    previous_tail: Option<PreviousTail>,
 }
+
+/// The crash card's log excerpt, per pod, container and restart count (a new crash fetches
+/// again).
+struct PreviousTail {
+    key: (ClusterId, String, String, String, i64),
+    /// `None` while loading or when the fetch failed (the card keeps the status message).
+    lines: Option<Vec<String>>,
+    _task: Option<Task<()>>,
+}
+
+/// Lines of the previous instance the crash card shows.
+const PREVIOUS_TAIL_LINES: i64 = 5;
 
 impl DetailsContent {
     fn new(mode: Mode, cx: &mut Context<Self>) -> Self {
@@ -248,6 +266,7 @@ impl DetailsContent {
             // Usage numbers and sparklines.
             _metrics_observer: cx.observe_global::<Metrics>(|_, cx| cx.notify()),
             sections: None,
+            previous_tail: None,
         }
     }
 
@@ -286,7 +305,7 @@ impl DetailsContent {
             // Fall back to Summary if the new target doesn't offer the sub-tab that was open
             // (e.g. navigating from a Pod's Terminal tab to a ConfigMap).
             let mode_valid = match (&target, self.mode) {
-                (_, Mode::Summary | Mode::Describe | Mode::Yaml) => target.is_some(),
+                (_, Mode::Summary | Mode::Describe | Mode::Events | Mode::Yaml) => target.is_some(),
                 (None, _) => false,
                 (Some(t), Mode::Logs) => logs_applicable(&t.gvr.resource),
                 (Some(t), Mode::Terminal | Mode::Files) => {
@@ -712,60 +731,107 @@ fn open_details(target: ResourceRef, window: &mut Window, cx: &mut App) {
 
 // ----- Rendering -----
 
-fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The element id scopes the selectable labels inside; it ignores a count after `·`.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    let selector = id.clone();
-    v_flex()
-        .id(id)
-        .debug_selector(move || selector.to_string())
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
+/// The label width of the details' key/value lists.
+const KV_LABEL: f32 = 104.0;
+
+/// A titled group of the details (`.grp-t` + `.card`): [`kubyl_ui::Section`] (the label
+/// outside, sentence case, `Title · count`) with the children in a padded card, or as they are
+/// for [`bare_section`].
+#[derive(IntoElement)]
+pub(crate) struct DetailSection {
+    id: SharedString,
+    title: SharedString,
+    count: Option<SharedString>,
+    trailing: Option<AnyElement>,
+    padded: bool,
+    children: Vec<AnyElement>,
 }
 
-fn kv(rows: Vec<(&'static str, String)>, colors: &Colors) -> impl IntoElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().enumerate().map(|(ix, (k, v))| {
-            h_flex()
-                .gap(u(8.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(104.0))
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            ElementId::NamedInteger("kv-key".into(), ix as u64),
-                            k,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(colors.text)
-                        .child(Selectable::new(
-                            ElementId::NamedInteger("kv-value".into(), ix as u64),
-                            v,
-                        )),
-                )
-        }))
+impl DetailSection {
+    /// An element after the label (a source, a link).
+    pub(crate) fn trailing(mut self, element: impl IntoElement) -> Self {
+        self.trailing = Some(element.into_any_element());
+        self
+    }
+}
+
+impl ParentElement for DetailSection {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for DetailSection {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let selector = self.id.clone();
+        let mut section = kubyl_ui::Section::new("section", self.title);
+        if let Some(count) = self.count {
+            section = section.count(count);
+        }
+        if let Some(trailing) = self.trailing {
+            section = section.trailing(trailing);
+        }
+        let section = if self.padded {
+            section.child(
+                kubyl_ui::card(colors)
+                    .px(u(12.0))
+                    .py(u(10.0))
+                    .gap(u(8.0))
+                    .text_size(u(12.0))
+                    .children(self.children),
+            )
+        } else {
+            section.children(self.children)
+        };
+        div()
+            .id(self.id)
+            .debug_selector(move || selector.to_string())
+            .mx(u(12.0))
+            .mt(u(12.0))
+            .child(section)
+    }
+}
+
+/// A group whose children go into one padded card. `Pods · 3` puts `3` after the label.
+pub(crate) fn section(title: impl Into<SharedString>, _: &Colors) -> DetailSection {
+    new_section(title.into(), true)
+}
+
+/// A group whose children bring their own card (a [`KvList`], a list of rows).
+pub(crate) fn bare_section(title: impl Into<SharedString>) -> DetailSection {
+    new_section(title.into(), false)
+}
+
+fn new_section(title: SharedString, padded: bool) -> DetailSection {
+    let (title, count) = match title.split_once(" · ") {
+        Some((title, count)) => (
+            SharedString::from(title.to_string()),
+            Some(SharedString::from(count.to_string())),
+        ),
+        None => (title, None),
+    };
+    DetailSection {
+        // The element id scopes the selectable text inside; it ignores the count.
+        id: SharedString::from(format!("section-{title}")),
+        title,
+        count,
+        trailing: None,
+        padded,
+        children: Vec::new(),
+    }
+}
+
+/// Key/value rows of plain text in a card.
+fn kv(rows: Vec<(&'static str, String)>) -> KvList {
+    rows.into_iter()
+        .enumerate()
+        .fold(KvList::new().label_width(KV_LABEL), |list, (ix, (k, v))| {
+            list.row(
+                k,
+                kv_text(ElementId::NamedInteger("kv-value".into(), ix as u64), v),
+            )
+        })
 }
 
 /// A value followed by a dimmed tail, as one selectable run.
@@ -817,37 +883,12 @@ fn link(
         })
 }
 
-/// Wraps an element in a tooltip (the kubyl_ui buttons have none).
-fn tooltip_wrap(id: &'static str, text: &'static str, child: impl IntoElement) -> impl IntoElement {
-    div()
-        .id(id)
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(text).build(window, cx))
-        .child(child)
-}
-
-/// A compact bordered button for detail rows (the regular [`kubyl_ui::Button`] is taller).
-fn row_button(
-    id: impl Into<SharedString>,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = colors.hover;
-    h_flex()
-        .id(id.into())
-        .flex_none()
-        .h(u(20.0))
-        .px(u(6.0))
-        .gap(u(4.0))
-        .rounded(u(4.0))
-        .border_1()
-        .border_color(colors.border)
-        .text_size(u(11.5))
-        .text_color(colors.text_muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .child(Icon::new(icon).size(11.0))
-        .child(label.into())
+/// A small bordered button for detail rows.
+fn row_button(id: impl Into<SharedString>, icon: IconName, label: &'static str) -> Button {
+    Button::new(ElementId::Name(id.into()))
+        .small()
+        .icon(icon)
+        .label(label)
 }
 
 fn protocol(port: &Value) -> &str {
@@ -930,6 +971,12 @@ fn container_state(status: Option<&Value>, now: jiff::Timestamp) -> (String, Ton
         return (reason.to_string(), status_tone(reason));
     }
     if let Some(terminated) = status.pointer("/state/terminated") {
+        // Between two restarts of a crash loop: the same state the header and table show.
+        if crash_issue(status) == Some(CrashIssue::Crashing)
+            && terminated["exitCode"].as_i64().is_some_and(|c| c != 0)
+        {
+            return ("CrashLoopBackOff".into(), Tone::Bad);
+        }
         let reason = str_at(terminated, "/reason");
         let tone = if terminated["exitCode"].as_i64() == Some(0) {
             Tone::Muted
@@ -942,29 +989,217 @@ fn container_state(status: Option<&Value>, now: jiff::Timestamp) -> (String, Ton
 }
 
 impl DetailsContent {
-    fn render_summary(
+    /// The quick actions under the header (`.actions`): Logs, Shell and Forward as the kind and
+    /// cluster allow, then "More" with the rest (Files, Restart, Scale…, Delete…). Views of the
+    /// object (Overview, YAML, Describe) are the tabs below, never tiles.
+    fn render_actions(
+        &self,
+        target: &Target,
+        show_logs: bool,
+        show_terminal: bool,
+        show_files: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.colors().clone();
+        let mut tiles: Vec<AnyElement> = Vec::new();
+        // A pod none of whose containers ever ran has no logs and nothing to exec into.
+        let not_started = target.kind == "Pod" && self.object.as_deref().is_some_and(never_started);
+        let mode_tile = |id: &'static str, icon: IconName, label: &'static str, mode: Mode| {
+            let tile = QuickAction::new(id, icon, label);
+            if not_started {
+                tile.disabled_reason("Container hasn't started")
+            } else {
+                tile.on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+            }
+            .into_any_element()
+        };
+        if show_logs {
+            tiles.push(mode_tile("action-logs", IconName::File, "Logs", Mode::Logs));
+        }
+        if show_terminal {
+            tiles.push(mode_tile(
+                "action-shell",
+                IconName::Terminal,
+                "Shell",
+                Mode::Terminal,
+            ));
+        }
+        if let Some(forward) = self.forward_action(target, cx) {
+            tiles.push(forward.into_any_element());
+        }
+        if let Some(more) = self.more_tile(target, show_files, &colors, cx) {
+            tiles.push(more);
+        }
+        // Fewer tiles keep the width of a 4-column grid.
+        let spacers = 4usize.saturating_sub(tiles.len());
+        quick_actions()
+            .flex_none()
+            .px(u(16.0))
+            .pb(u(12.0))
+            .children(tiles)
+            .children((0..spacers).map(|_| div().flex_1()))
+            .into_any_element()
+    }
+
+    /// The "More" tile: a menu of the object's other actions. They act on the selection, so
+    /// picking one selects this object first (a pinned panel or a Details tab may show another).
+    fn more_tile(
+        &self,
+        target: &Target,
+        show_files: bool,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use gpui_component::button::ButtonVariants as _;
+        use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+
+        let caps = ConnectionManager::try_global(cx)
+            .map(|m| m.read(cx).caps(&target.cluster))
+            .unwrap_or_default();
+        let reference = ResourceRef::object(
+            target.cluster.clone(),
+            target.gvr.clone(),
+            target.namespace.clone(),
+            target.name.clone(),
+        );
+        let actions = if self.gone {
+            Vec::new()
+        } else {
+            crate::actions::inspector_actions(&reference, &caps)
+        };
+        if actions.is_empty() && !show_files {
+            return None;
+        }
+        let selection = ResourceSelection {
+            items: vec![kubyl_resources::Selected {
+                target: reference,
+                kind: target.kind.clone(),
+                object: self.object.clone(),
+                store: self.source.clone(),
+            }],
+            caps,
+        };
+        let weak = cx.entity().downgrade();
+        let hover = colors.hover;
+        let tile = v_flex()
+            .w_full()
+            .h(u(50.0))
+            .items_center()
+            .justify_center()
+            .gap(u(4.0))
+            .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
+            .bg(colors.surface)
+            .border_1()
+            .border_color(colors.border_variant)
+            .text_size(u(11.0))
+            .text_color(colors.text_muted)
+            .hover(move |s| s.bg(hover))
+            .child(Icon::new(IconName::Ellipsis).size(15.0).color(colors.text))
+            .child(div().truncate().child("More"));
+        let menu = gpui_component::button::Button::new("action-more")
+            .ghost()
+            .p_0()
+            .w_full()
+            .h(u(50.0))
+            .child(tile)
+            .dropdown_menu(move |mut menu, _, _| {
+                if show_files {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("Files").on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.set_mode(Mode::Files, cx))
+                            .ok();
+                    }));
+                    if !actions.is_empty() {
+                        menu = menu.separator();
+                    }
+                }
+                let mut destructive_started = false;
+                for (label, destructive, action) in &actions {
+                    if *destructive && !destructive_started {
+                        destructive_started = true;
+                        menu = menu.separator();
+                    }
+                    let action = action.boxed_clone();
+                    let selection = selection.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                        move |_, window, cx| {
+                            ResourceSelection::set(cx, selection.clone());
+                            window.dispatch_action(action.boxed_clone(), cx);
+                        },
+                    ));
+                }
+                menu
+            });
+        Some(div().flex_1().min_w_0().child(menu).into_any_element())
+    }
+
+    /// Forwards the first TCP port of a Pod or Service (what its Ports row's Forward does);
+    /// disabled while that port is already forwarded.
+    fn forward_action(&self, target: &Target, cx: &App) -> Option<QuickAction> {
+        let ports = match (target.kind.as_str(), &self.object) {
+            ("Pod", Some(object)) => pod_ports(object),
+            ("Service", Some(object)) => service_ports(object),
+            _ => return None,
+        };
+        let port = ports.into_iter().find(|p| p.tcp)?.port;
+        let read_only = ConnectionManager::try_global(cx)
+            .map(|m| m.read(cx).caps(&target.cluster))
+            .unwrap_or_default()
+            .read_only;
+        if read_only || self.gone {
+            return None;
+        }
+        let reference = ResourceRef::object(
+            target.cluster.clone(),
+            target.gvr.clone(),
+            target.namespace.clone(),
+            target.name.clone(),
+        );
+        let running = ActiveForwards::find(cx, &reference, port).is_some();
+        Some(
+            QuickAction::new("action-forward", IconName::Link, "Forward")
+                .disabled(running)
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(ForwardPort {
+                            target: reference.clone(),
+                            port,
+                        }),
+                        cx,
+                    )
+                }),
+        )
+    }
+
+    /// The inspector header (`.ih`): kind · namespace, the name (mono, wrapping anywhere), then
+    /// the state pills (with +/− scaling for Deployments, StatefulSets and ReplicaSets).
+    fn render_header(
         &mut self,
         object: &Value,
         target: &Target,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let colors = cx.colors().clone();
         let now = jiff::Timestamp::now();
-        let mut out: Vec<AnyElement> = Vec::new();
-
-        // Header: name and status pills.
-        let mut pills = h_flex().flex_wrap().gap(u(6.0));
+        let mut pills = h_flex().flex_wrap().items_center().gap(u(5.0));
+        // IP and age: one quiet meta line after the pills, not pills of their own.
+        let mut meta: Vec<String> = Vec::new();
+        if self.gone {
+            pills = pills.child(Pill::new("Deleted", Tone::Bad));
+        }
         match target.kind.as_str() {
             "Pod" => {
-                let status = pod_status(object);
-                let tone = status.tone();
-                pills = pills
-                    .child(StatusPill::new(status.reason.clone(), tone).selectable_as("status"));
+                let (reason, tone) = header_pod_status(object);
+                pills = pills.child(Pill::new(reason, tone));
                 if let Some(qos) = object.pointer("/status/qosClass").and_then(Value::as_str) {
-                    pills = pills.child(Chip::new(qos.to_string()).selectable_as("qos"));
+                    pills = pills.child(Pill::neutral(qos.to_string()));
                 }
-                if let Some(ip) = object.pointer("/status/podIP").and_then(Value::as_str) {
-                    pills = pills.child(Chip::new(ip.to_string()).selectable_as("pod-ip"));
+                if let Some(ip) = object
+                    .pointer("/status/podIP")
+                    .and_then(Value::as_str)
+                    .filter(|ip| !ip.is_empty())
+                {
+                    meta.push(ip.to_string());
                 }
             }
             "Node" => {
@@ -974,15 +1209,14 @@ impl DetailsContent {
                 } else {
                     Tone::Bad
                 };
-                pills = pills.child(StatusPill::new(status, tone).selectable_as("status"));
-                for (ix, role) in node_roles(object).into_iter().enumerate() {
-                    pills = pills.child(Chip::new(role).selectable_as(("role", ix as u64)));
+                pills = pills.child(Pill::new(status, tone));
+                for role in node_roles(object) {
+                    pills = pills.child(Pill::neutral(role));
                 }
             }
             "Job" => {
                 let status = job_status(object);
-                pills =
-                    pills.child(StatusPill::new(status, job_tone(status)).selectable_as("status"));
+                pills = pills.child(Pill::new(status, job_tone(status)));
             }
             "Deployment" | "StatefulSet" | "ReplicaSet" => {
                 let ready = int_at(object, "/status/readyReplicas");
@@ -990,86 +1224,52 @@ impl DetailsContent {
                 if self.scale_pending.is_some_and(|p| p.replicas == desired) {
                     self.scale_pending = None;
                 }
-                let tone = if ready >= desired {
-                    Tone::Good
+                // Fully ready is the normal state: a quiet pill; short of it, a warning.
+                let label = format!("{ready}/{desired} ready");
+                pills = pills.child(if ready >= desired {
+                    Pill::neutral(label)
                 } else {
-                    Tone::Warning
-                };
-                pills = pills.child(
-                    StatusPill::new(format!("{ready}/{desired} ready"), tone)
-                        .selectable_as("status"),
-                );
+                    Pill::new(label, Tone::Warning)
+                });
                 if self.can_scale(target, cx) {
-                    let step = |id: &'static str, icon: IconName, tip: &'static str| {
-                        tooltip_wrap(
-                            id,
-                            tip,
-                            h_flex()
-                                .id(SharedString::from(format!("{id}-button")))
-                                .size(u(20.0))
-                                .justify_center()
-                                .rounded(u(4.0))
-                                .border_1()
-                                .border_color(colors.border)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(colors.hover))
-                                .child(Icon::new(icon).size(11.0).color(colors.text_muted)),
-                        )
-                    };
                     pills = pills.child(
                         h_flex()
                             .gap(u(3.0))
                             .child(
-                                div()
-                                    .id("scale-down")
+                                IconButton::new("scale-down", IconName::Minus)
+                                    .icon_size(12.0)
+                                    .tooltip("Scale down by one")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.scale_by(-1, window, cx)
-                                    }))
-                                    .child(step(
-                                        "scale-down-tip",
-                                        IconName::Minus,
-                                        "Scale down by one",
-                                    )),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("scale-up")
+                                IconButton::new("scale-up", IconName::Plus)
+                                    .icon_size(12.0)
+                                    .tooltip("Scale up by one")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.scale_by(1, window, cx)
-                                    }))
-                                    .child(step("scale-up-tip", IconName::Plus, "Scale up by one")),
+                                    })),
                             ),
                     );
                 }
                 if let Some(pending) = self.scale_pending {
                     pills = pills.child(
-                        Chip::new(format!("scaling to {}", pending.replicas))
-                            .dot(colors.accent)
-                            .selectable_as("scaling"),
+                        Pill::new(format!("scaling to {}", pending.replicas), Tone::Info)
+                            .color(colors.accent),
                     );
                 }
             }
             "ConfigMap" | "Secret" => {
                 let secret = target.kind == "Secret";
                 if secret && let Some(kind) = object.get("type").and_then(Value::as_str) {
-                    pills = pills.child(Chip::new(kind.to_string()).selectable_as("secret-type"));
+                    pills = pills.child(Pill::neutral(kind.to_string()));
                 }
-                for (ix, chip) in self.data_chips(object, secret).into_iter().enumerate() {
-                    pills = pills.child(Chip::new(chip).selectable_as(("data", ix as u64)));
+                for chip in self.data_chips(object, secret) {
+                    pills = pills.child(Pill::neutral(chip));
                 }
                 if object.get("immutable").and_then(Value::as_bool) == Some(true) {
-                    pills = pills.child(
-                        h_flex()
-                            .gap(u(4.0))
-                            .px(u(7.0))
-                            .h(u(20.0))
-                            .rounded(u(4.0))
-                            .bg(colors.chip_background)
-                            .text_size(u(11.5))
-                            .text_color(colors.yellow)
-                            .child(Icon::new(IconName::Lock).size(11.0).color(colors.yellow))
-                            .child("immutable"),
-                    );
+                    pills = pills.child(Pill::new("immutable", Tone::Warning).icon(IconName::Lock));
                 }
             }
             "Route" if target.gvr.group == route::GROUP => {
@@ -1077,110 +1277,178 @@ impl DetailsContent {
             }
             _ => {
                 if let Some((label, tone)) = views::header_state(target, object) {
-                    pills = pills.child(StatusPill::new(label, tone).selectable_as("status"));
+                    pills = pills.child(Pill::new(label, tone));
                 } else if let Some(phase) = object.pointer("/status/phase").and_then(Value::as_str)
                 {
-                    pills = pills.child(
-                        StatusPill::new(phase.to_string(), status_tone(phase))
-                            .selectable_as("status"),
-                    );
+                    pills = pills.child(Pill::new(phase.to_string(), status_tone(phase)));
                 }
-                for (ix, chip) in views::header_chips(target, object).into_iter().enumerate() {
-                    pills = pills.child(Chip::new(chip).selectable_as(("view-chip", ix as u64)));
+                for chip in views::header_chips(target, object) {
+                    pills = pills.child(Pill::neutral(chip));
                 }
             }
         }
-        pills =
-            pills.child(Chip::new(format!("age {}", object_age(object, now))).selectable_as("age"));
-        out.push(
-            v_flex()
-                .px(u(14.0))
-                .py(u(12.0))
-                .gap(u(6.0))
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(
-                    div()
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.5))
-                        .text_color(if self.gone {
-                            colors.text_dim
-                        } else {
-                            colors.text
-                        })
-                        .child(Selectable::new("name", target.name.clone())),
-                )
-                .when(self.gone, |this| {
-                    this.child(
-                        div()
-                            .text_size(u(12.0))
-                            .text_color(colors.red)
-                            .child("Deleted"),
-                    )
-                })
-                .when_some(target.namespace.clone(), |this, ns| {
-                    this.child(
-                        div()
-                            .text_size(u(11.5))
-                            .text_color(colors.text_dim)
-                            .child(Selectable::new("namespace", format!("namespace {ns}"))),
-                    )
-                })
-                .child(pills)
-                .into_any_element(),
+        meta.push(object_age(object, now));
+        pills = pills.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(u(11.5))
+                .text_color(colors.text_faint)
+                .child(Selectable::new("header-meta", meta.join(" · "))),
         );
+        let icon = catalog::icon_for(&target.gvr.group, &target.gvr.resource);
+        let kind_line = match &target.namespace {
+            Some(ns) => format!("{} · {ns}", target.kind),
+            None => target.kind.clone(),
+        };
+        v_flex()
+            .flex_none()
+            .pl(u(16.0))
+            // Room for the dock's pin button.
+            .pr(u(34.0))
+            .pt(u(14.0))
+            .pb(u(12.0))
+            .child(
+                h_flex()
+                    .gap(u(6.0))
+                    .text_size(u(11.0))
+                    .text_color(colors.text_faint)
+                    .child(Icon::new(icon).size(12.0).color(colors.text_faint))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(Selectable::new("kind-line", kind_line)),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(u(6.0))
+                    .mb(u(8.0))
+                    .font_family(fonts::MONO)
+                    .text_size(u(14.0))
+                    .line_height(u(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if self.gone {
+                        colors.text_dim
+                    } else {
+                        colors.text
+                    })
+                    .child(Selectable::new("name", target.name.clone())),
+            )
+            .child(pills)
+            .into_any_element()
+    }
 
-        // Owner chain.
-        let chain = self.owner_chain(cx);
+    fn render_summary(
+        &mut self,
+        object: &Value,
+        target: &Target,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = cx.colors().clone();
+        let mut out: Vec<AnyElement> = Vec::new();
+
+        // A pod the scheduler can't place, or a container that crashes or can't start, comes
+        // first (`.issue`).
+        if target.kind == "Pod"
+            && let Some(issue) = pending_issue(object).or_else(|| {
+                self.container_issue(array_at(object, "/status/containerStatuses"), target, cx)
+            })
+        {
+            out.push(
+                div()
+                    .mx(u(12.0))
+                    .mt(u(12.0))
+                    .child(issue)
+                    .into_any_element(),
+            );
+        }
+
+        // Ownership: the owner chain on one line, mono like the node, top owner first: it
+        // names its kind, the rest are known from it (`StatefulSet db › …`). Names truncate in
+        // the middle; the last segment (what tells siblings apart) stays whole. A Deployment's
+        // ReplicaSet is an implementation detail (its hash says nothing): the row shows the
+        // Deployment alone (`Deployment payment-gateway`).
+        let mut chain = self.owner_chain(cx);
+        drop_deployment_replica_set(&mut chain);
+        let mut ownership = KvList::new().label_width(KV_LABEL);
         if !chain.is_empty() {
-            let mut row = h_flex().flex_wrap().gap(u(6.0)).text_size(u(12.0));
+            let mut row = h_flex()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(u(4.0))
+                .whitespace_nowrap()
+                .font_family(fonts::MONO)
+                .text_size(u(11.5));
+            let mut parent: Option<&str> = None;
+            let last = chain.len() - 1;
             for (ix, owner) in chain.iter().rev().enumerate() {
                 if ix > 0 {
-                    row = row.child(div().text_color(colors.text_faint).child("›"));
+                    row = row.child(div().flex_none().text_color(colors.text_faint).child("›"));
+                } else {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .font_family(fonts::UI)
+                            .text_size(u(11.5))
+                            .text_color(colors.text_dim)
+                            .child(owner.kind.clone()),
+                    );
                 }
-                match &owner.gvr {
-                    Some(gvr) => {
-                        let reference = ResourceRef::object(
-                            target.cluster.clone(),
-                            gvr.clone(),
-                            target.namespace.clone(),
-                            owner.name.clone(),
-                        );
-                        row = row.child(
-                            h_flex()
-                                .gap(u(4.0))
-                                .child(div().text_color(colors.text_dim).child(Selectable::new(
-                                    SharedString::from(format!("owner-kind-{ix}")),
-                                    owner.kind.clone(),
-                                )))
-                                .child(div().font_family(fonts::MONO).text_size(u(11.5)).child(
-                                    link(
-                                        SharedString::from(format!("owner-{ix}")),
-                                        owner.name.clone(),
-                                        reference,
-                                        &colors,
-                                    ),
-                                )),
-                        );
-                    }
-                    None => {
-                        row = row.child(Selectable::new(
-                            SharedString::from(format!("owner-{ix}")),
-                            format!("{} {}", owner.kind, owner.name),
-                        ));
-                    }
-                }
-            }
-            row = row
-                .child(div().text_color(colors.text_faint).child("›"))
-                .child(
+                // A generated name repeats its parent's: show only the suffix.
+                let short = parent
+                    .and_then(|p| owner.name.strip_prefix(p))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .filter(|rest| !rest.is_empty())
+                    .unwrap_or(&owner.name);
+                let label = truncate_middle(short, if ix == last { 40 } else { 24 });
+                let id = SharedString::from(format!("owner-{ix}"));
+                row = row.child(
                     div()
-                        .text_color(colors.text_muted)
-                        .child(Selectable::new("owner-self", target.kind.clone())),
+                        .min_w_0()
+                        .truncate()
+                        .when(ix == last, |this| this.flex_none())
+                        .child(match &owner.gvr {
+                            Some(gvr) => {
+                                let reference = ResourceRef::object(
+                                    target.cluster.clone(),
+                                    gvr.clone(),
+                                    target.namespace.clone(),
+                                    owner.name.clone(),
+                                );
+                                link(id, label, reference, &colors).into_any_element()
+                            }
+                            None => Selectable::new(id, label).into_any_element(),
+                        }),
                 );
+                parent = Some(&owner.name);
+            }
+            ownership = ownership.row("Owner", row);
+        }
+        if target.kind == "Pod"
+            && let Some(node) = object.pointer("/spec/nodeName").and_then(Value::as_str)
+        {
+            let reference = ResourceRef::object(
+                target.cluster.clone(),
+                Gvr::new("", "v1", "nodes"),
+                None,
+                node.to_string(),
+            );
+            ownership = ownership.row(
+                "Node",
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(fonts::MONO)
+                    .text_size(u(11.5))
+                    .child(link("node", node.to_string(), reference, &colors)),
+            );
+        }
+        if !ownership.is_empty() {
             out.push(
-                section("Owner chain", &colors)
-                    .child(row)
+                bare_section("Ownership")
+                    .child(ownership)
                     .into_any_element(),
             );
         }
@@ -1258,7 +1526,6 @@ impl DetailsContent {
                 list = list.child(
                     h_flex()
                         .gap(u(8.0))
-                        .child(StatusDot::new(tone_color(status.tone(), &colors)))
                         .child(
                             div()
                                 .flex_1()
@@ -1273,12 +1540,13 @@ impl DetailsContent {
                                     &colors,
                                 )),
                         )
-                        .child(div().text_color(tone_color(status.tone(), &colors)).child(
-                            Selectable::new(
-                                SharedString::from(format!("pod-{ix}-status")),
-                                status.reason,
+                        // Dot and state; a good state stays quiet.
+                        .child(
+                            div().flex_none().max_w(u(160.0)).child(
+                                StatusPill::new(status.reason.clone(), status.tone())
+                                    .selectable_as(SharedString::from(format!("pod-{ix}-status"))),
                             ),
-                        )),
+                        ),
                 );
             }
             if matching.len() > 12 {
@@ -1365,64 +1633,74 @@ impl DetailsContent {
             );
         }
 
-        // Recent events.
-        if let Some(events) = &self.related.events {
-            let store = events.read(cx);
-            let mut events: Vec<&Arc<Value>> = store.objects().values().collect();
-            events.sort_by_key(|e| std::cmp::Reverse(event_time(e)));
-            if !events.is_empty() {
-                let mut list = v_flex().gap(u(6.0)).text_size(u(12.0));
-                for (ix, event) in events.iter().take(6).enumerate() {
-                    let warning = str_at(event, "/type") == "Warning";
-                    let age = event_time(event)
-                        .map(|t| human_duration(seconds_since(t, now)))
-                        .unwrap_or_default();
-                    list = list.child(
-                        v_flex()
-                            .child(
-                                h_flex()
-                                    .gap(u(6.0))
-                                    .child(StatusDot::new(if warning {
-                                        colors.yellow
-                                    } else {
-                                        colors.text_dim
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_color(if warning {
-                                                colors.yellow
-                                            } else {
-                                                colors.text
-                                            })
-                                            .child(Selectable::new(
-                                                SharedString::from(format!("event-{ix}-reason")),
-                                                str_at(event, "/reason").to_string(),
-                                            )),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_color(colors.text_dim)
-                                            .font_family(fonts::MONO)
-                                            .text_size(u(11.0))
-                                            .child(Selectable::new(
-                                                SharedString::from(format!("event-{ix}-age")),
-                                                age,
-                                            )),
-                                    ),
-                            )
-                            .child(div().pl(u(13.0)).text_color(colors.text_muted).child(
-                                Selectable::new(
-                                    SharedString::from(format!("event-{ix}-message")),
-                                    event_message(event).to_string(),
-                                ),
-                            )),
-                    );
-                }
-                out.push(section("Events", &colors).child(list).into_any_element());
-            }
-        }
+        // Recent events (all of them on the Events tab).
+        out.extend(self.render_events(Some(6), &colors, cx));
         out
+    }
+
+    /// The events about the object, newest first: `limit` of them (the Overview), or all.
+    fn render_events(&self, limit: Option<usize>, colors: &Colors, cx: &App) -> Option<AnyElement> {
+        let now = jiff::Timestamp::now();
+        let store = self.related.events.as_ref()?.read(cx);
+        let mut events: Vec<&Arc<Value>> = store.objects().values().collect();
+        if events.is_empty() {
+            return None;
+        }
+        events.sort_by_key(|e| std::cmp::Reverse(event_time(e)));
+        let total = events.len();
+        let mut list = v_flex().gap(u(6.0)).text_size(u(12.0));
+        for (ix, event) in events.iter().take(limit.unwrap_or(usize::MAX)).enumerate() {
+            let warning = str_at(event, "/type") == "Warning";
+            let age = event_time(event)
+                .map(|t| human_duration(seconds_since(t, now)))
+                .unwrap_or_default();
+            list = list.child(
+                v_flex()
+                    .child(
+                        h_flex()
+                            .gap(u(6.0))
+                            .child(StatusDot::new(if warning {
+                                colors.yellow
+                            } else {
+                                colors.text_dim
+                            }))
+                            .child(
+                                div()
+                                    .text_color(if warning { colors.yellow } else { colors.text })
+                                    .child(Selectable::new(
+                                        SharedString::from(format!("event-{ix}-reason")),
+                                        str_at(event, "/reason").to_string(),
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_color(colors.text_dim)
+                                    .font_family(fonts::MONO)
+                                    .text_size(u(11.0))
+                                    .child(Selectable::new(
+                                        SharedString::from(format!("event-{ix}-age")),
+                                        age,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(u(13.0))
+                            .text_color(colors.text_muted)
+                            .child(Selectable::new(
+                                SharedString::from(format!("event-{ix}-message")),
+                                event_message(event).to_string(),
+                            )),
+                    ),
+            );
+        }
+        // The Events tab counts them all; the Overview's few need no count.
+        let title = match limit {
+            Some(_) => "Events".to_string(),
+            None => format!("Events · {total}"),
+        };
+        Some(section(title, colors).child(list).into_any_element())
     }
 
     fn render_pod(
@@ -1435,12 +1713,18 @@ impl DetailsContent {
         let now = jiff::Timestamp::now();
         let mut out = Vec::new();
         let statuses = array_at(pod, "/status/containerStatuses");
-        let mut list = v_flex().gap(u(8.0));
-        for (ix, container) in array_at(pod, "/spec/containers").iter().enumerate() {
+        let containers = array_at(pod, "/spec/containers");
+        let last = containers.len().saturating_sub(1);
+        let mut list = kubyl_ui::card(colors);
+        for (ix, container) in containers.iter().enumerate() {
             let name = str_at(container, "/name");
             let status = statuses.iter().find(|s| str_at(s, "/name") == name);
             let (state, tone) = container_state(status, now);
-            let color = tone_color(tone, colors);
+            // The icon takes the tone only for problems; the state pill says the rest.
+            let color = match tone {
+                Tone::Bad | Tone::Warning => tone_color(tone, colors),
+                _ => colors.text_faint,
+            };
             let resources: Vec<String> = ["requests", "limits"]
                 .iter()
                 .filter_map(|kind| {
@@ -1472,83 +1756,248 @@ impl DetailsContent {
             let restarts = status
                 .map(|s| int_at(s, "/restartCount"))
                 .unwrap_or_default();
+            let mut parts = resources;
+            if !probes.is_empty() {
+                parts.push(format!("probes: {}", probes.join(", ")));
+            }
+            if restarts > 0 {
+                parts.push(format!("{restarts} restarts"));
+            }
+            // `.ctr`: icon, name and the state at the right; the image and the facts under it.
             list = list.child(
-                h_flex()
-                    .items_start()
-                    .gap(u(8.0))
+                v_flex()
+                    .px(u(11.0))
+                    .py(u(10.0))
+                    .gap(u(3.0))
+                    .when(ix < last, |this| {
+                        this.border_b_1().border_color(colors.border_variant)
+                    })
                     .child(
-                        div()
-                            .pt(u(2.0))
-                            .child(Icon::new(IconName::Box).color(color)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
+                        h_flex()
+                            .gap(u(7.0))
+                            .child(Icon::new(IconName::Box).size(13.0).color(color))
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(div().font_weight(FontWeight::MEDIUM).child(
-                                        Selectable::new(
-                                            SharedString::from(format!("container-{ix}")),
-                                            name.to_string(),
-                                        ),
-                                    ))
-                                    .child(div().text_size(u(12.0)).text_color(color).child(
-                                        Selectable::new(
-                                            SharedString::from(format!("container-{ix}-state")),
-                                            state,
-                                        ),
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(u(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(Selectable::new(
+                                        SharedString::from(format!("container-{ix}")),
+                                        name.to_string(),
                                     )),
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .font_family(fonts::MONO)
-                                    .text_size(u(11.0))
-                                    .text_color(colors.text_dim)
-                                    .child(Selectable::new(
-                                        SharedString::from(format!("container-{ix}-image")),
-                                        str_at(container, "/image").to_string(),
+                                    .ml_auto()
+                                    .flex_none()
+                                    .max_w(u(180.0))
+                                    .pl(u(8.0))
+                                    .text_size(u(11.5))
+                                    .child(StatusPill::new(state, tone).selectable_as(
+                                        SharedString::from(format!("container-{ix}-state")),
                                     )),
-                            )
-                            .when(
-                                !resources.is_empty() || !probes.is_empty() || restarts > 0,
-                                |this| {
-                                    let mut parts = resources.clone();
-                                    if !probes.is_empty() {
-                                        parts.push(format!("probes: {}", probes.join(", ")));
-                                    }
-                                    if restarts > 0 {
-                                        parts.push(format!("{restarts} restarts"));
-                                    }
-                                    this.child(
-                                        div().text_size(u(11.5)).text_color(colors.text_dim).child(
-                                            Selectable::new(
-                                                SharedString::from(format!(
-                                                    "container-{ix}-resources"
-                                                )),
-                                                parts.join(" · "),
-                                            ),
-                                        ),
-                                    )
-                                },
                             ),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .pl(u(20.0))
+                            .truncate()
+                            .font_family(fonts::MONO)
+                            .text_size(u(11.0))
+                            .text_color(colors.text_faint)
+                            .child(Selectable::new(
+                                SharedString::from(format!("container-{ix}-image")),
+                                str_at(container, "/image").to_string(),
+                            )),
+                    )
+                    .when(!parts.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .pl(u(20.0))
+                                .text_size(u(11.5))
+                                .text_color(colors.text_dim)
+                                .child(Selectable::new(
+                                    SharedString::from(format!("container-{ix}-resources")),
+                                    parts.join(" · "),
+                                )),
+                        )
+                    }),
             );
         }
-        out.push(section("Containers", colors).child(list).into_any_element());
+        out.push(
+            bare_section(format!("Containers · {}", containers.len()))
+                .child(list)
+                .into_any_element(),
+        );
         let ports = pod_ports(pod);
         if !ports.is_empty() {
             out.push(
                 section("Ports", colors)
-                    .child(self.port_list(ports, None, colors, cx))
+                    .child(self.port_list(ports, colors, cx))
                     .into_any_element(),
             );
         }
 
         out.push(self.render_pod_usage(pod, colors, cx));
         out
+    }
+
+    /// The first container that keeps crashing or can't start, as an issue card with its
+    /// restarts, the last exit and the message, and a way to its logs. It stays while the
+    /// container restarted after a failed exit, whatever its current state (`Running`, `Error`
+    /// or back-off), so it doesn't flicker between crash and restart.
+    fn container_issue(
+        &mut self,
+        statuses: &[Value],
+        target: &Target,
+        cx: &mut Context<Self>,
+    ) -> Option<IssueCard> {
+        let (status, issue) = statuses
+            .iter()
+            .find_map(|status| crash_issue(status).map(|issue| (status, issue)))?;
+        let name = str_at(status, "/name").to_string();
+        let restarts = int_at(status, "/restartCount");
+        let last = status.pointer("/lastState/terminated");
+        let title = match issue {
+            CrashIssue::Crashing => format!("Container “{name}” keeps crashing"),
+            CrashIssue::CantStart(reason) => format!("Container “{name}” can't start: {reason}"),
+        };
+        // One fact per line: a joined line wraps with a dangling separator in a narrow dock.
+        let facts = crash_facts(status, issue);
+        // The previous instance's last lines say more than the back-off event text; until they
+        // load (or when there are none), its exit message or the waiting message.
+        let tail = (last.is_some() && restarts > 0)
+            .then(|| self.previous_tail(target, &name, restarts, cx))
+            .flatten();
+        let message = tail.or_else(|| {
+            last.map(|l| str_at(l, "/message"))
+                .filter(|m| !m.is_empty())
+                .or_else(|| {
+                    status
+                        .pointer("/state/waiting/message")
+                        .and_then(Value::as_str)
+                        .filter(|m| !m.is_empty())
+                })
+                .map(|m| m.trim_end().to_string())
+        });
+        let tone = match issue {
+            CrashIssue::Crashing => Tone::Bad,
+            CrashIssue::CantStart(reason) if status_tone(reason) == Tone::Bad => Tone::Bad,
+            CrashIssue::CantStart(_) => Tone::Warning,
+        };
+        let mut card = IssueCard::new(title).tone(tone).text(facts.join("\n"));
+        if let Some(message) = message {
+            card = card.message(message);
+        }
+        if last.is_some() && restarts > 0 {
+            // The logs sub-tab, switched to the crashed instance of this container.
+            let reference = ResourceRef::object(
+                target.cluster.clone(),
+                target.gvr.clone(),
+                target.namespace.clone(),
+                target.name.clone(),
+            );
+            card = card
+                .action(
+                    Button::new("issue-previous-logs")
+                        .small()
+                        .primary()
+                        .icon(IconName::File)
+                        .label("Previous logs")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::log_request::request_previous_logs(
+                                reference.clone(),
+                                Some(name.clone()),
+                                cx,
+                            );
+                            this.set_mode(Mode::Logs, cx);
+                        })),
+                )
+                .action(
+                    Button::new("issue-logs")
+                        .small()
+                        .label("Logs")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_mode(Mode::Logs, cx))),
+                );
+        } else {
+            card = card.action(
+                Button::new("issue-logs")
+                    .small()
+                    .primary()
+                    .icon(IconName::File)
+                    .label("Logs")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(Mode::Logs, cx))),
+            );
+        }
+        Some(card)
+    }
+
+    /// The last lines of `container`'s previous instance, fetched once per restart off the UI
+    /// thread; `None` until they arrive or when there are none.
+    fn previous_tail(
+        &mut self,
+        target: &Target,
+        container: &str,
+        restarts: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let namespace = target.namespace.clone()?;
+        let key = (
+            target.cluster.clone(),
+            namespace.clone(),
+            target.name.clone(),
+            container.to_string(),
+            restarts,
+        );
+        if let Some(tail) = self.previous_tail.as_ref().filter(|t| t.key == key) {
+            return tail
+                .lines
+                .as_ref()
+                .filter(|lines| !lines.is_empty())
+                .map(|lines| lines.join("\n"));
+        }
+        let client = ConnectionManager::try_global(cx)?
+            .read(cx)
+            .client(&target.cluster)?;
+        let pod = target.name.clone();
+        let container = container.to_string();
+        let fetch = kubyl_core::spawn_kube(cx, async move {
+            kubyl_logs_core::stream::fetch_tail(
+                client,
+                namespace,
+                pod,
+                container,
+                true,
+                PREVIOUS_TAIL_LINES,
+            )
+            .await
+        });
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let lines = fetch.await.ok().map(|lines| {
+                lines
+                    .into_iter()
+                    .map(|line| line.text.trim_end().to_string())
+                    // The kubelet answers with its own error text when the old log is gone
+                    // (rotated, container removed): that isn't the container's output.
+                    .filter(|line| !is_kubelet_log_error(line))
+                    .collect::<Vec<_>>()
+            });
+            this.update(cx, |this, cx| {
+                if let Some(tail) = this.previous_tail.as_mut().filter(|t| t.key == task_key) {
+                    tail.lines = lines;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.previous_tail = Some(PreviousTail {
+            key,
+            lines: None,
+            _task: Some(task),
+        });
+        None
     }
 
     fn render_deployment(
@@ -1593,8 +2042,8 @@ impl DetailsContent {
             rows.push(("Rollout", "paused".into()));
         }
         let mut out = vec![
-            section("Deployment", colors)
-                .child(kv(rows, colors))
+            bare_section("Deployment")
+                .child(kv(rows))
                 .into_any_element(),
         ];
         if let Some(store) = &self.related.replica_sets {
@@ -1736,18 +2185,6 @@ impl DetailsContent {
                 Some(SourceStatus::Ready(label)) => Some(label.clone()),
                 _ => None,
             });
-        let header = h_flex()
-            .gap(u(4.0))
-            .text_size(u(11.0))
-            .text_color(colors.text_dim)
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.to_uppercase()),
-            )
-            .when_some(source, |this, source| {
-                this.child(div().child(format!("· {source}")))
-            });
         let body = match (usage, &status) {
             (Some(usage), _) => {
                 let row = |label: &'static str,
@@ -1820,20 +2257,20 @@ impl DetailsContent {
                     Some(SourceStatus::Ready(_)) if !running => "Not running.".into(),
                     Some(SourceStatus::Ready(_)) => "Waiting for the first sample…".into(),
                 };
-                div()
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child(text)
-                    .into_any_element()
+                // An inline note: one quiet line under the label, no card.
+                return bare_section(title)
+                    .child(
+                        div()
+                            .px(u(4.0))
+                            .text_size(u(12.0))
+                            .text_color(colors.text_faint)
+                            .child(text),
+                    )
+                    .into_any_element();
             }
         };
-        v_flex()
-            .px(u(14.0))
-            .py(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(header)
+        section(title, colors)
+            .when_some(source, |this, source| this.trailing(source))
             .child(body)
             .into_any_element()
     }
@@ -1937,11 +2374,7 @@ impl DetailsContent {
             .render_node_usage(node, colors, cx)
             .into_iter()
             .collect();
-        out.push(
-            section("Capacity", colors)
-                .child(kv(rows, colors))
-                .into_any_element(),
-        );
+        out.push(bare_section("Capacity").child(kv(rows)).into_any_element());
         let taints: Vec<String> = array_at(node, "/spec/taints")
             .iter()
             .map(|t| match t["value"].as_str() {
@@ -1967,8 +2400,8 @@ impl DetailsContent {
             .collect();
         if !addresses.is_empty() {
             out.push(
-                section("Addresses", colors)
-                    .child(kv(addresses, colors))
+                bare_section("Addresses")
+                    .child(kv(addresses))
                     .into_any_element(),
             );
         }
@@ -1987,14 +2420,11 @@ impl DetailsContent {
             ("Cluster IP", str_at(svc, "/spec/clusterIP").to_string()),
         ];
         let ports = service_ports(svc);
-        let mut out = vec![
-            section("Service", colors)
-                .child(kv(rows, colors))
-                .when(!ports.is_empty(), |this| {
-                    this.child(self.port_list(ports, Some("Ports"), colors, cx))
-                })
-                .into_any_element(),
-        ];
+        let mut list = kv(rows);
+        if !ports.is_empty() {
+            list = list.row("Ports", self.port_list(ports, colors, cx));
+        }
+        let mut out = vec![bare_section("Service").child(list).into_any_element()];
         if let Some(store) = &self.related.endpoints {
             let addresses: Vec<String> = store
                 .read(cx)
@@ -2060,7 +2490,7 @@ impl DetailsContent {
                 str_at(&pv, "/spec/persistentVolumeReclaimPolicy").to_string(),
             ));
         }
-        let mut body = v_flex().gap(u(6.0)).child(kv(rows, colors));
+        let mut list = kv(rows);
         if !volume.is_empty() {
             let reference = ResourceRef::object(
                 target.cluster.clone(),
@@ -2068,25 +2498,17 @@ impl DetailsContent {
                 None,
                 volume.clone(),
             );
-            body = body.child(
-                h_flex()
-                    .gap(u(8.0))
-                    .text_size(u(12.0))
-                    .child(
-                        div()
-                            .w(u(104.0))
-                            .text_color(colors.text_dim)
-                            .child("Volume"),
-                    )
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(11.5))
-                            .child(link("pv", volume, reference, colors)),
-                    ),
+            list = list.row(
+                "Volume",
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(fonts::MONO)
+                    .text_size(u(11.5))
+                    .child(link("pv", volume, reference, colors)),
             );
         }
-        vec![section("Claim", colors).child(body).into_any_element()]
+        vec![bare_section("Claim").child(list).into_any_element()]
     }
 
     fn render_ingress(&self, ing: &Value, target: &Target, colors: &Colors) -> Vec<AnyElement> {
@@ -2162,7 +2584,6 @@ impl DetailsContent {
     fn port_list(
         &self,
         ports: Vec<PortRow>,
-        label: Option<&'static str>,
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2175,7 +2596,7 @@ impl DetailsContent {
             target.namespace.clone(),
             target.name.clone(),
         );
-        self.forward_rows(reference, ports, label, "", colors, cx)
+        self.forward_rows(reference, ports, "", colors, cx)
     }
 
     /// [`Self::port_list`] for the ports of `reference` (the shown object, or e.g. a Route's
@@ -2184,7 +2605,6 @@ impl DetailsContent {
         &self,
         reference: ResourceRef,
         ports: Vec<PortRow>,
-        label: Option<&'static str>,
         id: &str,
         colors: &Colors,
         cx: &mut Context<Self>,
@@ -2246,61 +2666,41 @@ impl DetailsContent {
                                 .child("forwarding…")
                                 .into_any_element(),
                         })
-                        .child(tooltip_wrap(
-                            "forward-stop-tip",
-                            "Stop the port-forward",
+                        .child(
                             IconButton::new(
                                 SharedString::from(format!("{id}forward-stop-{ix}")),
                                 IconName::X,
                             )
                             .icon_size(11.0)
+                            .tooltip("Stop the port-forward")
                             .on_click(move |_, window, cx| {
                                 window.dispatch_action(Box::new(StopForward(id)), cx)
                             }),
-                        ))
+                        )
                         .into_any_element(),
                 )
             } else {
                 let target = reference.clone();
                 let port = row.port;
                 Some(
-                    row_button(
-                        format!("{id}forward-{ix}"),
-                        IconName::ArrowRight,
-                        "Forward",
-                        colors,
-                    )
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(format!(
-                            "Forward port {port} to this machine"
-                        ))
-                        .build(window, cx)
-                    })
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(ForwardPort {
-                                target: target.clone(),
-                                port,
-                            }),
-                            cx,
-                        )
-                    })
-                    .into_any_element(),
+                    row_button(format!("{id}forward-{ix}"), IconName::ArrowRight, "Forward")
+                        .tooltip(format!("Forward port {port} to this machine"))
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(ForwardPort {
+                                    target: target.clone(),
+                                    port,
+                                }),
+                                cx,
+                            )
+                        })
+                        .into_any_element(),
                 )
             };
             list = list.child(
                 h_flex()
                     .gap(u(8.0))
                     .min_h(u(20.0))
-                    .when_some(label, |this, label| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .w(u(104.0))
-                                .text_color(colors.text_dim)
-                                .child(if ix == 0 { label } else { "" }),
-                        )
-                    })
                     .child(
                         div()
                             .flex_none()
@@ -2510,13 +2910,11 @@ impl DetailsContent {
             } else {
                 "Select a resource to see its details."
             };
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_color(colors.text_dim)
-                .child(message)
-                .into_any_element();
+            let empty = EmptyState::new(message);
+            return match self.target {
+                Some(_) => empty.into_any_element(),
+                None => empty.icon(IconName::Info).into_any_element(),
+            };
         };
         let mode = self.mode;
         let caps = ConnectionManager::try_global(cx)
@@ -2531,92 +2929,61 @@ impl DetailsContent {
         }
         let body = match mode {
             Mode::Summary => v_flex()
+                .pb(u(12.0))
                 .children(self.render_summary(&object, &target, cx))
                 .into_any_element(),
             Mode::Describe => self.render_describe(&object, &target, cx),
+            Mode::Events => match self.render_events(None, &colors, cx) {
+                Some(events) => v_flex().pb(u(12.0)).child(events).into_any_element(),
+                None => EmptyState::new("No events about this object.").into_any_element(),
+            },
             Mode::Yaml | Mode::Logs | Mode::Terminal | Mode::Files => {
                 match self.ensure_extra_view(mode, window, cx) {
                     Some(view) => div().size_full().child(view).into_any_element(),
-                    None => div()
-                        .p(u(14.0))
-                        .text_color(colors.text_dim)
-                        .child("Not available for this resource.")
-                        .into_any_element(),
+                    None => EmptyState::new("Not available for this resource.").into_any_element(),
                 }
             }
         };
-        let tab = |id: &'static str, label: &'static str, mode: Mode, current: Mode| {
-            let active = mode == current;
-            div()
-                .id(id)
-                .px(u(8.0))
-                .py(u(2.0))
-                .rounded(u(4.0))
-                .cursor_pointer()
-                .when(active, |this| {
-                    this.bg(colors.selection).text_color(colors.text)
-                })
-                .when(!active, |this| this.text_color(colors.text_dim))
-                .child(label)
+        let header = self.render_header(&object, &target, cx);
+        let actions = self.render_actions(&target, show_logs, show_terminal, show_files, cx);
+        let tab = |id: &'static str, label: &'static str, tab_mode: Mode| {
+            UnderlineTab::new(id, label)
+                .selected(tab_mode == mode)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_mode(tab_mode, cx)))
         };
+        // One row of tabs; a narrow dock scrolls it sideways instead of wrapping.
+        // Views of the object; Logs, Shell and Files open from the tiles and show as a tab only
+        // while open.
+        let opened = match mode {
+            Mode::Logs => Some(("logs", "Logs")),
+            Mode::Terminal => Some(("terminal", "Shell")),
+            Mode::Files => Some(("files", "Files")),
+            Mode::Summary | Mode::Describe | Mode::Events | Mode::Yaml => None,
+        };
+        let tabs = underline_tabs(&colors)
+            .id("details-tabs")
+            .overflow_x_scroll()
+            .child(tab("summary", "Overview", Mode::Summary))
+            .child(tab("yaml", "YAML", Mode::Yaml))
+            .child(tab("events", "Events", Mode::Events))
+            .child(tab("describe", "Describe", Mode::Describe))
+            .when_some(opened, |this, (id, label)| this.child(tab(id, label, mode)));
         v_flex()
             .size_full()
             .text_size(u(13.0))
             .text_color(colors.text)
-            .child(
-                h_flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .pl(u(10.0))
-                    // Room for the dock's pin button.
-                    .pr(u(34.0))
-                    .py(u(6.0))
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        tab("summary", "Summary", Mode::Summary, mode).on_click(
-                            cx.listener(|this, _, _, cx| this.set_mode(Mode::Summary, cx)),
-                        ),
-                    )
-                    .child(
-                        tab("describe", "Describe", Mode::Describe, mode).on_click(
-                            cx.listener(|this, _, _, cx| this.set_mode(Mode::Describe, cx)),
-                        ),
-                    )
-                    .child(
-                        tab("yaml", "YAML", Mode::Yaml, mode)
-                            .on_click(cx.listener(|this, _, _, cx| this.set_mode(Mode::Yaml, cx))),
-                    )
-                    .when(show_logs, |this| {
-                        this.child(
-                            tab("logs", "Logs", Mode::Logs, mode).on_click(
-                                cx.listener(|this, _, _, cx| this.set_mode(Mode::Logs, cx)),
-                            ),
-                        )
-                    })
-                    .when(show_terminal, |this| {
-                        this.child(tab("terminal", "Terminal", Mode::Terminal, mode).on_click(
-                            cx.listener(|this, _, _, cx| this.set_mode(Mode::Terminal, cx)),
-                        ))
-                    })
-                    .when(show_files, |this| {
-                        this.child(
-                            tab("files", "Files", Mode::Files, mode).on_click(
-                                cx.listener(|this, _, _, cx| this.set_mode(Mode::Files, cx)),
-                            ),
-                        )
-                    }),
-            )
+            .child(header)
+            .child(actions)
+            .child(tabs)
             .child(
                 div()
                     .id("details-scroll")
                     .flex_1()
                     .min_h_0()
-                    .when(matches!(mode, Mode::Summary | Mode::Describe), |this| {
-                        this.overflow_y_scroll()
-                    })
+                    .when(
+                        matches!(mode, Mode::Summary | Mode::Describe | Mode::Events),
+                        |this| this.overflow_y_scroll(),
+                    )
                     .when(mode == Mode::Describe, |this| this.overflow_x_scroll())
                     .child(body),
             )
@@ -2626,7 +2993,8 @@ impl DetailsContent {
 
 // ----- Dock panel -----
 
-/// The right-dock panel: follows [`ResourceSelection`] unless pinned.
+/// The right-dock panel: follows [`ResourceSelection`] unless pinned, and shows a view's
+/// [`Inspector`] details (a Helm release, a kubeconfig context) while they are set.
 pub struct DetailsPanel {
     content: Entity<DetailsContent>,
     pinned: bool,
@@ -2640,6 +3008,8 @@ impl DetailsPanel {
         let subscriptions = vec![
             cx.observe_global::<ResourceSelection>(|this, cx| this.selection_changed(cx)),
             cx.observe(&content, |_, _, cx| cx.notify()),
+            cx.observe_global::<Inspector>(|_, cx| cx.notify()),
+            cx.observe_global::<ActiveView>(|_, cx| cx.notify()),
         ];
         let mut this = Self {
             content,
@@ -2675,17 +3045,32 @@ impl Focusable for DetailsPanel {
 
 impl TabView for DetailsPanel {
     fn tab_title(&self, cx: &App) -> SharedString {
-        self.content.read(cx).title()
+        match Inspector::current(cx).filter(|_| !self.pinned) {
+            Some(custom) => custom.title.clone(),
+            None => self.content.read(cx).title(),
+        }
     }
 
-    fn tab_icon(&self, _: &App) -> Option<SharedString> {
-        Some(IconName::Info.path())
+    fn tab_icon(&self, cx: &App) -> Option<SharedString> {
+        Inspector::current(cx)
+            .filter(|_| !self.pinned)
+            .and_then(|custom| custom.icon.clone())
+            .or_else(|| Some(IconName::Info.path()))
     }
 }
 
 impl Render for DetailsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
+        // A pinned object stays; otherwise a view's custom details win.
+        if let Some(custom) = Inspector::current(cx).filter(|_| !self.pinned) {
+            return v_flex()
+                .track_focus(&self.focus)
+                .size_full()
+                .text_size(u(13.0))
+                .text_color(colors.text)
+                .child(custom.view.clone());
+        }
         let has_target = self.content.read(cx).target.is_some();
         v_flex()
             .track_focus(&self.focus)
@@ -2694,7 +3079,7 @@ impl Render for DetailsPanel {
             .child(self.content.clone())
             .when(has_target, |this| {
                 this.child(
-                    div().absolute().top(u(3.0)).right(u(8.0)).child(
+                    div().absolute().top(u(8.0)).right(u(10.0)).child(
                         IconButton::new(
                             "pin-details",
                             if self.pinned {
@@ -2828,6 +3213,151 @@ const KNOWN_KINDS: &[(&str, &str)] = &[
     ("verticalpodautoscalers", "VerticalPodAutoscaler"),
 ];
 
+/// Drops the ReplicaSet between a Deployment and its pods from an owner chain (nearest first).
+fn drop_deployment_replica_set(chain: &mut Vec<Owner>) {
+    if let [.., rs, top] = chain.as_slice()
+        && rs.kind == "ReplicaSet"
+        && top.kind == "Deployment"
+    {
+        chain.remove(chain.len() - 2);
+    }
+}
+
+/// Why a container gets the crash card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashIssue<'a> {
+    /// It restarted after a failed exit (or is backing off): shown whatever its current state.
+    Crashing,
+    /// It waits with a reason other than creating (image pull, config error…).
+    CantStart(&'a str),
+}
+
+/// Whether a container status earns the crash card: restarts after a non-zero exit, a
+/// `CrashLoopBackOff`, or a waiting reason that keeps it from starting.
+fn crash_issue(status: &Value) -> Option<CrashIssue<'_>> {
+    let waiting = status
+        .pointer("/state/waiting/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let failed_exit = status
+        .pointer("/lastState/terminated/exitCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    if waiting == "CrashLoopBackOff"
+        || (status.pointer("/restartCount").and_then(Value::as_i64) > Some(0) && failed_exit)
+    {
+        return Some(CrashIssue::Crashing);
+    }
+    (!matches!(waiting, "" | "ContainerCreating" | "PodInitializing"))
+        .then_some(CrashIssue::CantStart(waiting))
+}
+
+/// The crash card's facts, one per line: restarts, the last exit, the current state when the
+/// title doesn't already say it.
+fn crash_facts(status: &Value, issue: CrashIssue<'_>) -> Vec<String> {
+    let mut facts = vec![match int_at(status, "/restartCount") {
+        1 => "1 restart".to_string(),
+        n => format!("{n} restarts"),
+    }];
+    if let Some(last) = status.pointer("/lastState/terminated") {
+        let mut exit = format!("Last exit code {}", int_at(last, "/exitCode"));
+        match str_at(last, "/reason") {
+            "" => {}
+            reason => exit.push_str(&format!(" ({reason})")),
+        }
+        facts.push(exit);
+    }
+    let state = current_reason(status);
+    let said = match issue {
+        // The title says it keeps crashing and the exit line says how it ended: only a
+        // waiting reason other than the back-off adds anything.
+        CrashIssue::Crashing => {
+            state == "CrashLoopBackOff" || status.pointer("/state/terminated").is_some()
+        }
+        CrashIssue::CantStart(reason) => state == reason,
+    };
+    if !state.is_empty() && !said {
+        facts.push(state.to_string());
+    }
+    facts
+}
+
+/// Whether no container of `pod` has run yet (Pending, image pulls, creating): none is running
+/// or has terminated, now or before.
+fn never_started(pod: &Value) -> bool {
+    array_at(pod, "/status/containerStatuses").iter().all(|c| {
+        [
+            "/state/running",
+            "/state/terminated",
+            "/lastState/terminated",
+        ]
+        .iter()
+        .all(|p| c.pointer(p).is_none())
+    })
+}
+
+/// The header's state for a pod, in step with the crash card: a container's waiting reason
+/// first (`CrashLoopBackOff`, `ImagePullBackOff`), then a crash-looping container that is between
+/// restarts (kubectl's brief `Error`) as `CrashLoopBackOff`, else the table's status.
+fn header_pod_status(pod: &Value) -> (String, Tone) {
+    let status = pod_status(pod);
+    if status.reason.starts_with("Init:") || status.reason == "Terminating" {
+        return (status.reason.clone(), status.tone());
+    }
+    let containers = array_at(pod, "/status/containerStatuses");
+    let waiting = containers.iter().find_map(|c| {
+        c.pointer("/state/waiting/reason")
+            .and_then(Value::as_str)
+            .filter(|r| !matches!(*r, "" | "ContainerCreating" | "PodInitializing"))
+    });
+    if let Some(reason) = waiting {
+        return (reason.to_string(), status_tone(reason));
+    }
+    let looping = containers.iter().any(|c| {
+        c.pointer("/state/terminated").is_some() && crash_issue(c) == Some(CrashIssue::Crashing)
+    });
+    if looping && str_at(pod, "/spec/restartPolicy") != "Never" {
+        return ("CrashLoopBackOff".to_string(), Tone::Bad);
+    }
+    (status.reason.clone(), status.tone())
+}
+
+/// A pod the scheduler can't place (`PodScheduled` false): a warning card with the scheduler's
+/// reason and message (`0/2 nodes are available: …`).
+fn pending_issue(pod: &Value) -> Option<IssueCard> {
+    let (reason, message) = unscheduled(pod)?;
+    let title = match reason {
+        "" => "Pod isn't scheduled".to_string(),
+        reason => format!("Pod isn't scheduled: {reason}"),
+    };
+    let mut card = IssueCard::new(title)
+        .tone(Tone::Warning)
+        .text("No node can run it yet; it stays Pending until one can.");
+    if !message.is_empty() {
+        card = card.message(message.trim_end().to_string());
+    }
+    Some(card)
+}
+
+/// The `PodScheduled` condition's reason and message while a Pending pod isn't scheduled.
+fn unscheduled(pod: &Value) -> Option<(&str, &str)> {
+    if str_at(pod, "/status/phase") != "Pending" {
+        return None;
+    }
+    array_at(pod, "/status/conditions")
+        .iter()
+        .find(|c| str_at(c, "/type") == "PodScheduled" && str_at(c, "/status") == "False")
+        .map(|c| (str_at(c, "/reason"), str_at(c, "/message")))
+}
+
+/// The reason of a container's current state (`CrashLoopBackOff`, `Error`), empty while it runs.
+fn current_reason(status: &Value) -> &str {
+    ["/state/waiting/reason", "/state/terminated/reason"]
+        .iter()
+        .find_map(|p| status.pointer(p).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
 /// `pods` → `Pod`, for tabs opened before discovery finished.
 fn kind_guess(resource: &str) -> String {
     if let Some((_, kind)) = KNOWN_KINDS.iter().find(|(r, _)| *r == resource) {
@@ -2859,7 +3389,12 @@ impl TabView for DetailsView {
             Mode::Describe => format!("{name} · describe").into(),
             // `DetailsView` is only ever constructed with `Summary` or `Describe` (the two
             // top-level entry `ViewKind`s); the extra sub-tabs live inside `DetailsContent`.
-            Mode::Summary | Mode::Yaml | Mode::Logs | Mode::Terminal | Mode::Files => name.into(),
+            Mode::Summary
+            | Mode::Events
+            | Mode::Yaml
+            | Mode::Logs
+            | Mode::Terminal
+            | Mode::Files => name.into(),
         }
     }
 
@@ -2870,9 +3405,12 @@ impl TabView for DetailsView {
     fn view_request(&self, _: &App) -> Option<ViewRequest> {
         let kind = match self.mode {
             Mode::Describe => describe_view_kind(),
-            Mode::Summary | Mode::Yaml | Mode::Logs | Mode::Terminal | Mode::Files => {
-                ViewKind::Details
-            }
+            Mode::Summary
+            | Mode::Events
+            | Mode::Yaml
+            | Mode::Logs
+            | Mode::Terminal
+            | Mode::Files => ViewKind::Details,
         };
         Some(ViewRequest::for_resource(kind, self.target.clone()))
     }
@@ -2889,10 +3427,150 @@ impl Render for DetailsView {
     }
 }
 
+/// A line the kubelet writes instead of a container's log when it can't read it.
+fn is_kubelet_log_error(line: &str) -> bool {
+    line.starts_with("unable to retrieve container logs for ")
+        || line.starts_with("failed to try resolving symlinks in path ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn owner_row_skips_the_deployment_replica_set() {
+        let owner = |kind: &str, name: &str| Owner {
+            kind: kind.into(),
+            name: name.into(),
+            gvr: None,
+        };
+        let mut chain = vec![
+            owner("ReplicaSet", "payment-gateway-7d9f"),
+            owner("Deployment", "payment-gateway"),
+        ];
+        drop_deployment_replica_set(&mut chain);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].kind, "Deployment");
+        let mut job = vec![owner("Job", "backup-1"), owner("CronJob", "backup")];
+        drop_deployment_replica_set(&mut job);
+        assert_eq!(job.len(), 2);
+    }
+
+    #[test]
+    fn crash_card_stays_across_restarts() {
+        let crashed = |state: Value| {
+            json!({
+                "name": "app",
+                "restartCount": 3,
+                "state": state,
+                "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}},
+            })
+        };
+        // Running again, terminated (`Error`) and backing off all keep the card.
+        assert_eq!(
+            crash_issue(&crashed(json!({"running": {}}))),
+            Some(CrashIssue::Crashing)
+        );
+        assert_eq!(
+            crash_issue(&crashed(
+                json!({"terminated": {"exitCode": 1, "reason": "Error"}})
+            )),
+            Some(CrashIssue::Crashing)
+        );
+        assert_eq!(
+            crash_issue(&crashed(json!({"waiting": {"reason": "CrashLoopBackOff"}}))),
+            Some(CrashIssue::Crashing)
+        );
+        // A clean exit before a restart is no crash.
+        let clean = json!({
+            "restartCount": 1,
+            "state": {"running": {}},
+            "lastState": {"terminated": {"exitCode": 0}},
+        });
+        assert_eq!(crash_issue(&clean), None);
+        let pulling =
+            json!({"restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}});
+        assert_eq!(
+            crash_issue(&pulling),
+            Some(CrashIssue::CantStart("ImagePullBackOff"))
+        );
+        let creating =
+            json!({"restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}});
+        assert_eq!(crash_issue(&creating), None);
+    }
+
+    #[test]
+    fn crash_facts_are_separate_and_skip_what_the_title_says() {
+        let status = json!({
+            "name": "gateway",
+            "restartCount": 48,
+            "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+            "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}},
+        });
+        assert_eq!(
+            crash_facts(&status, CrashIssue::Crashing),
+            vec!["48 restarts", "Last exit code 1 (Error)"]
+        );
+        let erroring = json!({
+            "restartCount": 1,
+            "state": {"terminated": {"exitCode": 2, "reason": "Error"}},
+            "lastState": {"terminated": {"exitCode": 2}},
+        });
+        assert_eq!(
+            crash_facts(&erroring, CrashIssue::Crashing),
+            vec!["1 restart", "Last exit code 2"]
+        );
+    }
+
+    #[test]
+    fn header_state_follows_the_crash_loop() {
+        let between = json!({"spec": {"containers": [{"name": "app"}]}, "status": {
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "app", "restartCount": 5,
+                "state": {"terminated": {"exitCode": 1, "reason": "Error"}},
+                "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}},
+            }],
+        }});
+        assert_eq!(
+            header_pod_status(&between),
+            ("CrashLoopBackOff".into(), Tone::Bad)
+        );
+        let waiting = json!({"spec": {"containers": [{"name": "app"}]}, "status": {
+            "phase": "Running",
+            "containerStatuses": [{
+                "name": "app", "restartCount": 0,
+                "state": {"waiting": {"reason": "ImagePullBackOff"}},
+            }],
+        }});
+        assert_eq!(header_pod_status(&waiting).0, "ImagePullBackOff");
+        assert!(never_started(&waiting));
+        assert!(!never_started(&between));
+        let pending = json!({"status": {"phase": "Pending"}});
+        assert!(never_started(&pending));
+        assert_eq!(header_pod_status(&pending).0, "Pending");
+    }
+
+    #[test]
+    fn unscheduled_pods_get_the_scheduler_message() {
+        let pod = json!({"status": {"phase": "Pending", "conditions": [
+            {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+             "message": "0/2 nodes are available: 1 node(s) didn't match Pod's node affinity."}
+        ]}});
+        assert_eq!(
+            unscheduled(&pod),
+            Some((
+                "Unschedulable",
+                "0/2 nodes are available: 1 node(s) didn't match Pod's node affinity."
+            ))
+        );
+        assert!(pending_issue(&pod).is_some());
+        let scheduled = json!({"status": {"phase": "Pending", "conditions": [
+            {"type": "PodScheduled", "status": "True"}
+        ]}});
+        assert_eq!(unscheduled(&scheduled), None);
+    }
 
     // Labels, annotations and the rows of two key/value blocks sit under one parent.
     struct Sections;
@@ -2911,8 +3589,8 @@ mod tests {
                         .child(
                             section("Annotations", &colors).child(chips(vec!["a0".into()], true)),
                         )
-                        .child(section("One", &colors).child(kv(rows("v1"), &colors)))
-                        .child(section("Two", &colors).child(kv(rows("v2"), &colors))),
+                        .child(bare_section("One").child(kv(rows("v1"))))
+                        .child(bare_section("Two").child(kv(rows("v2")))),
                 ))
         }
     }
@@ -3056,6 +3734,44 @@ mod tests {
         assert!(selector_of("ConfigMap", &deployment).is_none());
         let service = json!({"spec": {"selector": {"app": "web"}}});
         assert_eq!(selector_of("Service", &service).unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_panel_shows_custom_details_while_their_tab_is_active(cx: &mut gpui::TestAppContext) {
+        struct Releases;
+        impl Render for Releases {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            kubyl_core::init(cx);
+            kubyl_settings::init_with_dir(cx, dir.path());
+            kubyl_ui::init(cx);
+            kubyl_resources::init(cx);
+        });
+        let scope = ViewRequest::new(ViewKind::Custom("helm".into()));
+        let (panel, cx) = cx.add_window_view(|_, cx| DetailsPanel::new(cx));
+        let owner = cx.new(|_| Releases);
+        owner.update(cx, |_, cx| {
+            let view = kubyl_core::inspector::delegate(cx, |_, _, _| div().into_any_element());
+            Inspector::show(
+                cx,
+                kubyl_core::CustomDetails::new("web", view).scope(Some(scope.clone())),
+            );
+        });
+        cx.update(|_, cx| cx.set_global(ActiveView(Some(scope.clone()))));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(panel.read(cx).tab_title(cx), "web"));
+        // Another tab: back to the selected object (none here).
+        cx.update(|_, cx| cx.set_global(ActiveView(Some(ViewRequest::new(ViewKind::Overview)))));
+        cx.update(|_, cx| assert_ne!(panel.read(cx).tab_title(cx), "web"));
+        // Its owner closed: gone for good.
+        cx.update(|_, cx| cx.set_global(ActiveView(Some(scope.clone()))));
+        drop(owner);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_ne!(panel.read(cx).tab_title(cx), "web"));
     }
 
     #[gpui::test]

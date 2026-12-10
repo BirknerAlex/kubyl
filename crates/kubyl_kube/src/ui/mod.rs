@@ -12,7 +12,7 @@ mod switcher;
 use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, PathPromptOptions, Window, actions};
-use kubyl_core::actions::{AddKubeconfig, OpenView, SwitchCluster};
+use kubyl_core::actions::{AddKubeconfig, OpenView, ScopeActiveTab, SwitchCluster};
 use kubyl_core::{
     ActionRegistry, ActionSpec, ChromeRegistry, ClusterId, Notification, NotificationCenter,
     ViewKind, ViewRegistry, ViewRequest,
@@ -77,9 +77,19 @@ pub(crate) fn init(cx: &mut App) {
     // When the user asks for an OIDC cluster that needs a sign-in, show the modal.
     let manager = ConnectionManager::global(cx);
     cx.subscribe(&manager, |_, event: &crate::ConnectionEvent, cx| {
-        if let crate::ConnectionEvent::SignInRequested(id) = event {
-            let id = id.clone();
-            with_active_window(cx, move |window, cx| open_sign_in(id, window, cx));
+        match event {
+            crate::ConnectionEvent::SignInRequested(id) => {
+                let id = id.clone();
+                with_active_window(cx, move |window, cx| open_sign_in(id, window, cx));
+            }
+            // A context's id changed: its folder follows.
+            crate::ConnectionEvent::Rekeyed { from, to } => {
+                kubyl_settings::State::update::<kubyl_kube_core::folders::ClusterFolders>(
+                    cx,
+                    |folders| folders.rekey(from.as_str(), to.as_str()),
+                );
+            }
+            _ => {}
         }
     })
     .detach();
@@ -137,8 +147,29 @@ pub fn add_paths(paths: Vec<PathBuf>, cx: &mut App) {
     ConnectionManager::global(cx).update(cx, |m, cx| m.add_sources(paths, cx));
 }
 
-/// Makes `id` the active cluster and connects it. An OIDC cluster without a valid session
-/// opens the sign-in modal (through [`crate::ConnectionEvent::SignInRequested`]).
-pub fn switch_to(id: &ClusterId, _window: &mut Window, cx: &mut App) {
-    ConnectionManager::global(cx).update(cx, |m, cx| m.activate(id, cx));
+/// Moves the active tab to `id` (the workspace handles [`ScopeActiveTab`]): a list shows the
+/// same kind there, other tabs open the cluster's Overview. An OIDC cluster without a valid
+/// session opens the sign-in modal (through [`crate::ConnectionEvent::SignInRequested`]).
+pub fn switch_to(id: &ClusterId, window: &mut Window, cx: &mut App) {
+    window.dispatch_action(
+        Box::new(ScopeActiveTab {
+            cluster: id.clone(),
+            namespaces: None,
+        }),
+        cx,
+    );
+}
+
+/// Shows `cluster` and `namespace` (`None` = all) in the title bar, connecting the cluster,
+/// the way activating a tab of it does: other tabs keep their scope. For views about to open a
+/// tab in that scope.
+pub fn show_scope(cluster: &ClusterId, namespace: Option<String>, cx: &mut App) {
+    let context = kubyl_core::TabContext {
+        cluster: cluster.clone(),
+        namespace: match namespace {
+            Some(namespace) => kubyl_core::TabNamespace::One(namespace),
+            None => kubyl_core::TabNamespace::All,
+        },
+    };
+    ConnectionManager::global(cx).update(cx, |m, cx| m.follow_tab(&context, cx));
 }

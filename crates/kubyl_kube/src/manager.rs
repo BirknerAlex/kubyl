@@ -16,14 +16,14 @@ use kubyl_core::host::{Hosts, hosted};
 use kubyl_core::{ActiveContext, ClusterBadge, ClusterId, ClusterIds, TabContext, spawn_kube};
 pub use kubyl_kube_core::manager::{
     BadgeInfo, Cluster, ConnectionEvent, ConnectionState, KubeEffect, KubeState, ManagerCore,
-    Namespaces,
+    Namespaces, RecentScope,
 };
 use kubyl_settings::{Settings, State};
 use kubyl_ui::ActiveColors as _;
 
 use crate::access::{self, AccessQuery};
 use crate::kubeconfig;
-use crate::settings::{ColorTagExt as _, ContextSettings, KubeSettings};
+use crate::settings::{ColorTag, ColorTagExt as _, ContextSettings, KubeSettings};
 
 /// Theme colors of connection states.
 pub trait ConnectionStateExt {
@@ -152,6 +152,11 @@ impl ConnectionManager {
 
     pub fn color(&self, id: &ClusterId, cx: &App) -> Hsla {
         self.core.color_tag(id).color(cx.colors())
+    }
+
+    /// The color tag of a context: its own, or the default it gets among the others.
+    pub fn color_tag(&self, id: &ClusterId) -> ColorTag {
+        self.core.color_tag(id)
     }
 
     /// Re-reads every source.
@@ -365,8 +370,26 @@ impl ConnectionManager {
         });
     }
 
-    /// Keeps the last namespace used in each group (state.json).
+    /// The namespace `id` starts in (its default, its kubeconfig's, or the one last used).
+    pub fn initial_namespace(&self, id: &ClusterId) -> Option<String> {
+        self.core.initial_namespace(id)
+    }
+
+    /// Scopes used last, newest first.
+    pub fn recent_scopes(&self) -> Vec<RecentScope> {
+        self.core.recent_scopes()
+    }
+
+    /// Keeps the last namespace used in each group, and the recent scopes (state.json).
     fn remember_namespace(&mut self, cx: &mut Context<Self>) {
+        let active = ActiveContext::global(cx);
+        if let Some(cluster) = &active.cluster {
+            let scope = RecentScope {
+                cluster: cluster.id.clone(),
+                namespace: active.namespace.as_ref().map(|n| n.to_string()),
+            };
+            hosted(self, cx, |core, host| core.remember_scope(scope, host));
+        }
         let active = ActiveContext::global(cx);
         let (Some(cluster), Some(namespace)) = (&active.cluster, &active.namespace) else {
             return;

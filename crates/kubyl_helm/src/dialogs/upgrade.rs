@@ -11,7 +11,6 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -21,7 +20,10 @@ use kubyl_helm_core::cmd::{self, Mode, UpgradeSpec, ValuesMode, WriteOptions};
 use kubyl_helm_core::decode::Release;
 use kubyl_helm_core::preview;
 use kubyl_helm_core::repo::{self, ChartRef};
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Icon, IconName, ProdBadge, Segment, Segmented, dropdown_button, fonts,
+    h_flex, u, v_flex,
+};
 
 use super::preview::{PreviewKind, PreviewPane};
 use super::{
@@ -526,38 +528,32 @@ impl UpgradeDialog {
             let current = self.chart.clone();
             let candidates = self.candidates.clone();
             let weak = cx.entity().downgrade();
-            return MenuButton::new("upgrade-chart")
-                .outline()
-                .w_full()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(u(6.0))
-                        .child(div().font_family(fonts::MONO).text_size(u(12.0)).child(
-                            current.as_ref().map(|c| c.label()).unwrap_or_else(|| {
-                                "Pick the repository the release comes from…".into()
+            return dropdown_button(
+                "upgrade-chart",
+                current
+                    .as_ref()
+                    .map(|c| c.label())
+                    .unwrap_or_else(|| "Pick the repository the release comes from…".into()),
+                None,
+                &colors,
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for chart in &candidates {
+                    let weak = weak.clone();
+                    let pick = chart.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(chart.label())
+                            .checked(current.as_ref() == Some(chart))
+                            .on_click(move |_, window, cx| {
+                                let pick = pick.clone();
+                                weak.update(cx, |this, cx| this.set_chart(pick, window, cx))
+                                    .ok();
                             }),
-                        ))
-                        .child(div().flex_1())
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |mut menu, _, _| {
-                    for chart in &candidates {
-                        let weak = weak.clone();
-                        let pick = chart.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(chart.label())
-                                .checked(current.as_ref() == Some(chart))
-                                .on_click(move |_, window, cx| {
-                                    let pick = pick.clone();
-                                    weak.update(cx, |this, cx| this.set_chart(pick, window, cx))
-                                        .ok();
-                                }),
-                        );
-                    }
-                    menu
-                })
-                .into_any_element();
+                    );
+                }
+                menu
+            })
+            .into_any_element();
         }
         match &self.chart {
             Some(chart) => div()
@@ -610,22 +606,7 @@ impl UpgradeDialog {
             })
             .collect();
         let weak = cx.entity().downgrade();
-        MenuButton::new("upgrade-version")
-            .outline()
-            .w_full()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(u(6.0))
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .child(label),
-                    )
-                    .child(div().flex_1())
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        dropdown_button("upgrade-version", label, None, &colors)
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.max_h(px(320.0)).scrollable(true);
                 for (version, label) in &items {
@@ -756,30 +737,30 @@ impl UpgradeDialog {
                     .gap(u(6.0))
                     .child(widgets::dialog_title("Values", &colors))
                     .child(div().w(u(8.0)))
-                    .child(widgets::toggle_chip(
-                        "upgrade-values-edit",
-                        "Edit current values",
-                        self.values_mode == Values::Edit,
-                        cx.listener(|this, _, window, cx| {
-                            this.set_values_mode(Values::Edit, window, cx)
-                        }),
-                    ))
-                    .child(widgets::toggle_chip(
-                        "upgrade-values-reuse",
-                        "Reuse values",
-                        self.values_mode == Values::Reuse,
-                        cx.listener(|this, _, window, cx| {
-                            this.set_values_mode(Values::Reuse, window, cx)
-                        }),
-                    ))
-                    .child(widgets::toggle_chip(
-                        "upgrade-values-reset",
-                        "Reset to chart defaults",
-                        self.values_mode == Values::Reset,
-                        cx.listener(|this, _, window, cx| {
-                            this.set_values_mode(Values::Reset, window, cx)
-                        }),
-                    )),
+                    .child(
+                        Segmented::new()
+                            .child(
+                                Segment::new("upgrade-values-edit", "Edit current values")
+                                    .selected(self.values_mode == Values::Edit)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_values_mode(Values::Edit, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Segment::new("upgrade-values-reuse", "Reuse values")
+                                    .selected(self.values_mode == Values::Reuse)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_values_mode(Values::Reuse, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Segment::new("upgrade-values-reset", "Reset to chart defaults")
+                                    .selected(self.values_mode == Values::Reset)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_values_mode(Values::Reset, window, cx)
+                                    })),
+                            ),
+                    ),
             )
             .child(div().flex_1().min_h_0().child(self.values.clone()))
             .child(widgets::muted(

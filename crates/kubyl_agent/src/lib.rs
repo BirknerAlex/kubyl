@@ -18,7 +18,7 @@ mod status;
 
 pub use kubyl_agent_core::{acp, agents, mcp, policy, settings, thread, tools};
 
-use gpui::{App, KeyBinding, Window, actions, div, prelude::*, px};
+use gpui::{App, Window, actions, div, prelude::*, px};
 use gpui_component::WindowExt as _;
 use kubyl_agent_core::thread::ContextChip;
 use kubyl_core::actions::AskAgent;
@@ -90,7 +90,12 @@ pub fn init_with(live: bool, cx: &mut App) {
             .available_when(|target: &ResourceRef, _: &ClusterCaps| target.is_object()),
     );
     ActionRegistry::register(cx, ActionSpec::new("Agent: Show Agent Output", ShowOutput));
-    cx.bind_keys([KeyBinding::new("secondary-?", TogglePanel, None)]);
+    cx.bind_keys([kubyl_core::keys::binding(
+        "secondary-?",
+        TogglePanel,
+        None,
+        cx,
+    )]);
 
     cx.on_action(|_: &TogglePanel, cx| {
         with_window(cx, |window, cx| {
@@ -252,14 +257,14 @@ pub(crate) fn show_output(agent: &str, window: &mut Window, cx: &mut App) {
                 content.child(
                     v_flex()
                         .gap(u(10.0))
-                        .child(div().text_size(u(14.0)).child(format!("{title}: output")))
+                        .child(div().text_size(u(15.0)).child(format!("{title}: output")))
                         .child(
                             div()
                                 .id("agent-output-text")
                                 .max_h(px(420.0))
                                 .overflow_y_scroll()
                                 .p(u(8.0))
-                                .rounded(u(4.0))
+                                .rounded(u(6.0))
                                 .bg(colors.background)
                                 .font_family(kubyl_ui::fonts::MONO)
                                 .text_size(u(11.5))

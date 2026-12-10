@@ -12,7 +12,10 @@ use gpui::{
 use gpui_component::input::Input;
 use jiff::Timestamp;
 use kubyl_core::{ClusterId, ColumnDef, ColumnWidth, spawn_kube};
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, Selectable, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Chip, Colors, EmptyState, FilterChip, Icon, IconName, KvList, Section,
+    Selectable, filter_field, fonts, h_flex, kv_link, padded_card, u, v_flex, view_bar,
+};
 use serde_json::Value;
 
 use super::{AlertsView, widgets};
@@ -296,10 +299,12 @@ impl AlertsView {
             .iter()
             .any(|c| self.state(c, cx).is_some_and(|s| s.has_rules()));
         if !has_rules {
-            return self.focus_area().child(widgets::empty(
-                "Rules come from Prometheus' rules API. No Prometheus was found for this cluster (phase 07's discovery), or alerts.clusters.<cluster>.rules is off.",
-                &colors,
-            )).into_any_element();
+            return self
+                .focus_area()
+                .child(EmptyState::new("No alerting rules").icon(IconName::ListChecks).hint(
+                    "Rules come from Prometheus' rules API. No Prometheus was found for this cluster, or alerts.clusters.<cluster>.rules is off.",
+                ))
+                .into_any_element();
         }
         let mut total = 0;
         let mut firing = 0;
@@ -323,93 +328,70 @@ impl AlertsView {
             .focus_handle(cx)
             .is_focused(window);
         let problems_only = self.options.rules_problems_only;
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(38.0))
-            .px(u(14.0))
-            .gap(u(6.0))
+        // The view bar: chips with their counts │ filter │ a stale-rules warning.
+        let problems = firing + pending + failing;
+        let breakdown: SharedString =
+            format!("{firing} firing · {pending} pending · {failing} failing").into();
+        let stale: Option<SharedString> =
+            (!errors.is_empty()).then(|| format!("Rules are stale: {}", errors.join("; ")).into());
+        let toolbar = view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_size(u(12.5))
             .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{total} rules")),
-            )
-            .when(firing > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.red)
-                        .child(format!("{firing} firing")),
-                )
-            })
-            .when(pending > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.yellow)
-                        .child(format!("· {pending} pending")),
-                )
-            })
-            .when(failing > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.red)
-                        .child(format!("· {failing} failing")),
-                )
-            })
-            .when(!errors.is_empty(), |this| {
-                this.child(
-                    div()
-                        .truncate()
-                        .text_color(colors.yellow)
-                        .child(format!("· rules are stale: {}", errors.join("; "))),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("rules-problems-only")
-                    .cursor_pointer()
-                    .child(
-                        kubyl_ui::Chip::new("Only firing, pending or failing")
-                            .selected(problems_only),
-                    )
+                FilterChip::new("rules-all", "All")
+                    .count(total)
+                    .selected(!problems_only)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.options.rules_problems_only = !this.options.rules_problems_only;
+                        this.options.rules_problems_only = false;
                         this.save_options(cx);
                         cx.notify();
                     })),
             )
+            .when(problems > 0 || problems_only, |this| {
+                let alert = (problems > 0).then_some(colors.red);
+                this.child(
+                    FilterChip::new("rules-problems-only", "Firing, pending or failing")
+                        .count(problems)
+                        .dot(colors.red)
+                        .alert(alert)
+                        .selected(problems_only)
+                        .tooltip(breakdown)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.options.rules_problems_only = true;
+                            this.save_options(cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(kubyl_ui::vsep(&colors))
             .child(
-                div()
-                    .flex_none()
-                    .w(u(200.0))
-                    .h(u(sizes::CONTROL))
-                    .px(u(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(u(7.0))
-                    .rounded(u(5.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(if focused {
-                        colors.accent
-                    } else {
-                        colors.border
-                    })
-                    .child(Icon::new(IconName::Funnel).size(12.0))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.rules_filter)
-                                .appearance(false)
-                                .text_size(u(12.0)),
-                        ),
+                filter_field(focused, &colors).child(
+                    div().flex_1().min_w_0().text_color(colors.text).child(
+                        Input::new(&self.rules_filter)
+                            .appearance(false)
+                            .text_size(u(12.5)),
                     ),
-            );
+                ),
+            )
+            .when_some(stale, |this, stale| {
+                this.child(
+                    div()
+                        .id("rules-stale")
+                        .flex_none()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(14.0)
+                                .color(colors.yellow),
+                        )
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(stale.clone()).build(window, cx)
+                        }),
+                )
+            });
         let rows = self.rule_rows(cx);
         let columns = self.rule_columns();
         let body = if rows.is_empty() {
-            widgets::empty("No rules match.", &colors)
+            EmptyState::new("No rules match.").into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -510,7 +492,7 @@ impl AlertsView {
                                 let cluster = cluster.clone();
                                 this.child(div().text_color(colors.text_faint).child("·"))
                                     .child(
-                                        widgets::link(
+                                        kv_link(
                                             SharedString::from(format!("rule-object-{index}")),
                                             format!("{ns}/{obj}"),
                                             &colors,
@@ -582,39 +564,34 @@ impl AlertsView {
         };
         let rule_section = self.render_rule_section(cluster, rule, cx);
         let labels = (!rule.labels.is_empty()).then(|| {
-            widgets::section("Labels", &colors).child(h_flex().flex_wrap().gap(u(5.0)).children(
-                rule.labels.iter().enumerate().map(|(ix, (k, v))| {
-                    widgets::label_chip_as(("label", ix as u64), k, v, &colors)
-                }),
-            ))
+            Section::new("section-labels", "Labels").child(
+                padded_card(&colors).text_size(u(12.0)).child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(u(5.0))
+                        .children(rule.labels.iter().enumerate().map(|(ix, (k, v))| {
+                            Chip::new(format!("{k}={v}"))
+                                .mono()
+                                .selectable_as(("label", ix as u64))
+                        })),
+                ),
+            )
         });
-        let annotations =
-            (!rule.annotations.is_empty()).then(|| {
-                widgets::section("Annotations", &colors).child(
-                    v_flex().gap(u(4.0)).text_size(u(12.0)).children(
-                        rule.annotations.iter().enumerate().map(|(ix, (k, v))| {
-                            h_flex()
-                                .items_start()
-                                .gap(u(8.0))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(u(96.0))
-                                        .text_color(colors.text_dim)
-                                        .child(Selectable::new(
-                                            ("annotation-key", ix as u64),
-                                            k.clone(),
-                                        )),
-                                )
-                                .child(
-                                    div().flex_1().min_w_0().whitespace_normal().child(
-                                        Selectable::new(("annotation", ix as u64), v.clone()),
-                                    ),
-                                )
-                        }),
-                    ),
-                )
-            });
+        let annotations = (!rule.annotations.is_empty()).then(|| {
+            Section::new("section-annotations", "Annotations").child(
+                rule.annotations
+                    .iter()
+                    .enumerate()
+                    .fold(KvList::new(), |list, (ix, (k, v))| {
+                        list.row(
+                            k.clone(),
+                            div()
+                                .whitespace_normal()
+                                .child(Selectable::new(("annotation", ix as u64), v.clone())),
+                        )
+                    }),
+            )
+        });
         let show = rule.name.clone();
         let close = cx.listener(|this, _, _, cx| {
             this.rule_details_open = false;
@@ -662,7 +639,7 @@ impl AlertsView {
                             .child(
                                 div()
                                     .font_family(fonts::MONO)
-                                    .text_size(u(13.5))
+                                    .text_size(u(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(Selectable::new("name", rule.name.clone())),
                             )
@@ -681,25 +658,27 @@ impl AlertsView {
                                         Selectable::new("group", format!("group {}", rule.group)),
                                     )),
                             )
-                            .child(widgets::text_button(
-                                "rule-show-alerts",
-                                "Show its alerts",
-                                &colors,
-                                {
-                                    let weak = cx.entity().downgrade();
-                                    move |_, window, cx| {
-                                        let show = show.clone();
-                                        weak.update(cx, |this, cx| {
-                                            this.show_rule_alerts(&show, window, cx)
-                                        })
-                                        .ok();
-                                    }
-                                },
-                            )),
+                            .child(kv_link("rule-show-alerts", "Show its alerts", &colors, {
+                                let weak = cx.entity().downgrade();
+                                move |_, window, cx| {
+                                    let show = show.clone();
+                                    weak.update(cx, |this, cx| {
+                                        this.show_rule_alerts(&show, window, cx)
+                                    })
+                                    .ok();
+                                }
+                            })),
                     )
-                    .child(rule_section)
-                    .children(labels)
-                    .children(annotations),
+                    .child(
+                        v_flex()
+                            .px(u(12.0))
+                            .pt(u(10.0))
+                            .pb(u(14.0))
+                            .gap(u(14.0))
+                            .child(rule_section)
+                            .children(labels)
+                            .children(annotations),
+                    ),
             );
         kubyl_ui::SelectionScope::new(("rule-details", cx.entity_id().as_u64()), panel)
             .into_any_element()

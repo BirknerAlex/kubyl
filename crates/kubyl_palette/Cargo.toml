@@ -17,6 +17,7 @@ kubyl_palette_core.workspace = true
 kubyl_xray_core.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
+jiff.workspace = true
 kubyl_core.workspace = true
 kubyl_explorer.workspace = true
 kubyl_kube.workspace = true

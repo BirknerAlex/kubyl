@@ -1,6 +1,7 @@
-//! The Helm releases list (board 7, phase 12): the releases of a cluster with a details pane
-//! (summary, history, resources). The Operators tab renders it on its "Helm releases" sub-tab;
-//! values, manifest and notes open in the release's own tab ([`crate::release`]).
+//! The Helm releases list (board 7, phase 12): the releases of a cluster, failed and pending
+//! first. The selected release (summary, history, resources) shows in the right dock's Details
+//! panel ([`kubyl_core::Inspector`]). The Operators tab renders the list on its "Helm releases"
+//! sub-tab; values, manifest and notes open in the release's own tab ([`crate::release`]).
 //!
 //! The view owns its selection, keys and details; the embedding view owns the filter and passes
 //! the query in ([`ReleasesView::set_query`]).
@@ -9,19 +10,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
     IntoElement, Render, ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
     actions, div, prelude::*, px, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
+use kubyl_core::inspector::delegate;
 use kubyl_core::{
-    ActionRegistry, ActionSpec, ClusterId, ColumnDef, ColumnWidth, Gvk, ResourceRef, Tone,
-    ViewRegistry, ViewRequest, spawn_kube,
+    ActionRegistry, ActionSpec, ActiveView, ClusterId, ColumnDef, ColumnWidth, CustomDetails, Gvk,
+    Gvr, Inspector, ResourceRef, Tone, ViewKind, ViewRegistry, ViewRequest, spawn_kube,
 };
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Chip, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Chip, Colors, EmptyState, FilterChip, Icon, IconName, IssueCard, KvList,
+    Pill, Section, StatusPill, dropdown_button, fonts, h_flex, kv_link, kv_mono, kv_text, sizes, u,
+    v_flex,
+};
 
 use crate::present::{self, ManifestObject};
 use crate::release::ReleaseTab;
@@ -31,7 +36,8 @@ use crate::widgets;
 /// Key context of the list (keys work there, never in the embedding view's filter).
 pub const CONTEXT: &str = "HelmReleases";
 
-const ROW_HEIGHT: f32 = 32.0;
+/// One-line rows: the release name, then its namespace.
+const ROW_HEIGHT: f32 = sizes::TABLE_ROW;
 
 actions!(
     helm_releases,
@@ -123,7 +129,7 @@ pub fn status_tone(status: &str) -> Tone {
         "failed" => Tone::Bad,
         "superseded" | "uninstalled" => Tone::Muted,
         "uninstalling" => Tone::Warning,
-        s if s.starts_with("pending") => Tone::Info,
+        s if s.starts_with("pending") => Tone::Warning,
         _ => Tone::Neutral,
     }
 }
@@ -143,34 +149,25 @@ pub fn snapshot(cluster: &ClusterId, cx: &App) -> Option<Arc<Snapshot>> {
     Helm::global(cx)?.read(cx).snapshot(cluster, cx)
 }
 
-/// `5 releases in 3 namespaces · 1 failed`, for a toolbar.
-pub fn summary(cluster: &ClusterId, cx: &App) -> String {
-    let Some(snapshot) = snapshot(cluster, cx) else {
-        return String::new();
-    };
-    let namespaces: std::collections::BTreeSet<&str> = snapshot
-        .releases
-        .iter()
-        .map(|r| r.namespace.as_str())
-        .collect();
-    let failed = snapshot
-        .releases
-        .iter()
-        .filter(|r| r.latest().status == "failed")
-        .count();
-    let mut text = format!(
-        "{} releases in {} namespaces",
-        snapshot.releases.len(),
-        namespaces.len()
-    );
-    if failed > 0 {
-        text.push_str(&format!(" · {failed} failed"));
-    }
-    text
+/// The status chips over the list (`All · Failing · Pending`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusFilter {
+    Failing,
+    Pending,
 }
 
-/// The release list of one cluster with its details pane.
+impl StatusFilter {
+    fn matches(self, status: &str) -> bool {
+        match self {
+            StatusFilter::Failing => status == "failed",
+            StatusFilter::Pending => status.starts_with("pending") || status == "uninstalling",
+        }
+    }
+}
+
+/// The release list of one cluster; its selection's details go to the Details panel.
 pub struct ReleasesView {
+    status: Option<StatusFilter>,
     cluster: ClusterId,
     /// Namespace the list is limited to (opened from a favorite).
     namespace: Option<String>,
@@ -178,7 +175,13 @@ pub struct ReleasesView {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     selected: Option<String>,
+    /// The selected release shows in the Details panel (the Details action toggles it).
     details_open: bool,
+    /// The tab the list lives in: its details show while that tab is active.
+    scope: Option<ViewRequest>,
+    /// The details view for the panel (built once) and the key last published to it.
+    inspector: Option<AnyView>,
+    published: Option<Option<String>>,
     /// The keys of the rows, in order (keyboard navigation).
     keys: Vec<String>,
     /// The rows the list shows (built on render, read by its `uniform_list`).
@@ -200,8 +203,17 @@ impl ReleasesView {
         if let Some(manager) = ConnectionManager::try_global(cx) {
             subscriptions.push(cx.observe(&manager, |_, _, cx| cx.notify()));
         }
+        // Activating the tab puts its release back into the Details panel.
+        subscriptions.push(cx.observe_global::<ActiveView>(|this, cx| {
+            if this.scope.is_some() && ActiveView::get(cx) == this.scope.as_ref() {
+                this.published = None;
+                this.sync_inspector(cx);
+            }
+        }));
         let lease = Helm::watch(&cluster, cx);
+        let scope = Some(operators_request(&cluster));
         Self {
+            status: None,
             cluster,
             namespace: None,
             query: String::new(),
@@ -209,6 +221,9 @@ impl ReleasesView {
             scroll: UniformListScrollHandle::new(),
             selected: None,
             details_open: true,
+            scope,
+            inspector: None,
+            published: None,
             keys: Vec::new(),
             rows: Vec::new(),
             resources: None,
@@ -219,6 +234,53 @@ impl ReleasesView {
 
     pub fn cluster(&self) -> &ClusterId {
         &self.cluster
+    }
+
+    /// The tab the list is embedded in (default: the cluster's Operators tab). Its details show
+    /// in the Details panel while that tab is active; `None` shows them whatever tab is.
+    pub fn set_scope(&mut self, scope: Option<ViewRequest>, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.published = None;
+        self.sync_inspector(cx);
+    }
+
+    /// The list is hidden (the embedding view shows another sub-tab): its release leaves the
+    /// Details panel until the list is shown again (renders).
+    pub fn hide_details(&mut self, cx: &mut Context<Self>) {
+        self.published = None;
+        Inspector::clear(cx);
+    }
+
+    /// Puts the selected release into the Details panel, or clears it.
+    fn sync_inspector(&mut self, cx: &mut Context<Self>) {
+        let key = self.details_open.then(|| self.selected.clone()).flatten();
+        if self.published.as_ref() == Some(&key) {
+            return;
+        }
+        let row = key.as_ref().and_then(|_| self.selected_release(cx));
+        let Some(row) = row else {
+            self.published = Some(key);
+            Inspector::clear(cx);
+            return;
+        };
+        let view = match &self.inspector {
+            Some(view) => view.clone(),
+            None => {
+                let view = delegate(cx, Self::render_details);
+                self.inspector = Some(view.clone());
+                view
+            }
+        };
+        let shown = Inspector::show(
+            cx,
+            CustomDetails::new(row.name.clone(), view)
+                .icon(IconName::Anchor.path())
+                .scope(self.scope.clone()),
+        );
+        // A background tab publishes again once it's active.
+        if shown {
+            self.published = Some(key);
+        }
     }
 
     /// The filter (lowercase words, all must match).
@@ -249,6 +311,7 @@ impl ReleasesView {
         }
         self.selected = Some(key);
         self.details_open = true;
+        self.sync_inspector(cx);
         cx.notify();
     }
 
@@ -269,6 +332,7 @@ impl ReleasesView {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
         self.selected = Some(key);
+        self.sync_inspector(cx);
         cx.notify();
     }
 
@@ -279,6 +343,7 @@ impl ReleasesView {
         {
             self.selected = Some(first);
         }
+        self.sync_inspector(cx);
         cx.notify();
     }
 
@@ -296,7 +361,8 @@ impl ReleasesView {
             .cloned()
     }
 
-    /// The rows after the namespace and the filter, sorted by name.
+    /// The rows after the namespace and the filter: failed and pending releases first (they
+    /// need attention), then by name.
     fn build_rows(&mut self, snapshot: &Snapshot) {
         let query = self.query.trim().to_lowercase();
         let namespace = self.namespace.clone();
@@ -304,6 +370,7 @@ impl ReleasesView {
             .releases
             .iter()
             .filter(|r| namespace.as_ref().is_none_or(|ns| &r.namespace == ns))
+            .filter(|r| self.status.is_none_or(|f| f.matches(&r.latest().status)))
             .filter(|r| {
                 query.is_empty() || {
                     let chart = r.summary().map(|s| s.chart_label()).unwrap_or_default();
@@ -315,8 +382,13 @@ impl ReleasesView {
             })
             .cloned()
             .collect();
-        self.rows
-            .sort_by(|a, b| (&a.name, &a.namespace).cmp(&(&b.name, &b.namespace)));
+        self.rows.sort_by(|a, b| {
+            (attention_rank(&a.latest().status), &a.name, &a.namespace).cmp(&(
+                attention_rank(&b.latest().status),
+                &b.name,
+                &b.namespace,
+            ))
+        });
         self.keys = self.rows.iter().map(release_key).collect();
         if self.selected.is_none()
             && let Some(first) = self.keys.first().cloned()
@@ -326,17 +398,15 @@ impl ReleasesView {
     }
 
     fn columns(&self) -> Vec<ColumnDef> {
-        let details = self.details_open && self.selected.is_some();
-        let mut columns = vec![
+        vec![
             ColumnDef::new(
                 "name",
-                "Name",
+                "Release",
                 ColumnWidth::Flex {
-                    weight: 1.1,
-                    min: 150.0,
+                    weight: 1.2,
+                    min: 170.0,
                 },
             ),
-            ColumnDef::new("namespace", "Namespace", ColumnWidth::Fixed(116.0)),
             ColumnDef::new(
                 "chart",
                 "Chart",
@@ -345,20 +415,11 @@ impl ReleasesView {
                     min: 150.0,
                 },
             ),
-        ];
-        if !details {
-            columns.push(ColumnDef::new(
-                "app",
-                "App version",
-                ColumnWidth::Fixed(96.0),
-            ));
-        }
-        columns.extend([
-            ColumnDef::new("revision", "Revision", ColumnWidth::Fixed(76.0)),
+            ColumnDef::new("app", "App", ColumnWidth::Fixed(96.0)),
+            ColumnDef::new("revision", "Rev", ColumnWidth::Fixed(56.0)),
             ColumnDef::new("status", "Status", ColumnWidth::Fixed(140.0)),
-            ColumnDef::new("updated", "Updated", ColumnWidth::Fixed(70.0)),
-        ]);
-        columns
+            ColumnDef::new("updated", "Updated", ColumnWidth::Fixed(80.0)),
+        ]
     }
 
     fn render_problem(
@@ -373,44 +434,38 @@ impl ReleasesView {
             .unwrap_or_default();
         let cluster = self.cluster.clone();
         let current = scope.clone();
-        let menu = MenuButton::new("helm-scope")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .child(format!(
-                        "Namespace: {}",
-                        scope.unwrap_or_else(|| "all".into())
-                    ))
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.max_h(px(360.0)).scrollable(true);
-                let pick = |value: Option<String>| {
-                    let cluster = cluster.clone();
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        if let Some(helm) = Helm::global(cx) {
-                            let value = value.clone();
-                            helm.update(cx, |h, cx| h.set_scope(&cluster, value, cx));
-                        }
+        let menu = dropdown_button(
+            "helm-scope",
+            scope.unwrap_or_else(|| "All namespaces".into()),
+            None,
+            &colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.max_h(px(360.0)).scrollable(true);
+            let pick = |value: Option<String>| {
+                let cluster = cluster.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(helm) = Helm::global(cx) {
+                        let value = value.clone();
+                        helm.update(cx, |h, cx| h.set_scope(&cluster, value, cx));
                     }
-                };
-                menu = menu.item(
-                    PopupMenuItem::new("All namespaces (needs list on secrets cluster-wide)")
-                        .checked(current.is_none())
-                        .on_click(pick(None)),
-                );
-                for ns in &namespaces {
-                    menu = menu.item(
-                        PopupMenuItem::new(ns.clone())
-                            .checked(current.as_ref() == Some(ns))
-                            .on_click(pick(Some(ns.clone()))),
-                    );
                 }
-                menu
-            });
+            };
+            menu = menu.item(
+                PopupMenuItem::new("All namespaces (needs list on secrets cluster-wide)")
+                    .checked(current.is_none())
+                    .on_click(pick(None)),
+            );
+            for ns in &namespaces {
+                menu = menu.item(
+                    PopupMenuItem::new(ns.clone())
+                        .checked(current.as_ref() == Some(ns))
+                        .on_click(pick(Some(ns.clone()))),
+                );
+            }
+            menu
+        });
         h_flex()
             .flex_none()
             .px(u(12.0))
@@ -448,6 +503,8 @@ impl ReleasesView {
                         cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                             this.focus.focus(window, cx);
                             this.selected = Some(key.clone());
+                            this.details_open = true;
+                            this.sync_inspector(cx);
                             cx.notify();
                             if event.click_count() == 2 {
                                 this.open_release(None, window, cx);
@@ -503,55 +560,72 @@ impl ReleasesView {
         self.resources = Some((key, HelmResources::Loading(task)));
     }
 
-    fn render_details(&mut self, row: ReleaseRow, cx: &mut Context<Self>) -> AnyElement {
+    /// The selected release for the Details panel: summary, history, resources.
+    fn render_details(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.selected_release(cx) else {
+            return EmptyState::new("Select a release.").into_any_element();
+        };
         self.ensure_resources(&row, cx);
         let colors = cx.colors().clone();
         let latest = row.latest().clone();
-        let mut summary = widgets::plain_section(&colors).child(
-            h_flex()
-                .gap(u(10.0))
-                .child(widgets::pill(
-                    latest.status.clone(),
-                    status_tone(&latest.status),
-                    &colors,
-                ))
-                .child(
-                    div()
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child(format!(
-                            "revision {} · {} ago",
-                            latest.revision,
-                            widgets::ago(latest.modified)
-                        )),
-                ),
-        );
+        let writable = !crate::cli::read_only(&self.cluster, cx);
+        let failed = latest.status == "failed";
+        let description = row.summary().and_then(|s| s.description.clone());
+        let mut summary = widgets::plain_section().when(failed, |this| {
+            let can_roll_back = writable && row.revisions.len() > 1;
+            this.child(
+                IssueCard::new(format!("Rev {} failed", latest.revision))
+                    .when_some(description.clone(), |this, d| this.message(d))
+                    .when(can_roll_back, |this| {
+                        this.action(
+                            Button::new("release-issue-rollback")
+                                .small()
+                                .icon(IconName::RotateCcw)
+                                .label("Roll back…")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.rollback(window, cx)),
+                                ),
+                        )
+                    }),
+            )
+        });
         match &row.summary {
             SummaryState::Ready(s) => {
-                let mut rows = vec![
-                    (
+                let rows = KvList::new()
+                    .row(
                         "Chart",
-                        widgets::kv_mono(format!("{} {}", s.chart.name, s.chart.version)),
-                    ),
-                    (
+                        kv_mono("chart", format!("{} {}", s.chart.name, s.chart.version)),
+                    )
+                    .row(
                         "App version",
-                        widgets::kv_mono(s.chart.app_version.clone().unwrap_or_else(|| "—".into())),
-                    ),
-                ];
-                if let Some(first) = s.first_deployed {
-                    rows.push((
+                        kv_mono(
+                            "app-version",
+                            s.chart.app_version.clone().unwrap_or_else(|| "—".into()),
+                        ),
+                    )
+                    .row_opt(
                         "First deployed",
-                        widgets::kv_text(format!("{} ago", widgets::ago(Some(first)))),
-                    ));
-                }
-                if let Some(description) = &s.description {
-                    rows.push(("Description", widgets::kv_text(description.clone())));
-                }
-                rows.push((
-                    "Stored in",
-                    widgets::kv_text(format!("{}s · {}", row.driver.label(), latest.object)),
-                ));
-                summary = summary.child(widgets::kv(rows, &colors));
+                        s.first_deployed.map(|first| {
+                            kv_text(
+                                "first-deployed",
+                                format!("{} ago", widgets::ago(Some(first))),
+                            )
+                        }),
+                    )
+                    .row_opt(
+                        "Description",
+                        s.description
+                            .clone()
+                            .map(|description| kv_text("description", description)),
+                    )
+                    .row(
+                        "Stored in",
+                        kv_text(
+                            "stored-in",
+                            format!("{}s · {}", row.driver.label(), latest.object),
+                        ),
+                    );
+                summary = summary.child(rows);
             }
             SummaryState::Loading => {
                 summary = summary.child(
@@ -570,76 +644,56 @@ impl ReleasesView {
                 ));
             }
         }
-        let writable = !crate::cli::read_only(&self.cluster, cx);
-        summary = summary
-            .child(
-                h_flex()
-                    .pt(u(4.0))
-                    .gap(u(6.0))
-                    .child(
-                        Button::new("release-open")
-                            .primary()
-                            .icon(IconName::Anchor)
-                            .label("Open release")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_release(None, window, cx)
-                            })),
+        // One primary action; the rest wait in "⋯" (Uninstall last, after a separator).
+        let weak = cx.entity().downgrade();
+        let can_roll_back = row.revisions.len() > 1;
+        let more = kubyl_ui::dropdown_icon_button("release-more", IconName::Ellipsis, &colors)
+            .flex_none()
+            .tooltip("More actions")
+            .dropdown_menu(move |mut menu, _, _| {
+                let run = |f: fn(&mut ReleasesView, &mut Window, &mut Context<ReleasesView>)| {
+                    let weak = weak.clone();
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        weak.update(cx, |this, cx| f(this, window, cx)).ok();
+                    }
+                };
+                if writable {
+                    menu = menu
+                        .item(PopupMenuItem::new("Upgrade…").on_click(run(ReleasesView::upgrade)))
+                        .item(
+                            PopupMenuItem::new("Roll back…")
+                                .disabled(!can_roll_back)
+                                .on_click(run(ReleasesView::rollback)),
+                        );
+                }
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("Copy helm command…")
+                            .on_click(run(ReleasesView::commands)),
                     )
-                    .when(writable, |this| {
-                        this.child(
-                            Button::new("release-upgrade")
-                                .icon(IconName::ArrowUp)
-                                .label("Upgrade…")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.upgrade(window, cx)),
-                                ),
-                        )
-                    }),
-            )
-            .when(writable, |this| {
-                this.child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .child(
-                            Button::new("release-rollback")
-                                .icon(IconName::RotateCcw)
-                                .label("Roll back…")
-                                .disabled(row.revisions.len() < 2)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.rollback(window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("release-uninstall")
-                                .danger()
-                                .icon(IconName::Trash)
-                                .label("Uninstall…")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.uninstall(window, cx)),
-                                ),
+                    .item(PopupMenuItem::new("Ask agent").on_click(run(ReleasesView::ask_agent)));
+                if writable {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Uninstall…").on_click(run(ReleasesView::uninstall)),
+                    );
+                }
+                menu
+            });
+        summary = summary.child(
+            h_flex()
+                .pt(u(4.0))
+                .gap(u(6.0))
+                .child(
+                    Button::new("release-open")
+                        .primary()
+                        .icon(IconName::Anchor)
+                        .label("Open release")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_release(None, window, cx)),
                         ),
                 )
-            })
-            .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .child(
-                        Button::new("release-ask")
-                            .ghost()
-                            .icon(IconName::Zap)
-                            .label("Ask agent")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.ask_agent(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("release-commands")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label("Copy helm command…")
-                            .on_click(cx.listener(|this, _, window, cx| this.commands(window, cx))),
-                    ),
-            );
+                .child(more),
+        );
         if let Some(op) = crate::ops::HelmOps::global(cx).and_then(|ops| {
             ops.read(cx)
                 .running_on(&self.cluster, &row.namespace, &row.name)
@@ -647,7 +701,7 @@ impl ReleasesView {
         }) {
             summary = summary.child(widgets::note(
                 IconName::RefreshCw,
-                colors.accent,
+                colors.yellow,
                 op,
                 &colors,
             ));
@@ -666,33 +720,23 @@ impl ReleasesView {
                 &colors,
             ));
         }
-        let mut history = widgets::section("History", &colors);
-        for revision in row.revisions.iter().take(10) {
-            history = history.child(
-                h_flex()
-                    .gap(u(8.0))
-                    .py(u(2.0))
-                    .text_size(u(12.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(u(28.0))
-                            .font_family(fonts::MONO)
-                            .child(revision.revision.to_string()),
-                    )
-                    .child(div().flex_1().child(widgets::pill(
-                        revision.status.clone(),
-                        status_tone(&revision.status),
-                        &colors,
-                    )))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_family(fonts::MONO)
-                            .text_color(colors.text_dim)
-                            .child(widgets::ago(revision.modified)),
-                    ),
-            );
+        let mut history = Section::new("section-history", "History");
+        let shown = row.revisions.len().min(10);
+        for (index, revision) in row.revisions.iter().take(10).enumerate() {
+            let note = (index == 0).then(|| description.clone()).flatten();
+            history = history.child(widgets::timeline_item(
+                ("release-revision", index),
+                widgets::TimelineEntry {
+                    revision: revision.revision,
+                    status: revision.status.clone(),
+                    tone: status_tone(&revision.status),
+                    when: format!("{} ago", widgets::ago(revision.modified)),
+                    note: note.filter(|_| !failed),
+                    current: index == 0,
+                    last: index + 1 == shown,
+                },
+                &colors,
+            ));
         }
         if row.revisions.len() > 10 {
             history = history.child(
@@ -706,7 +750,9 @@ impl ReleasesView {
             Some(HelmResources::Ready(objects)) => {
                 let mut own: Vec<&ManifestObject> = objects.iter().filter(|o| !o.hook).collect();
                 own.sort_by_key(|o| (present::kind_rank(&o.kind), o.kind.clone(), o.name.clone()));
-                let mut section = widgets::section(format!("Resources · {}", own.len()), &colors);
+                let section = Section::new("section-resources", "Resources").count(own.len());
+                // In a card, like every other key/value list in the dock.
+                let mut list = KvList::new();
                 let discovery = ConnectionManager::try_global(cx)
                     .and_then(|m| m.read(cx).discovery(&self.cluster));
                 for (i, object) in own.iter().take(14).enumerate() {
@@ -729,48 +775,32 @@ impl ReleasesView {
                             object.name.clone(),
                         ))
                     });
-                    section = section.child(
-                        h_flex()
-                            .gap(u(8.0))
-                            .text_size(u(12.0))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(u(96.0))
-                                    .truncate()
-                                    .text_color(colors.text_dim)
-                                    .child(object.kind.clone()),
+                    list = list.row(
+                        object.kind.clone(),
+                        match target {
+                            Some(target) => kv_link(
+                                ("release-object", i),
+                                object.name.clone(),
+                                &colors,
+                                move |_, window, cx| {
+                                    let kind = ViewRegistry::object_view(cx, &target.gvr);
+                                    window.dispatch_action(
+                                        Box::new(OpenView(ViewRequest::for_resource(
+                                            kind,
+                                            target.clone(),
+                                        ))),
+                                        cx,
+                                    );
+                                },
                             )
-                            .child(match target {
-                                Some(target) => widgets::link(
-                                    ("release-object", i),
-                                    object.name.clone(),
-                                    &colors,
-                                    move |_, window, cx| {
-                                        let kind = ViewRegistry::object_view(cx, &target.gvr);
-                                        window.dispatch_action(
-                                            Box::new(OpenView(ViewRequest::for_resource(
-                                                kind,
-                                                target.clone(),
-                                            ))),
-                                            cx,
-                                        );
-                                    },
-                                )
-                                .flex_1()
-                                .font_family(fonts::MONO)
-                                .text_size(u(11.5))
-                                .into_any_element(),
-                                None => div()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(fonts::MONO)
-                                    .text_size(u(11.5))
-                                    .child(object.name.clone())
-                                    .into_any_element(),
-                            }),
+                            .font_family(fonts::MONO)
+                            .text_size(u(11.5))
+                            .into_any_element(),
+                            None => kv_mono(("release-object", i), object.name.clone()),
+                        },
                     );
                 }
+                let mut section = section.when(!list.is_empty(), |this| this.child(list));
                 if own.len() > 14 {
                     section = section.child(
                         div()
@@ -781,53 +811,67 @@ impl ReleasesView {
                 }
                 section
             }
-            Some(HelmResources::Failed(err)) => widgets::section("Resources", &colors).child(
-                widgets::note(IconName::TriangleAlert, colors.yellow, err.clone(), &colors),
-            ),
-            _ => widgets::section("Resources", &colors).child(
+            Some(HelmResources::Failed(err)) => Section::new("section-resources", "Resources")
+                .child(widgets::note(
+                    IconName::TriangleAlert,
+                    colors.yellow,
+                    err.clone(),
+                    &colors,
+                )),
+            _ => Section::new("section-resources", "Resources").child(
                 div()
                     .text_size(u(12.0))
                     .text_color(colors.text_dim)
                     .child("Reading the manifest…"),
             ),
         };
+        let version = row.summary().map(|s| s.chart.version.clone());
         v_flex()
-            .flex_none()
-            .w(u(350.0))
-            .h_full()
-            .bg(colors.panel)
-            .border_l_1()
-            .border_color(colors.border)
+            .size_full()
+            .text_color(colors.text)
             .child(
-                h_flex()
+                v_flex()
                     .flex_none()
-                    .h(u(36.0))
-                    .px(u(12.0))
-                    .gap(u(8.0))
+                    .px(u(16.0))
+                    .pt(u(14.0))
+                    .pb(u(12.0))
+                    .gap(u(6.0))
                     .border_b_1()
                     .border_color(colors.border_variant)
-                    .child(Icon::new(IconName::Anchor).size(14.0).color(colors.accent))
+                    .child(
+                        h_flex()
+                            .gap(u(6.0))
+                            .text_size(u(11.0))
+                            .text_color(colors.text_faint)
+                            .child(Icon::new(IconName::Anchor).size(13.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Helm release · {}", row.namespace)),
+                            ),
+                    )
                     .child(
                         div()
-                            .flex_1()
+                            .min_w_0()
                             .truncate()
-                            .font_family(fonts::MONO)
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(u(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(row.name.clone()),
                     )
                     .child(
-                        div()
-                            .text_size(u(11.5))
-                            .text_color(colors.text_dim)
-                            .child(row.namespace.clone()),
-                    )
-                    .child(
-                        kubyl_ui::IconButton::new("release-details-close", IconName::X)
-                            .icon_size(13.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.details_open = false;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap(u(5.0))
+                            .flex_wrap()
+                            .child(StatusPill::new(
+                                latest.status.clone(),
+                                status_tone(&latest.status),
+                            ))
+                            .child(Pill::neutral(format!("rev {}", latest.revision)))
+                            .when_some(version.filter(|v| !v.is_empty()), |this, v| {
+                                this.child(Pill::neutral(v).mono())
+                            }),
                     ),
             )
             .child(
@@ -837,8 +881,8 @@ impl ReleasesView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(summary)
-                    .child(history)
-                    .child(resources),
+                    .child(widgets::plain_section().child(history))
+                    .child(widgets::plain_section().child(resources)),
             )
             .into_any_element()
     }
@@ -967,11 +1011,13 @@ impl Render for ReleasesView {
             .on_action(cx.listener(|this, _: &AskAgent, window, cx| this.ask_agent(window, cx)));
         let Some(snapshot) = snapshot(&self.cluster, cx) else {
             self.keys.clear();
+            self.defer_sync(cx);
             return v_flex()
                 .size_full()
-                .child(focus_area.child(widgets::empty("Connecting to the cluster…", &colors)));
+                .child(focus_area.child(EmptyState::new("Connecting to the cluster…")));
         };
         self.build_rows(&snapshot);
+        self.defer_sync(cx);
         let namespace = self.namespace.clone();
         let mut banners: Vec<AnyElement> = Vec::new();
         if let Some(problem) = &snapshot.problem {
@@ -1003,7 +1049,7 @@ impl Render for ReleasesView {
             );
         }
         let body = if self.rows.is_empty() {
-            widgets::empty(
+            EmptyState::new(
                 if snapshot.loading {
                     "Loading Helm releases…"
                 } else if snapshot.releases.is_empty() {
@@ -1012,16 +1058,20 @@ impl Render for ReleasesView {
                     } else {
                         "No Helm releases (Kubyl reads Helm 3 releases stored in Secrets or ConfigMaps)."
                     }
+                } else if self.status.is_some() {
+                    "No releases with this status."
                 } else {
                     "No releases match the filter."
                 },
-                &colors,
             )
+            .into_any_element()
         } else {
             let columns = self.columns();
             v_flex()
                 .flex_1()
                 .min_h_0()
+                .border_t_1()
+                .border_color(colors.border_variant)
                 .child(widgets::header(&columns, &colors))
                 .child(
                     uniform_list(
@@ -1036,18 +1086,114 @@ impl Render for ReleasesView {
                 )
                 .into_any_element()
         };
-        let details = self
-            .details_open
-            .then(|| self.selected_release(cx))
-            .flatten()
-            .map(|row| self.render_details(row, cx));
         v_flex().size_full().children(banners).child(
             focus_area
                 .items_start()
-                .child(v_flex().flex_1().min_w_0().h_full().child(body))
-                .children(details),
+                .child(v_flex().flex_1().min_w_0().h_full().child(body)),
         )
     }
+}
+
+impl ReleasesView {
+    /// The status chips (`All · Failing · Pending`) for the host's view bar, right after its
+    /// sub-tab switcher. Zero-count chips hide unless selected; "All" always shows.
+    pub fn status_chips(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let Some(snapshot) = snapshot(&self.cluster, cx) else {
+            return div().into_any_element();
+        };
+        let namespace = self.namespace.clone();
+        let (failing, pending, total) = snapshot
+            .releases
+            .iter()
+            .filter(|r| namespace.as_ref().is_none_or(|ns| &r.namespace == ns))
+            .fold((0, 0, 0), |(f, p, t), r| {
+                let status = &r.latest().status;
+                (
+                    f + usize::from(StatusFilter::Failing.matches(status)),
+                    p + usize::from(StatusFilter::Pending.matches(status)),
+                    t + 1,
+                )
+            });
+        let chip = |id: &'static str,
+                    label: &'static str,
+                    count: usize,
+                    dot: Option<gpui::Hsla>,
+                    filter: Option<StatusFilter>,
+                    cx: &mut Context<Self>| {
+            if count == 0 && filter.is_some() && self.status != filter {
+                return None;
+            }
+            let alert = dot.filter(|_| count > 0);
+            Some(
+                FilterChip::new(id, label)
+                    .count(count)
+                    .when_some(alert, |this, dot| this.dot(dot))
+                    .alert(alert)
+                    .selected(self.status == filter)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.status = if this.status == filter { None } else { filter };
+                        cx.notify();
+                    })),
+            )
+        };
+        h_flex()
+            .flex_none()
+            .gap(u(6.0))
+            .children(chip("helm-chip-all", "All", total, None, None, cx))
+            .children(chip(
+                "helm-chip-failing",
+                "Failing",
+                failing,
+                Some(colors.red),
+                Some(StatusFilter::Failing),
+                cx,
+            ))
+            .children(chip(
+                "helm-chip-pending",
+                "Pending",
+                pending,
+                Some(colors.yellow),
+                Some(StatusFilter::Pending),
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// After a render picked a selection (the first row) or lost it: publishes it once the
+    /// frame is done (a global set during render would redraw the dock mid-frame).
+    fn defer_sync(&mut self, cx: &mut Context<Self>) {
+        let key = self.details_open.then(|| self.selected.clone()).flatten();
+        if self.published.as_ref() == Some(&key) {
+            return;
+        }
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| this.sync_inspector(cx)).ok();
+        });
+    }
+}
+
+/// Failed releases first, then pending ones (an interrupted operation blocks new ones), then
+/// the rest.
+fn attention_rank(status: &str) -> u8 {
+    if StatusFilter::Failing.matches(status) {
+        0
+    } else if StatusFilter::Pending.matches(status) {
+        1
+    } else {
+        2
+    }
+}
+
+/// The request of the cluster's Operators tab, which embeds the list (see
+/// `kubyl_operators::view::request`; the embedder may set another with
+/// [`ReleasesView::set_scope`]).
+fn operators_request(cluster: &ClusterId) -> ViewRequest {
+    ViewRequest::for_resource(
+        ViewKind::Operators,
+        ResourceRef::list(cluster.clone(), Gvr::new("", "", ""), None),
+    )
 }
 
 /// What to do about a release left `pending-*` (an interrupted install, upgrade or rollback).
@@ -1086,10 +1232,46 @@ fn cell(row: &ReleaseRow, column: &str, colors: &Colors) -> AnyElement {
             .into_any_element()
     };
     match column {
-        "name" => widgets::mono(row.name.clone()),
-        "namespace" => dim(row.namespace.clone()),
+        "name" => h_flex()
+            .min_w_0()
+            .gap(u(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .truncate()
+                    .child(row.name.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(u(11.5))
+                    .text_color(colors.text_faint)
+                    .child(row.namespace.clone()),
+            )
+            .into_any_element(),
         "chart" => match (&row.summary, summary) {
-            (_, Some(s)) => widgets::mono(s.chart_label()),
+            (_, Some(s)) => h_flex()
+                .min_w_0()
+                .gap(u(5.0))
+                .font_family(fonts::MONO)
+                .text_size(u(12.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .truncate()
+                        .child(s.chart.name.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.text_faint)
+                        .child(s.chart.version.clone()),
+                )
+                .into_any_element(),
             (SummaryState::Failed(_), _) => dim("unreadable".into()),
             _ => dim("…".into()),
         },
@@ -1105,12 +1287,17 @@ fn cell(row: &ReleaseRow, column: &str, colors: &Colors) -> AnyElement {
             .text_size(u(12.0))
             .child(row.latest().revision.to_string())
             .into_any_element(),
-        "status" => widgets::pill(
+        "status" => StatusPill::new(
             row.latest().status.clone(),
             status_tone(&row.latest().status),
-            colors,
-        ),
-        "updated" => dim(widgets::ago(row.latest().modified)),
+        )
+        .into_any_element(),
+        "updated" => div()
+            .truncate()
+            .text_size(u(12.0))
+            .text_color(colors.text_faint)
+            .child(format!("{} ago", widgets::ago(row.latest().modified)))
+            .into_any_element(),
         _ => div().into_any_element(),
     }
 }

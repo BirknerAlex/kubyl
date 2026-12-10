@@ -61,7 +61,7 @@ impl RenderOnce for Meter {
             .relative()
             .flex_none()
             .h(u(5.0))
-            .rounded(u(3.0))
+            .rounded_full()
             .bg(colors.bar_track)
             .map(|this| match self.width {
                 Some(width) => this.w(u(width)),
@@ -70,7 +70,7 @@ impl RenderOnce for Meter {
             .child(
                 div()
                     .h_full()
-                    .rounded(u(3.0))
+                    .rounded_full()
                     .bg(color)
                     .w(relative(self.percent / 100.0)),
             )

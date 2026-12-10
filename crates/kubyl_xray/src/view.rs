@@ -20,8 +20,8 @@ use kubyl_kube::ConnectionManager;
 use kubyl_resources::store::find_resource;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
 use kubyl_ui::{
-    ActiveColors, Chip, DataTable, DataTableEvent, Icon, IconName, TableDelegate, TreeNode, fonts,
-    h_flex, sizes, u, v_flex,
+    ActiveColors, DataTable, DataTableEvent, Icon, IconName, Segment, Segmented, TableDelegate,
+    TreeNode, filter_field, h_flex, u, v_flex, view_bar, vsep,
 };
 use kubyl_xray_core::{Filter, Health, Inputs, Node, Root, Row, build, flatten};
 use serde_json::Value;
@@ -595,17 +595,19 @@ impl XrayView {
                 .any(|s| !s.read(cx).status().is_settled())
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
+        let focused = self
+            .filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
             .child(
                 h_flex()
+                    .flex_none()
                     .gap(u(6.0))
                     .text_color(colors.text_dim)
                     .child(Icon::new(IconName::Network).color(colors.accent))
@@ -627,29 +629,16 @@ impl XrayView {
                         self.root.title().to_lowercase()
                     )),
             )
+            .child(vsep(&colors))
             .child(
-                div()
+                filter_field(focused, &colors)
                     .key_context(FILTER_CONTEXT)
                     .on_action(cx.listener(Self::clear_filter))
                     .on_action(cx.listener(Self::focus_tree_action))
-                    .flex_none()
-                    .w(u(300.0))
-                    .h(u(sizes::CONTROL))
-                    .px(u(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(u(7.0))
-                    .rounded(u(5.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(if self.filter_error.is_some() {
-                        colors.red
-                    } else {
-                        colors.border
+                    .max_w(u(360.0))
+                    .when(self.filter_error.is_some(), |this| {
+                        this.border_color(colors.red)
                     })
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.0))
-                    .child(Icon::new(IconName::Funnel).size(12.0))
                     .child(
                         div()
                             .flex_1()
@@ -658,13 +647,14 @@ impl XrayView {
                     ),
             )
             .child(div().flex_1())
-            .children(Root::ALL.map(|root| {
-                div()
-                    .id(SharedString::from(format!("xray-root-{}", root.id())))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_root(root, cx)))
-                    .child(Chip::new(root.id()).selected(self.root == root))
-            }))
+            .child(Segmented::new().children(Root::ALL.map(|root| {
+                Segment::new(
+                    SharedString::from(format!("xray-root-{}", root.id())),
+                    root.id(),
+                )
+                .selected(self.root == root)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_root(root, cx)))
+            })))
     }
 }
 
@@ -706,9 +696,9 @@ impl TabView for XrayView {
 }
 
 impl Render for XrayView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = self.render_toolbar(window, cx);
         let empty = self.rows.borrow().is_empty();
         let body = if empty {
             let text = if self.loading(cx) {

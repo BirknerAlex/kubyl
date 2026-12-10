@@ -19,7 +19,10 @@ use kubyl_core::{ClusterId, DetailsSection, EditNotice, ResourceRef};
 use kubyl_resources::{
     ResourceSelection, ResourceStore, ResourceStores, StoreHandle, StoreKey, object_key,
 };
-use kubyl_ui::{ActiveColors, Button, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, IconName, KvList, Pill, Section, StatusPill, Toggle, card, fonts, h_flex,
+    kv_link, kv_mono, kv_text, u, v_flex,
+};
 use serde_json::Value;
 
 use crate::actions;
@@ -235,8 +238,8 @@ impl Render for ManagedSection {
             // Label tracking without such an Application: Helm's label, not Argo CD's.
             None if managed.via_label => return div().into_any_element(),
             None => {
-                return widgets::section("Argo CD", &colors)
-                    .child(
+                return padded(
+                    Section::new("argo-managed", "Argo CD").child(
                         div()
                             .text_size(u(12.0))
                             .text_color(colors.text_dim)
@@ -244,8 +247,9 @@ impl Render for ManagedSection {
                                 "Tracked by Argo CD app {} (not found).",
                                 managed.app_name
                             )),
-                    )
-                    .into_any_element();
+                    ),
+                )
+                .into_any_element();
             }
         };
         let policy = app.policy();
@@ -257,34 +261,47 @@ impl Render for ManagedSection {
             "Changes made here show as out of sync until the app is synced."
         };
         let open = target.clone();
-        widgets::section("Argo CD", &colors)
-            .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .text_size(u(12.0))
-                    .child("Managed by Argo CD app")
-                    .child(widgets::link(
-                        "argo-managed-by",
-                        app.name().to_string(),
-                        &colors,
-                        move |_, window, cx| actions::open_app(open.clone(), None, window, cx),
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap(u(12.0))
-                    .text_size(u(12.0))
-                    .child(widgets::sync_pill(app.sync(), &colors))
-                    .child(widgets::health_pill(app.health(), &colors)),
-            )
-            .child(
-                div()
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child(note),
-            )
-            .into_any_element()
+        padded(
+            Section::new("argo-managed", "Argo CD")
+                .child(
+                    h_flex()
+                        .gap(u(6.0))
+                        .text_size(u(12.0))
+                        .child("Managed by Argo CD app")
+                        .child(kv_link(
+                            "argo-managed-by",
+                            app.name().to_string(),
+                            &colors,
+                            move |_, window, cx| actions::open_app(open.clone(), None, window, cx),
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap(u(12.0))
+                        .text_size(u(12.0))
+                        .child(StatusPill::new(
+                            app.sync().label(),
+                            widgets::sync_tone(app.sync()),
+                        ))
+                        .child(StatusPill::new(
+                            app.health().label(),
+                            widgets::health_tone(app.health()),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(u(12.0))
+                        .text_color(colors.text_dim)
+                        .child(note),
+                ),
+        )
+        .into_any_element()
     }
+}
+
+/// A details section with the padding of the other details sections.
+fn padded(section: Section) -> gpui::Div {
+    div().px(u(12.0)).pt(u(10.0)).pb(u(4.0)).child(section)
 }
 
 /// The dock summary of an Application.
@@ -370,33 +387,43 @@ impl Render for AppDock {
                         actions::open_app(open_target.clone(), None, window, cx)
                     }),
             );
-        let status = widgets::section("Argo CD application", &colors)
+        let status = Section::new("argo-dock-status", "Argo CD application")
             .child(
                 h_flex()
-                    .gap(u(10.0))
+                    .gap(u(5.0))
                     .flex_wrap()
-                    .text_size(u(12.0))
-                    .child(widgets::sync_pill(app.sync(), &colors))
-                    .child(widgets::health_pill(app.health(), &colors))
+                    .child(
+                        Pill::new(app.sync().label(), widgets::sync_tone(app.sync()))
+                            .icon(IconName::Diff),
+                    )
+                    .child(Pill::new(
+                        app.health().label(),
+                        widgets::health_tone(app.health()),
+                    ))
                     .when_some(app.activity(), |this, activity| {
-                        this.child(widgets::activity_chip(&activity, &colors))
+                        this.child(
+                            kubyl_ui::Pill::new(activity.label(), kubyl_core::Tone::Warning)
+                                .icon(IconName::RefreshCw),
+                        )
                     }),
             )
             .child(buttons);
         let out_of_sync = app.out_of_sync();
-        let mut drift = widgets::section(
-            format!(
-                "Out of sync · {} of {} resources",
-                out_of_sync.len(),
-                app.status.resources.len()
-            ),
-            &colors,
-        );
+        let mut drift = Section::new("argo-dock-drift", "Out of sync").count(format!(
+            "{} of {} resources",
+            out_of_sync.len(),
+            app.status.resources.len()
+        ));
+        let mut drift_rows = card(&colors);
         for resource in out_of_sync.iter().take(8) {
-            drift = drift.child(
+            drift_rows = drift_rows.child(
                 h_flex()
+                    .min_h(u(30.0))
+                    .px(u(11.0))
                     .gap(u(8.0))
                     .text_size(u(12.0))
+                    .border_b_1()
+                    .border_color(colors.border_variant)
                     .child(
                         div()
                             .flex_none()
@@ -414,14 +441,18 @@ impl Render for AppDock {
                             .text_size(u(11.5))
                             .child(resource.name.clone()),
                     )
-                    .child(widgets::sync_pill(SyncStatus::OutOfSync, &colors)),
+                    .child(StatusPill::new(
+                        SyncStatus::OutOfSync.label(),
+                        widgets::sync_tone(SyncStatus::OutOfSync),
+                    )),
             );
         }
+        drift = drift.child(drift_rows.child(div().mt(u(-1.0))));
         if !out_of_sync.is_empty() {
             let cluster = self.target.cluster.clone();
             let diff_target = self.target.clone();
             drift = drift.child(if api {
-                widgets::link(
+                kv_link(
                     "argo-dock-diff",
                     "Show the diff",
                     &colors,
@@ -441,7 +472,7 @@ impl Render for AppDock {
                     .text_size(u(11.5))
                     .text_color(colors.text_dim)
                     .child("The diff needs API mode.")
-                    .child(widgets::link(
+                    .child(kv_link(
                         "argo-dock-sign-in",
                         "Sign in to Argo CD…",
                         &colors,
@@ -451,18 +482,20 @@ impl Render for AppDock {
             });
         }
         let source = app.spec.all_sources().into_iter().next();
-        let mut facts: Vec<(&'static str, gpui::AnyElement)> = Vec::new();
+        let mut facts = KvList::new().label_width(78.0);
         if let Some(source) = &source {
-            facts.push(("Repository", widgets::kv_text(source.repo_short())));
-            facts.push(("Path", widgets::kv_mono(source.what())));
-            facts.push(("Target", widgets::kv_mono(source.target().to_string())));
+            facts = facts
+                .row("Repository", kv_text("repo", source.repo_short()))
+                .row("Path", kv_mono("path", source.what()))
+                .row("Target", kv_mono("target", source.target().to_string()));
         }
-        facts.push((
-            "Destination",
-            widgets::kv_text(app.spec.destination.label()),
-        ));
-        facts.push(("Project", widgets::kv_text(app.spec.project.clone())));
-        let source_section = widgets::section("Source", &colors).child(widgets::kv(facts, &colors));
+        let facts = facts
+            .row(
+                "Destination",
+                kv_text("destination", app.spec.destination.label()),
+            )
+            .row("Project", kv_text("project", app.spec.project.clone()));
+        let source_section = Section::new("argo-dock-source", "Source").child(facts);
         let toggle = |id: &'static str,
                       label: &'static str,
                       on: bool,
@@ -470,45 +503,61 @@ impl Render for AppDock {
                       change: fn(bool) -> PolicyChange| {
             let target = self.target.clone();
             h_flex()
-                .gap(u(8.0))
+                .min_h(u(30.0))
+                .px(u(11.0))
+                .gap(u(10.0))
                 .text_size(u(12.0))
-                .child(div().flex_1().text_color(colors.text_muted).child(label))
-                .child(widgets::toggle(
-                    id,
-                    on,
-                    enabled,
-                    &colors,
-                    move |_, window, cx| {
-                        dialogs::run_confirmed(target.clone(), Op::Policy(change(!on)), window, cx)
-                    },
-                ))
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .child(div().flex_1().text_color(colors.text_faint).child(label))
+                .child(
+                    div()
+                        .text_color(colors.text_muted)
+                        .child(if on { "on" } else { "off" }),
+                )
+                .child(
+                    Toggle::new(id, on)
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            dialogs::run_confirmed(
+                                target.clone(),
+                                Op::Policy(change(!on)),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
         };
-        let policy_section = widgets::section("Sync policy", &colors)
-            .child(toggle(
-                "argo-dock-auto",
-                "Auto-sync",
-                policy.auto_sync(),
-                writable,
-                PolicyChange::AutoSync,
-            ))
-            .child(toggle(
-                "argo-dock-prune",
-                "Prune",
-                policy.prune(),
-                writable && policy.auto_sync(),
-                PolicyChange::Prune,
-            ))
-            .child(toggle(
-                "argo-dock-heal",
-                "Self-heal",
-                policy.self_heal(),
-                writable && policy.auto_sync(),
-                PolicyChange::SelfHeal,
-            ));
+        let policy_section = Section::new("argo-dock-policy", "Sync policy").child(
+            card(&colors)
+                .child(toggle(
+                    "argo-dock-auto",
+                    "Auto-sync",
+                    policy.auto_sync(),
+                    writable,
+                    PolicyChange::AutoSync,
+                ))
+                .child(toggle(
+                    "argo-dock-prune",
+                    "Prune",
+                    policy.prune(),
+                    writable && policy.auto_sync(),
+                    PolicyChange::Prune,
+                ))
+                .child(toggle(
+                    "argo-dock-heal",
+                    "Self-heal",
+                    policy.self_heal(),
+                    writable && policy.auto_sync(),
+                    PolicyChange::SelfHeal,
+                ))
+                // The last row's border would double the card's.
+                .child(div().mt(u(-1.0))),
+        );
         let last = app.operation_state().map(|state| {
             let by = state.initiator().map(|i| i.label()).unwrap_or_default();
             let phase = state.phase();
-            widgets::section("Last operation", &colors).child(
+            Section::new("argo-dock-last", "Last operation").child(
                 h_flex()
                     .items_start()
                     .gap(u(8.0))
@@ -531,6 +580,10 @@ impl Render for AppDock {
             )
         });
         v_flex()
+            .px(u(12.0))
+            .pt(u(10.0))
+            .pb(u(4.0))
+            .gap(u(14.0))
             .child(status)
             .when(!out_of_sync.is_empty(), |this| this.child(drift))
             .child(source_section)

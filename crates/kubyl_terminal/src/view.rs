@@ -16,11 +16,10 @@ use futures::channel::mpsc;
 use gpui::{
     Action, App, BorderStyle, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font,
     FontStyle, FontWeight, Hsla, IntoElement, KeyBinding, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString,
     StrikethroughStyle, Subscription, Task, TextAlign, TextRun, UnderlineStyle, Window, actions,
     canvas, div, fill, outline, point, prelude::*, px, size,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::{
     ClusterId, Notification, NotificationCenter, ResourceRef, TabView, Tone, ViewRequest,
@@ -73,7 +72,12 @@ pub(crate) fn init_keys(cx: &mut App) {
     let context = Some(CONTEXT);
     let mut bindings = Vec::new();
     let mut send = |keys: String| {
-        bindings.push(KeyBinding::new(&keys, SendKeystroke(keys.clone()), context));
+        bindings.push(kubyl_core::keys::binding(
+            &keys,
+            SendKeystroke(keys.clone()),
+            context,
+            cx,
+        ));
     };
     for c in 'a'..='z' {
         send(format!("ctrl-{c}"));
@@ -111,7 +115,7 @@ pub(crate) fn init_keys(cx: &mut App) {
         KeyBinding::new(copy, Copy, context),
         KeyBinding::new(paste, Paste, context),
         KeyBinding::new("shift-insert", Paste, context),
-        KeyBinding::new("secondary-a", SelectAll, context),
+        kubyl_core::keys::binding("secondary-a", SelectAll, context, cx),
         KeyBinding::new("shift-pageup", ScrollPageUp, context),
         KeyBinding::new("shift-pagedown", ScrollPageDown, context),
         KeyBinding::new("shift-home", ScrollToTop, context),
@@ -166,7 +170,7 @@ impl TerminalSpec {
 #[derive(Clone, Debug, PartialEq)]
 enum Status {
     /// A node shell opened without going through the confirming `Node: Shell…` action (the
-    /// Details view's Terminal sub-tab): waits for an explicit "Start Node Shell" click before
+    /// Details view's Terminal sub-tab): waits for an explicit "Start node shell" click before
     /// creating the privileged pod.
     NeedsConfirmation,
     NotConnected,
@@ -252,7 +256,7 @@ pub struct TerminalView {
 
 impl TerminalView {
     /// A plain exec shell for a restored or `OpenView` editor tab; a node shell (unconfirmed --
-    /// waits for "Start Node Shell") for a Node target, e.g. the Details view's Terminal
+    /// waits for "Start node shell") for a Node target, e.g. the Details view's Terminal
     /// sub-tab.
     pub fn from_request(target: Option<ResourceRef>, cx: &mut Context<Self>) -> Self {
         let target = target.unwrap_or_else(|| {
@@ -1012,7 +1016,7 @@ impl TerminalView {
         if button != 0 {
             return;
         }
-        if event.modifiers.secondary()
+        if event.modifiers.secondary(cx)
             && let Some((_, url)) = self.grid.link_at(row, column)
         {
             cx.open_url(&url);
@@ -1053,7 +1057,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let link = if event.modifiers.secondary() {
+        let link = if event.modifiers.secondary(cx) {
             self.grid
                 .link_at(row, column)
                 .map(|(cols, url)| (row, cols, url))
@@ -1091,7 +1095,7 @@ impl TerminalView {
         }
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(layout) = self.layout else { return };
         let delta = event.delta.pixel_delta(layout.cell.height);
         self.scroll_remainder += f32::from(delta.y);
@@ -1165,7 +1169,7 @@ impl TerminalView {
             )
             .child(
                 Button::new("start-node-shell")
-                    .label("Start Node Shell")
+                    .label("Start node shell")
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.start_node_shell(window, cx))),
             )
@@ -1215,17 +1219,7 @@ impl TerminalView {
         .then(|| {
             let label: SharedString = current.clone().unwrap_or_default().into();
             let weak = weak.clone();
-            MenuButton::new("terminal-container")
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(11.5))
-                        .child(Icon::new(IconName::Box).size(11.0))
-                        .child(label)
-                        .child(Icon::new(IconName::ChevronDown).size(10.0)),
-                )
+            kubyl_ui::dropdown_button("terminal-container", label, Some(IconName::Box), &colors)
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for name in &containers {
@@ -1258,18 +1252,8 @@ impl TerminalView {
                 SessionMode::Exec { shell } => shell.clone(),
                 _ => None,
             };
-            MenuButton::new("terminal-shell")
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(11.5))
-                        .font_family(fonts::MONO)
-                        .child(label)
-                        .child(Icon::new(IconName::ChevronDown).size(10.0)),
-                )
-                .dropdown_menu(move |menu, _, _| {
+            kubyl_ui::dropdown_button("terminal-shell", label, None, &colors).dropdown_menu(
+                move |menu, _, _| {
                     let mut menu = menu;
                     let options: [(&str, Option<&str>); 6] = [
                         ("Detect", None),
@@ -1295,7 +1279,8 @@ impl TerminalView {
                             ));
                     }
                     menu
-                })
+                },
+            )
         });
         let ended = matches!(
             self.status,
@@ -1795,7 +1780,7 @@ impl Render for TerminalView {
                         MouseButton::Right,
                         cx.listener(|this, event, _, cx| this.mouse_up(event, cx)),
                     )
-                    .on_scroll_wheel(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
+                    .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
                     .child(
                         canvas(
                             move |bounds, window, cx| {

@@ -227,18 +227,22 @@ impl DataTable {
                     .relative()
                     .w_full()
                     .h(u(self.row_height))
-                    .px(u(12.0))
+                    .px(u(16.0))
                     .border_b_1()
                     .border_color(colors.row_border)
                     .whitespace_nowrap()
                     .map(|this| {
+                        // Selected rows (`tr.sel`): accent-soft background and a 2 px accent
+                        // bar at the left edge.
                         if selected {
-                            this.bg(colors.selection).child(
+                            this.bg(colors.accent_soft).child(
                                 div()
                                     .absolute()
-                                    .inset_0()
-                                    .border_1()
-                                    .border_color(colors.accent),
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(u(2.0))
+                                    .bg(colors.accent),
                             )
                         } else {
                             this.hover(|s| s.bg(colors.hover))
@@ -276,18 +280,19 @@ impl DataTable {
         h_flex()
             .flex_none()
             .h(u(sizes::TABLE_HEADER))
-            .px(u(12.0))
+            .px(u(16.0))
             .bg(colors.subheader_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .text_color(colors.text_dim)
+            .text_size(u(11.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(colors.text_faint)
             .whitespace_nowrap()
             .children(self.columns.iter().enumerate().map(|(column, def)| {
                 let resizable = matches!(def.width, ColumnWidth::Fixed(_));
                 column_cell(def)
                     .relative()
-                    .child(def.title.to_uppercase())
+                    .child(def.title.clone())
                     .when(resizable, |this| {
                         this.child(
                             div()

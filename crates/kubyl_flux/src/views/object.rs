@@ -11,7 +11,6 @@ use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, FontWeight, IntoElement, Render,
     SharedString, Subscription, Window, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::{AskAgent, OpenView};
 use kubyl_core::{
@@ -34,8 +33,9 @@ use kubyl_resources::{
     ResourceSelection, ResourceStores, Selected, StoreHandle, StoreKey, StoreStatus,
 };
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, Icon, IconName, KeyHints, SelectionScope, fonts, h_flex, u,
-    v_flex,
+    ActiveColors, Button, Chip, Colors, EmptyState, Icon, IconName, IssueCard, KeyHints, KvList,
+    Section, Segment, Segmented, SelectionScope, StatusPill, fonts, h_flex, kv_link, kv_mono,
+    kv_text, truncate_middle, u, v_flex, view_bar, vsep,
 };
 use serde_json::Value;
 
@@ -47,6 +47,8 @@ use crate::widgets;
 pub const VIEW_KIND: &str = "flux_object";
 /// Inventory entries resolved at once; more on request.
 const INVENTORY_PAGE: usize = 200;
+/// Object names differ at the end (`apps/podinfo-staging`): they shorten in the middle.
+const NAME_CHARS: usize = 56;
 /// Above this many namespaces of one kind, the inventory watches the kind in all namespaces
 /// instead of one watch per namespace.
 const INVENTORY_NAMESPACES: usize = 8;
@@ -815,10 +817,9 @@ impl ObjectView {
         let reconcile_more = {
             let weak = entity.clone();
             let object = object.clone();
-            MenuButton::new("flux-reconcile-more")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::ChevronDown).size(12.0))
+            // The primary's variants: a split-button chevron, not a second "More".
+            kubyl_ui::dropdown_icon_button("flux-reconcile-more", IconName::ChevronDown, &colors)
+                .tooltip("Reconcile with source, force, reset")
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for action in [Action::ReconcileWithSource, Action::Force, Action::Reset] {
@@ -865,11 +866,8 @@ impl ObjectView {
         };
         let more = {
             let target = self.target.clone();
-            MenuButton::new("flux-more")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::Ellipsis).size(14.0))
-                .dropdown_menu(move |menu, _, _| {
+            kubyl_ui::dropdown_icon_button("flux-more", IconName::Ellipsis, &colors).dropdown_menu(
+                move |menu, _, _| {
                     let edit = target.clone();
                     let logs = target.clone();
                     let delete = target.clone();
@@ -879,7 +877,7 @@ impl ObjectView {
                                 actions::edit_yaml(edit.clone(), window, cx)
                             }),
                         )
-                        .item(PopupMenuItem::new("Controller Logs").on_click(
+                        .item(PopupMenuItem::new("Controller logs").on_click(
                             move |_, window, cx| actions::controller_logs(&logs, window, cx),
                         ));
                     if writable {
@@ -897,90 +895,106 @@ impl ObjectView {
                             );
                     }
                     menu
-                })
+                },
+            )
         };
-        h_flex()
+        let stat = |label: &'static str, value: AnyElement| {
+            // Stats give way (and clip) before the actions on the right do.
+            v_flex()
+                .flex_shrink(1.0)
+                .min_w(u(40.0))
+                .overflow_hidden()
+                .gap(u(2.0))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(u(11.5))
+                        .text_color(colors.text_faint)
+                        .child(label),
+                )
+                .child(
+                    h_flex()
+                        .h(u(18.0))
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_size(u(13.0))
+                        .child(value),
+                )
+        };
+        // Good states stay quiet: the pill only colours its text for problems.
+        let state_value =
+            StatusPill::new(state.label(), widgets::state_tone(state)).into_any_element();
+        let revision_value = div()
+            .font_family(fonts::MONO)
+            .text_size(u(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                object
+                    .revision()
+                    .map(|r| short_revision(&r))
+                    .unwrap_or_else(|| "—".to_string()),
+            )
+            .into_any_element();
+        let interval_value = div()
+            .text_color(colors.text_muted)
+            .child(
+                object
+                    .interval
+                    .clone()
+                    .map(|i| format!("every {i}"))
+                    .unwrap_or_else(|| "—".to_string()),
+            )
+            .into_any_element();
+        let app_bar = h_flex()
             .flex_none()
-            .px(u(16.0))
-            .pt(u(12.0))
-            .pb(u(10.0))
-            .gap(u(10.0))
-            .border_b_1()
+            .mx(u(18.0))
+            .mb(u(12.0))
+            .px(u(14.0))
+            .py(u(10.0))
+            .gap(u(18.0))
+            .rounded(u(kubyl_ui::sizes::RADIUS_PANEL))
+            .bg(colors.panel)
+            .border_1()
             .border_color(colors.border_variant)
-            .child(
+            .overflow_hidden()
+            .child(stat("Status", state_value).flex_none())
+            .child(stat("Revision", revision_value))
+            .child(stat("Interval", interval_value))
+            .child(stat(
+                "Kind",
                 div()
-                    .flex_none()
-                    .size(u(30.0))
-                    .rounded(u(7.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(colors.accent.opacity(0.13))
-                    .border_1()
-                    .border_color(colors.accent.opacity(0.33))
-                    .child(
-                        Icon::new(widgets::kind_icon(object.kind))
-                            .size(16.0)
-                            .color(colors.accent),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap(u(8.0))
-                            .child(
-                                div()
-                                    .font_family(fonts::MONO)
-                                    .text_size(u(15.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(object.name.clone()),
-                            )
-                            .child(Chip::new(object.namespace.clone()))
-                            .child(
-                                div()
-                                    .text_size(u(12.0))
-                                    .text_color(colors.text_dim)
-                                    .child(format!("{} · {}", object.kind, object.api_version)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .mt(u(3.0))
-                            .gap(u(12.0))
-                            .text_size(u(12.0))
-                            .child(widgets::state_pill(state, &colors))
-                            .when_some(object.revision(), |this, r| {
-                                this.child(
-                                    div()
-                                        .font_family(fonts::MONO)
-                                        .text_size(u(11.5))
-                                        .text_color(colors.text_muted)
-                                        .child(short_revision(&r)),
-                                )
-                            })
-                            .when_some(object.interval.clone(), |this, i| {
-                                this.child(
-                                    div()
-                                        .text_color(colors.text_dim)
-                                        .child(format!("every {i}")),
-                                )
-                            }),
-                    ),
-            )
+                    .text_color(colors.text_muted)
+                    .child(format!("{} · {}", object.kind, object.api_version))
+                    .into_any_element(),
+            ))
             .child(div().flex_1())
+            .when(writable && object.suspendable(), |this| this.child(suspend))
             .when(writable && object.reconcilable(), |this| {
                 this.child(h_flex().child(reconcile).child(reconcile_more))
-            })
-            .when(writable && object.suspendable(), |this| this.child(suspend))
+            });
+        let view_bar = view_bar()
+            .child(self.render_tabs(cx))
+            .child(vsep(&colors))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap(u(6.0))
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child(Icon::new(widgets::kind_icon(object.kind)).size(13.0))
+                    .child(Chip::new(object.namespace.clone())),
+            )
+            .child(div().flex_1())
             .child(ask)
-            .child(more)
+            .child(more);
+        v_flex()
+            .flex_none()
+            .child(view_bar)
+            .child(app_bar)
             .into_any_element()
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
         let object = self.object.clone();
         let counts = |tab: Tab| -> Option<String> {
             let object = object.as_ref()?;
@@ -996,27 +1010,15 @@ impl ObjectView {
                 _ => None,
             }
         };
-        h_flex()
-            .flex_none()
-            .h(u(36.0))
-            .px(u(12.0))
-            .gap(u(2.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
+        Segmented::new()
             .children(Tab::of(self.kind).into_iter().map(|tab| {
-                let active = tab == self.tab;
-                h_flex()
-                    .id(SharedString::from(format!("flux-tab-{}", tab.label())))
-                    .h_full()
-                    .px(u(10.0))
-                    .gap(u(6.0))
-                    .cursor_pointer()
-                    .text_size(u(12.5))
-                    .text_color(if active { colors.text } else { colors.text_dim })
-                    .when(active, |this| this.border_b_2().border_color(colors.accent))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
-                    .child(tab.label())
-                    .when_some(counts(tab), |this, n| this.child(Chip::new(n)))
+                Segment::new(
+                    SharedString::from(format!("flux-tab-{}", tab.label())),
+                    tab.label(),
+                )
+                .selected(tab == self.tab)
+                .when_some(counts(tab), |this, n| this.count(n))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
             }))
             .into_any_element()
     }
@@ -1024,25 +1026,23 @@ impl ObjectView {
     fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(object) = self.object.clone() else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let state = object.state();
         let message = object.message();
-        let status = {
-            let boxed = match state {
-                State::Failed | State::Stalled => widgets::error_box(&colors),
-                State::Suspended | State::Unknown | State::Reconciling => {
-                    widgets::warning_box(&colors)
-                }
-                State::Ready => h_flex().items_start().gap(u(10.0)).p(u(2.0)),
-            };
-            boxed
-                .mx(u(14.0))
-                .mt(u(12.0))
+        // A problem is an issue card; other states are a quiet line with their icon.
+        let status = if state.is_problem() {
+            IssueCard::new(state.label())
+                .text(message)
+                .into_any_element()
+        } else {
+            h_flex()
+                .items_start()
+                .gap(u(10.0))
+                .px(u(4.0))
                 .child(
                     Icon::new(match state {
                         State::Ready => IconName::CircleCheck,
-                        State::Failed | State::Stalled => IconName::CircleX,
                         State::Suspended => IconName::Pause,
                         _ => IconName::RefreshCw,
                     })
@@ -1068,11 +1068,16 @@ impl ObjectView {
                                 .child(message),
                         ),
                 )
+                .into_any_element()
         };
         let (deps, waiting, dependents) = self.dependencies(cx);
         let left = v_flex()
             .flex_1()
             .min_w_0()
+            .px(u(12.0))
+            .pt(u(12.0))
+            .pb(u(4.0))
+            .gap(u(14.0))
             .child(status)
             .child(self.render_conditions(&object, &colors))
             .when(!deps.is_empty() || !dependents.is_empty(), |this| {
@@ -1096,6 +1101,10 @@ impl ObjectView {
             .border_l_1()
             .border_color(colors.border_variant)
             .bg(colors.panel)
+            .px(u(12.0))
+            .pt(u(10.0))
+            .pb(u(4.0))
+            .gap(u(14.0))
             .children(match object.kind {
                 FluxKind::Kustomization => vec![
                     self.render_source(&object, &colors, cx),
@@ -1106,7 +1115,7 @@ impl ObjectView {
                     self.render_values(&object, &colors),
                     self.render_remediation(&object, &colors),
                 ],
-                _ => vec![self.render_facts(&object, &colors)],
+                _ => vec![self.render_facts(&object)],
             });
         h_flex()
             .id("flux-summary")
@@ -1128,12 +1137,12 @@ impl ObjectView {
     ) -> AnyElement {
         let history = helm_history(object);
         let storage_ns = helm_storage(object).map(|(ns, _)| ns);
-        let mut section = widgets::section(format!("Releases · {}", history.len()), colors);
+        let mut section = Section::new("flux-releases", "Releases").count(history.len());
         if history.is_empty() {
             section = section.child(
                 div()
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child("No release history in the status yet."),
             );
         }
@@ -1143,11 +1152,6 @@ impl ObjectView {
                 .clone()
                 .unwrap_or_else(|| entry.namespace.clone());
             let secret = entry.storage_secret();
-            let color = match entry.status.as_str() {
-                "deployed" => colors.green,
-                "failed" => colors.red,
-                _ => colors.text_dim,
-            };
             section = section.child(
                 h_flex()
                     .gap(u(10.0))
@@ -1161,17 +1165,16 @@ impl ObjectView {
                         "{} {}",
                         entry.chart_name, entry.chart_version
                     ))))
-                    .child(
-                        div()
-                            .w(u(100.0))
-                            .child(widgets::pill(entry.status.clone(), color)),
-                    )
+                    .child(div().w(u(100.0)).child(StatusPill::new(
+                        entry.status.clone(),
+                        release_tone(&entry.status),
+                    )))
                     .child(
                         div()
                             .w(u(40.0))
                             .child(widgets::mono(widgets::age(entry.last_deployed.as_deref()))),
                     )
-                    .child(widgets::link(
+                    .child(kv_link(
                         ("flux-release", index),
                         "Helm release",
                         colors,
@@ -1187,15 +1190,18 @@ impl ObjectView {
 
     fn render_conditions(&self, object: &FluxObject, colors: &Colors) -> AnyElement {
         let mut section =
-            widgets::section(format!("Conditions · {}", object.conditions.len()), colors);
+            Section::new("flux-conditions", "Conditions").count(object.conditions.len());
         if object.conditions.is_empty() {
-            section = section.child(div().text_size(u(12.0)).text_color(colors.text_dim).child(
-                if object.is_static() {
-                    "Static object: no controller reconciles it, so it has no status."
-                } else {
-                    "No conditions yet: the controller hasn't reconciled it."
-                },
-            ));
+            section = section.child(
+                div()
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child(if object.is_static() {
+                        "Static object: no controller reconciles it, so it has no status."
+                    } else {
+                        "No conditions yet: the controller hasn't reconciled it."
+                    }),
+            );
         }
         for (index, condition) in object.conditions.iter().enumerate() {
             let (icon, color) = match (condition.kind.as_str(), condition.status.as_str()) {
@@ -1204,8 +1210,8 @@ impl ObjectView {
                 {
                     (IconName::CircleCheck, colors.green)
                 }
-                ("Reconciling", "True") => (IconName::RefreshCw, colors.accent),
-                ("Stalled", "True") => (IconName::CircleX, colors.orange),
+                ("Reconciling", "True") => (IconName::RefreshCw, colors.yellow),
+                ("Stalled", "True") => (IconName::CircleX, colors.red),
                 (_, "False") => (IconName::CircleX, colors.red),
                 _ => (IconName::Info, colors.text_dim),
             };
@@ -1262,17 +1268,15 @@ impl ObjectView {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut section = widgets::section(format!("Dependencies · {}", deps.len()), colors);
+        let mut section = Section::new("flux-dependencies", "Dependencies").count(deps.len());
         if let Some(waiting) = waiting {
             section = section.child(
-                widgets::warning_box(colors)
-                    .text_size(u(12.0))
-                    .child(Icon::new(IconName::Clock).size(13.0).color(colors.yellow))
-                    .child(format!(
-                        "Waiting for {} ({})",
-                        waiting.key,
-                        waiting.state.map_or("not found", |s| s.label())
-                    )),
+                IssueCard::new(format!(
+                    "Waiting for {} ({})",
+                    waiting.key,
+                    waiting.state.map_or("not found", |s| s.label())
+                ))
+                .tone(Tone::Warning),
             );
         }
         for (index, dep) in deps.iter().enumerate() {
@@ -1289,20 +1293,21 @@ impl ObjectView {
                             .child("depends on"),
                     )
                     .child(match target {
-                        Some(target) => widgets::link(
+                        Some(target) => kv_link(
                             ("flux-dep", index),
-                            dep.key.clone(),
+                            truncate_middle(&dep.key, NAME_CHARS),
                             colors,
                             move |_, window, cx| actions::open_object(target.clone(), window, cx),
                         )
                         .font_family(fonts::MONO)
                         .into_any_element(),
-                        None => widgets::mono(dep.key.clone()),
+                        None => widgets::mono(truncate_middle(&dep.key, NAME_CHARS)),
                     })
                     .child(div().flex_1())
                     .child(match dep.state {
-                        Some(state) => widgets::state_pill(state, colors).into_any_element(),
-                        None => widgets::pill("Not found", colors.yellow).into_any_element(),
+                        Some(state) => StatusPill::new(state.label(), widgets::state_tone(state))
+                            .into_any_element(),
+                        None => StatusPill::new("Not found", Tone::Warning).into_any_element(),
                     }),
             );
         }
@@ -1320,15 +1325,15 @@ impl ObjectView {
                             .child("needed by"),
                     )
                     .child(match target {
-                        Some(target) => widgets::link(
+                        Some(target) => kv_link(
                             ("flux-dependent", index),
-                            key.clone(),
+                            truncate_middle(key, NAME_CHARS),
                             colors,
                             move |_, window, cx| actions::open_object(target.clone(), window, cx),
                         )
                         .font_family(fonts::MONO)
                         .into_any_element(),
-                        None => widgets::mono(key.clone()),
+                        None => widgets::mono(truncate_middle(key, NAME_CHARS)),
                     }),
             );
         }
@@ -1357,12 +1362,12 @@ impl ObjectView {
 
     fn render_used_by(&self, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
         let users = self.used_by(cx);
-        let mut section = widgets::section(format!("Used by · {}", users.len()), colors);
+        let mut section = Section::new("flux-used-by", "Used by").count(users.len());
         if users.is_empty() {
             section = section.child(
                 div()
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child("Nothing uses this source."),
             );
         }
@@ -1379,18 +1384,21 @@ impl ObjectView {
                             .child(user.kind.kind()),
                     )
                     .child(match target {
-                        Some(target) => widgets::link(
+                        Some(target) => kv_link(
                             ("flux-user", index),
-                            user.key(),
+                            truncate_middle(&user.key(), NAME_CHARS),
                             colors,
                             move |_, window, cx| actions::open_object(target.clone(), window, cx),
                         )
                         .font_family(fonts::MONO)
                         .into_any_element(),
-                        None => widgets::mono(user.key()),
+                        None => widgets::mono(truncate_middle(&user.key(), NAME_CHARS)),
                     })
                     .child(div().flex_1())
-                    .child(widgets::state_pill(user.state(), colors)),
+                    .child(StatusPill::new(
+                        user.state().label(),
+                        widgets::state_tone(user.state()),
+                    )),
             );
         }
         section.into_any_element()
@@ -1403,26 +1411,24 @@ impl ObjectView {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
+        let mut rows = KvList::new();
         if let Some(source) = &object.source {
             let label = source.label(&object.namespace);
-            rows.push((
+            rows = rows.row(
                 "Source",
                 match self.ref_of(source, cx) {
-                    Some(target) => {
-                        widgets::link("flux-source", label, colors, move |_, window, cx| {
-                            actions::open_object(target.clone(), window, cx)
-                        })
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.5))
-                        .into_any_element()
-                    }
-                    None => widgets::kv_mono(label),
+                    Some(target) => kv_link("flux-source", label, colors, move |_, window, cx| {
+                        actions::open_object(target.clone(), window, cx)
+                    })
+                    .font_family(fonts::MONO)
+                    .text_size(u(11.5))
+                    .into_any_element(),
+                    None => kv_mono("flux-source", label),
                 },
-            ));
+            );
             let source_object = self.find(source, cx);
             if let Some(url) = source_object.as_ref().and_then(details::source_url) {
-                rows.push(("URL", widgets::kv_mono(url)));
+                rows = rows.row("URL", kv_mono("flux-url", url));
             }
             if let Some(revision) = &object.last_applied_revision {
                 let repo = source_object.as_ref().and_then(|s| {
@@ -1443,17 +1449,17 @@ impl ObjectView {
                 let link = repo
                     .zip(commit)
                     .and_then(|(repo, sha)| links::commit_url(&repo, &sha));
-                rows.push((
+                rows = rows.row(
                     "Applied",
                     match link {
                         Some(url) => h_flex()
                             .gap(u(4.0))
                             .child(
-                                widgets::url_link(
+                                kv_link(
                                     "flux-commit",
                                     short_revision(revision),
-                                    url,
                                     colors,
+                                    move |_, _, cx| cx.open_url(&url),
                                 )
                                 .font_family(fonts::MONO)
                                 .text_size(u(11.5)),
@@ -1464,82 +1470,87 @@ impl ObjectView {
                                     .color(colors.text_dim),
                             )
                             .into_any_element(),
-                        None => widgets::kv_mono(short_revision(revision)),
+                        None => kv_mono("flux-applied", short_revision(revision)),
                     },
-                ));
+                );
             }
             if let Some(attempted) = &object.last_attempted_revision
                 && object.last_applied_revision.as_ref() != Some(attempted)
             {
-                rows.push(("Attempted", widgets::kv_mono(short_revision(attempted))));
+                rows = rows.row(
+                    "Attempted",
+                    kv_mono("flux-attempted", short_revision(attempted)),
+                );
             }
             if let Some(artifact) = source_object.as_ref().and_then(|s| s.artifact.clone()) {
-                rows.push((
+                rows = rows.row(
                     "Source at",
-                    widgets::kv_mono(short_revision(&artifact.revision)),
-                ));
+                    kv_mono("flux-source-at", short_revision(&artifact.revision)),
+                );
             }
         }
-        widgets::section("Source", colors)
-            .child(widgets::kv(rows, colors))
+        Section::new("flux-source-section", "Source")
+            .child(rows)
             .into_any_element()
     }
 
     fn render_kustomization(&self, object: &FluxObject, colors: &Colors) -> AnyElement {
         let spec = KustomizationSpec::parse(object);
-        let mut rows: Vec<(&'static str, AnyElement)> = vec![
-            ("Path", widgets::kv_mono(spec.path.clone())),
-            (
+        let mut rows = KvList::new()
+            .row("Path", kv_mono("flux-path", spec.path.clone()))
+            .row(
                 "Prune",
-                widgets::kv_text(if spec.prune {
-                    "on: removes what leaves Git"
-                } else {
-                    "off"
-                }),
-            ),
-            (
+                kv_text(
+                    "flux-prune",
+                    if spec.prune {
+                        "on: removes what leaves Git"
+                    } else {
+                        "off"
+                    },
+                ),
+            )
+            .row(
                 "Target ns",
-                widgets::kv_mono(
+                kv_mono(
+                    "flux-target-ns",
                     spec.target_namespace
                         .clone()
                         .unwrap_or_else(|| "(as in the manifests)".into()),
                 ),
-            ),
-        ];
+            );
         if let Some(interval) = &object.interval {
-            rows.push(("Interval", widgets::kv_mono(interval.clone())));
+            rows = rows.row("Interval", kv_mono("flux-interval", interval.clone()));
         }
         if let Some(retry) = &spec.retry_interval {
-            rows.push(("Retry", widgets::kv_mono(retry.clone())));
+            rows = rows.row("Retry", kv_mono("flux-retry", retry.clone()));
         }
         if let Some(timeout) = &spec.timeout {
-            rows.push(("Timeout", widgets::kv_mono(timeout.clone())));
+            rows = rows.row("Timeout", kv_mono("flux-timeout", timeout.clone()));
         }
         if spec.force {
-            rows.push((
+            rows = rows.row(
                 "Force",
-                widgets::kv_text("on: re-creates immutable objects"),
-            ));
+                kv_text("flux-force", "on: re-creates immutable objects"),
+            );
         }
         if spec.wait {
-            rows.push((
+            rows = rows.row(
                 "Wait",
-                widgets::kv_text("waits for all applied objects to be ready"),
-            ));
+                kv_text("flux-wait", "waits for all applied objects to be ready"),
+            );
         }
         if let Some(sa) = &spec.service_account {
-            rows.push(("Account", widgets::kv_mono(sa.clone())));
+            rows = rows.row("Account", kv_mono("flux-account", sa.clone()));
         }
         if !spec.components.is_empty() {
-            rows.push(("Components", widgets::kv_mono(spec.components.join(", "))));
+            rows = rows.row(
+                "Components",
+                kv_mono("flux-components", spec.components.join(", ")),
+            );
         }
-        let mut section =
-            widgets::section("Kustomization", colors).child(widgets::kv(rows, colors));
+        let mut section = Section::new("flux-kustomization", "Kustomization").child(rows);
         if !spec.substitutions.is_empty() || !spec.substitute_from.is_empty() {
-            let mut subst = v_flex()
-                .gap(u(4.0))
-                .text_size(u(12.0))
-                .child(widgets::title_line("Post-build substitutions", colors));
+            let mut subst = v_flex().gap(u(4.0)).px(u(4.0)).text_size(u(12.0));
             for (name, value) in &spec.substitutions {
                 subst = subst.child(
                     h_flex()
@@ -1552,7 +1563,8 @@ impl ObjectView {
             for data in &spec.substitute_from {
                 subst = subst.child(data_ref_row(data, colors));
             }
-            section = section.child(subst);
+            section = section
+                .child(Section::new("flux-substitutions", "Post-build substitutions").child(subst));
         }
         section.into_any_element()
     }
@@ -1566,58 +1578,67 @@ impl ObjectView {
         let spec = HelmReleaseSpec::parse(object);
         let history = helm_history(object);
         let latest = history.first();
-        let mut rows: Vec<(&'static str, AnyElement)> = vec![(
+        let mut rows = KvList::new().row(
             "Chart",
-            widgets::kv_mono(match &spec.version {
-                Some(v) => format!("{} {v}", spec.chart),
-                None => spec.chart.clone(),
-            }),
-        )];
+            kv_mono(
+                "flux-chart",
+                match &spec.version {
+                    Some(v) => format!("{} {v}", spec.chart),
+                    None => spec.chart.clone(),
+                },
+            ),
+        );
         if let Some(latest) = latest {
-            rows.push((
+            rows = rows.row(
                 "Installed",
-                widgets::kv_mono(format!(
-                    "{} {}{}",
-                    latest.chart_name,
-                    latest.chart_version,
-                    latest
-                        .app_version
-                        .as_ref()
-                        .map(|a| format!(" (app {a})"))
-                        .unwrap_or_default()
-                )),
-            ));
+                kv_mono(
+                    "flux-installed",
+                    format!(
+                        "{} {}{}",
+                        latest.chart_name,
+                        latest.chart_version,
+                        latest
+                            .app_version
+                            .as_ref()
+                            .map(|a| format!(" (app {a})"))
+                            .unwrap_or_default()
+                    ),
+                ),
+            );
         } else if let Some(revision) = &object.last_applied_revision {
-            rows.push(("Installed", widgets::kv_mono(revision.clone())));
+            rows = rows.row("Installed", kv_mono("flux-installed", revision.clone()));
         }
         if let Some(source) = &spec.source {
             let label = source.label(&object.namespace);
-            rows.push((
+            rows = rows.row(
                 if spec.chart_ref { "Chart ref" } else { "From" },
                 match self.ref_of(source, cx) {
                     Some(target) => {
-                        widgets::link("flux-chart-source", label, colors, move |_, window, cx| {
+                        kv_link("flux-chart-source", label, colors, move |_, window, cx| {
                             actions::open_object(target.clone(), window, cx)
                         })
                         .font_family(fonts::MONO)
                         .text_size(u(11.5))
                         .into_any_element()
                     }
-                    None => widgets::kv_mono(label),
+                    None => kv_mono("flux-chart-source", label),
                 },
-            ));
+            );
             if let Some(url) = self.find(source, cx).as_ref().and_then(details::source_url) {
-                rows.push(("URL", widgets::kv_mono(url)));
+                rows = rows.row("URL", kv_mono("flux-url", url));
             }
         }
-        rows.push(("Release", widgets::kv_mono(spec.release_name.clone())));
+        rows = rows.row(
+            "Release",
+            kv_mono("flux-release", spec.release_name.clone()),
+        );
         if let Some(ns) = &spec.target_namespace {
-            rows.push(("Target ns", widgets::kv_mono(ns.clone())));
+            rows = rows.row("Target ns", kv_mono("flux-target-ns", ns.clone()));
         }
         let storage = helm_storage(object);
         let cluster = self.cluster().clone();
-        widgets::section("Chart", colors)
-            .child(widgets::kv(rows, colors))
+        Section::new("flux-chart-section", "Chart")
+            .child(rows)
             .when_some(storage, |this, (namespace, secret)| {
                 this.child(
                     h_flex().child(
@@ -1636,7 +1657,7 @@ impl ObjectView {
 
     fn render_values(&self, object: &FluxObject, colors: &Colors) -> AnyElement {
         let spec = HelmReleaseSpec::parse(object);
-        let mut section = widgets::section("Values", colors);
+        let mut section = Section::new("flux-values", "Values");
         if spec.values_from.is_empty() && spec.inline_values.is_empty() {
             section = section.child(
                 div()
@@ -1663,33 +1684,41 @@ impl ObjectView {
     fn render_remediation(&self, object: &FluxObject, colors: &Colors) -> AnyElement {
         let spec = HelmReleaseSpec::parse(object);
         let failures = failures(object);
-        let mut rows: Vec<(&'static str, AnyElement)> = vec![
-            (
+        let mut rows = KvList::new()
+            .row(
                 "Install",
-                widgets::kv_text(HelmReleaseSpec::retries_label(spec.install_retries)),
-            ),
-            (
+                kv_text(
+                    "flux-install",
+                    HelmReleaseSpec::retries_label(spec.install_retries),
+                ),
+            )
+            .row(
                 "Upgrade",
-                widgets::kv_text(HelmReleaseSpec::retries_label(spec.upgrade_retries)),
-            ),
-        ];
+                kv_text(
+                    "flux-upgrade",
+                    HelmReleaseSpec::retries_label(spec.upgrade_retries),
+                ),
+            );
         if let Some(remediate) = spec.remediate_last_failure {
-            rows.push((
+            rows = rows.row(
                 "Last failure",
-                widgets::kv_text(if remediate {
-                    "remediated"
-                } else {
-                    "left as is"
-                }),
-            ));
+                kv_text(
+                    "flux-last-failure",
+                    if remediate {
+                        "remediated"
+                    } else {
+                        "left as is"
+                    },
+                ),
+            );
         }
         if let Some(strategy) = &spec.upgrade_strategy {
-            rows.push(("Strategy", widgets::kv_mono(strategy.clone())));
+            rows = rows.row("Strategy", kv_mono("flux-strategy", strategy.clone()));
         }
         if let Some(mode) = &spec.drift_detection {
-            rows.push(("Drift", widgets::kv_mono(mode.clone())));
+            rows = rows.row("Drift", kv_mono("flux-drift", mode.clone()));
         }
-        rows.push((
+        rows = rows.row(
             "Failures",
             div()
                 .text_color(
@@ -1704,39 +1733,46 @@ impl ObjectView {
                     failures.install, failures.upgrade, failures.total
                 ))
                 .into_any_element(),
-        ));
-        widgets::section("Remediation", colors)
-            .child(widgets::kv(rows, colors))
+        );
+        Section::new("flux-remediation", "Remediation")
+            .child(rows)
             .into_any_element()
     }
 
-    fn render_facts(&self, object: &FluxObject, colors: &Colors) -> AnyElement {
-        let mut rows: Vec<(&'static str, AnyElement)> = details::facts(object)
-            .into_iter()
-            .map(|f| {
-                (
+    fn render_facts(&self, object: &FluxObject) -> AnyElement {
+        let mut rows = details::facts(object).into_iter().enumerate().fold(
+            KvList::new(),
+            |rows, (index, f)| {
+                let id = SharedString::from(format!("flux-fact-{index}"));
+                rows.row(
                     f.label,
                     if f.mono {
-                        widgets::kv_mono(f.value)
+                        kv_mono(id, f.value)
                     } else {
-                        widgets::kv_text(f.value)
+                        kv_text(id, f.value)
                     },
                 )
-            })
-            .collect();
+            },
+        );
         if let Some(artifact) = &object.artifact {
-            rows.push(("Revision", widgets::kv_mono(artifact.revision.clone())));
+            rows = rows.row(
+                "Revision",
+                kv_mono("flux-revision", artifact.revision.clone()),
+            );
             if let Some(digest) = &artifact.digest {
-                rows.push(("Digest", widgets::kv_mono(digest.clone())));
+                rows = rows.row("Digest", kv_mono("flux-digest", digest.clone()));
             }
             if let Some(update) = &artifact.last_update {
-                rows.push((
+                rows = rows.row(
                     "Last fetch",
-                    widgets::kv_text(format!("{} ago", widgets::age(Some(update)))),
-                ));
+                    kv_text(
+                        "flux-last-fetch",
+                        format!("{} ago", widgets::age(Some(update))),
+                    ),
+                );
             }
             if let Some(size) = artifact.size {
-                rows.push(("Size", widgets::kv_mono(format_size(size))));
+                rows = rows.row("Size", kv_mono("flux-size", format_size(size)));
             }
         }
         let title = if object.kind.is_source() {
@@ -1744,26 +1780,23 @@ impl ObjectView {
         } else {
             object.kind.kind()
         };
-        widgets::section(title, colors)
-            .child(widgets::kv(rows, colors))
+        Section::new("flux-facts", title)
+            .child(rows)
             .into_any_element()
     }
 
     fn render_inventory(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(object) = self.object.clone() else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let Some(entries) = self.entries() else {
-            return widgets::empty(
-                match object.kind {
+            return EmptyState::new(match object.kind {
                     FluxKind::HelmRelease => {
                         "No inventory in the status (helm-controller before Flux 2.5): open the Helm release for its objects."
                     }
                     _ => "Nothing applied yet.",
-                },
-                &colors,
-            );
+                }).into_any_element();
         };
         let nodes = self.inventory_nodes(cx);
         let columns = vec![
@@ -1822,8 +1855,7 @@ impl ObjectView {
                             .child("present")
                             .into_any_element()
                     } else {
-                        widgets::pill(h.label.clone(), tone_color(h.tone, &colors))
-                            .into_any_element()
+                        StatusPill::new(h.label.clone(), h.tone).into_any_element()
                     },
                     h.info.clone(),
                 ),
@@ -1858,17 +1890,21 @@ impl ObjectView {
                 .child(
                     widgets::column_cell(&columns[0]).child(
                         h_flex()
+                            .min_w_0()
                             .gap(u(6.0))
                             .pl(u(node.depth as f32 * 18.0))
-                            .child(chevron)
+                            .child(div().flex_none().child(chevron))
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(u(12.0))
                                     .text_color(colors.text_dim)
                                     .child(node.kind.clone()),
                             )
-                            .child(widgets::mono(label))
-                            .when(node.depth > 0, |this| this.child(Chip::new("live"))),
+                            .child(widgets::mono(truncate_middle(&label, NAME_CHARS)))
+                            .when(node.depth > 0, |this| {
+                                this.child(div().flex_none().child(Chip::new("live")))
+                            }),
                     ),
                 )
                 .child(widgets::column_cell(&columns[1]).child(health))
@@ -1936,12 +1972,12 @@ impl ObjectView {
     fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(object) = self.object.clone() else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         if object.kind == FluxKind::HelmRelease {
             let history = helm_history(&object);
             if history.is_empty() {
-                return widgets::empty("No history in the status yet.", &colors);
+                return EmptyState::new("No history in the status yet.").into_any_element();
             }
             let columns = vec![
                 ColumnDef::new("rev", "Revision", ColumnWidth::Fixed(80.0)),
@@ -1960,7 +1996,6 @@ impl ObjectView {
             ];
             let storage_ns = helm_storage(&object).map(|(ns, _)| ns);
             let rows = history.iter().enumerate().map(|(index, entry)| {
-                let deployed = entry.status == "deployed";
                 let cluster = self.cluster().clone();
                 let namespace = storage_ns
                     .clone()
@@ -1981,21 +2016,15 @@ impl ObjectView {
                         widgets::column_cell(&columns[2])
                             .child(widgets::mono(entry.app_version.clone().unwrap_or_default())),
                     )
-                    .child(widgets::column_cell(&columns[3]).child(widgets::pill(
+                    .child(widgets::column_cell(&columns[3]).child(StatusPill::new(
                         entry.status.clone(),
-                        if deployed {
-                            colors.green
-                        } else if entry.status == "failed" {
-                            colors.red
-                        } else {
-                            colors.text_dim
-                        },
+                        release_tone(&entry.status),
                     )))
                     .child(
                         widgets::column_cell(&columns[4])
                             .child(widgets::mono(widgets::age(entry.last_deployed.as_deref()))),
                     )
-                    .child(widgets::column_cell(&columns[5]).child(widgets::link(
+                    .child(widgets::column_cell(&columns[5]).child(kv_link(
                         ("flux-hr-rev", index),
                         "Helm release",
                         &colors,
@@ -2020,10 +2049,10 @@ impl ObjectView {
         }
         let history = kustomization_history(&object);
         if history.is_empty() {
-            return widgets::empty(
+            return EmptyState::new(
                 "No history in the status (kustomize-controller before Flux 2.7).",
-                &colors,
-            );
+            )
+            .into_any_element();
         }
         let columns = vec![
             ColumnDef::new(
@@ -2047,9 +2076,9 @@ impl ObjectView {
                     widgets::column_cell(&columns[0])
                         .child(widgets::mono(short_revision(&entry.revision))),
                 )
-                .child(widgets::column_cell(&columns[1]).child(widgets::pill(
+                .child(widgets::column_cell(&columns[1]).child(StatusPill::new(
                     entry.status.clone(),
-                    if ok { colors.green } else { colors.red },
+                    if ok { Tone::Good } else { Tone::Bad },
                 )))
                 .child(
                     widgets::column_cell(&columns[2]).child(widgets::mono(entry.total.to_string())),
@@ -2085,18 +2114,16 @@ impl ObjectView {
     fn render_events(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(events) = &self.events else {
-            return widgets::empty("Loading events…", &colors);
+            return EmptyState::new("Loading events…").into_any_element();
         };
         let rows = self.events(cx);
         if rows.is_empty() {
-            return widgets::empty(
-                if events.read(cx).status().is_settled() {
-                    "No events for this object (Kubernetes keeps them for an hour)."
-                } else {
-                    "Loading events…"
-                },
-                &colors,
-            );
+            return EmptyState::new(if events.read(cx).status().is_settled() {
+                "No events for this object (Kubernetes keeps them for an hour)."
+            } else {
+                "Loading events…"
+            })
+            .into_any_element();
         }
         let columns = vec![
             ColumnDef::new("type", "Type", ColumnWidth::Fixed(96.0)),
@@ -2137,13 +2164,9 @@ impl ObjectView {
                             })
                             .unwrap_or_default();
                         widgets::row(("flux-event-row", index), false, 30.0, &colors)
-                            .child(widgets::column_cell(&columns[0]).child(widgets::pill(
+                            .child(widgets::column_cell(&columns[0]).child(StatusPill::new(
                                 if warning { "Warning" } else { "Normal" },
-                                if warning {
-                                    colors.yellow
-                                } else {
-                                    colors.text_dim
-                                },
+                                if warning { Tone::Warning } else { Tone::Muted },
                             )))
                             .child(
                                 widgets::column_cell(&columns[1]).child(
@@ -2178,7 +2201,6 @@ impl ObjectView {
     }
 
     fn render_logs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
         let install = Flux::try_global(cx).and_then(|f| f.read(cx).install(self.cluster()));
         let controller = install
             .as_ref()
@@ -2206,26 +2228,22 @@ impl ObjectView {
                 self.kind.controller(),
                 self.kind
             )))
-            .child(widgets::kv(
-                vec![
-                    (
+            .child(
+                KvList::new()
+                    .row(
                         "Controller",
-                        widgets::kv_mono(controller.clone().unwrap_or_else(|| "not found".into())),
-                    ),
-                    ("Filter", widgets::kv_mono(query)),
-                ],
-                &colors,
-            ))
+                        kv_mono(
+                            "flux-controller",
+                            controller.clone().unwrap_or_else(|| "not found".into()),
+                        ),
+                    )
+                    .row("Filter", kv_mono("flux-filter", query)),
+            )
             .when_some(missing, |this, missing| {
                 this.child(
-                    widgets::warning_box(&colors)
-                        .text_size(u(12.0))
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(13.0)
-                                .color(colors.yellow),
-                        )
-                        .child(missing),
+                    IssueCard::new("Controller logs unavailable")
+                        .tone(Tone::Warning)
+                        .text(missing),
                 )
             })
             .child(
@@ -2303,13 +2321,12 @@ pub fn open_helm_release(
     );
 }
 
-fn tone_color(tone: Tone, colors: &Colors) -> gpui::Hsla {
-    match tone {
-        Tone::Good => colors.green,
-        Tone::Bad => colors.red,
-        Tone::Warning => colors.yellow,
-        Tone::Info => colors.accent,
-        _ => colors.text_dim,
+/// A Helm release status (`deployed`, `failed`, `superseded`) as a tone.
+fn release_tone(status: &str) -> Tone {
+    match status {
+        "deployed" => Tone::Good,
+        "failed" => Tone::Bad,
+        _ => Tone::Muted,
     }
 }
 
@@ -2348,18 +2365,14 @@ impl Render for ObjectView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let body = if self.gone {
-            widgets::empty(
-                format!("{} {} was deleted.", self.kind, self.name()),
-                &colors,
-            )
+            EmptyState::new(format!("{} {} was deleted.", self.kind, self.name()))
+                .into_any_element()
         } else if self.object.is_none() {
-            widgets::empty(
-                match self.own.read(cx).status() {
-                    StoreStatus::Forbidden => format!("You may not read this {}.", self.kind),
-                    _ => "Loading…".to_string(),
-                },
-                &colors,
-            )
+            EmptyState::new(match self.own.read(cx).status() {
+                StoreStatus::Forbidden => format!("You may not read this {}.", self.kind),
+                _ => "Loading…".to_string(),
+            })
+            .into_any_element()
         } else {
             match self.tab {
                 Tab::Summary => self.render_summary(cx),
@@ -2370,7 +2383,6 @@ impl Render for ObjectView {
             }
         };
         let header = self.render_header(cx);
-        let tabs = self.render_tabs(cx);
         let caps = state::cluster_caps(self.cluster(), cx);
         let hints = super::hints(
             OBJECT_CONTEXT,
@@ -2397,7 +2409,6 @@ impl Render for ObjectView {
             .text_color(colors.text)
             .font_family(fonts::UI)
             .child(header)
-            .child(tabs)
             .child(
                 div()
                     .flex_1()

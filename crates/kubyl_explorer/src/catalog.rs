@@ -70,22 +70,20 @@ fn overview_views() -> Vec<ViewEntry> {
     }]
 }
 
-/// Applications (phase 25) sits in Workloads: it groups the workloads by their labels.
-fn workloads_views() -> Vec<ViewEntry> {
-    vec![ViewEntry {
-        id: "applications",
-        label: "Applications",
-        icon: IconName::Blocks,
-        kind: ViewKind::Custom("applications".into()),
-        needs_olm: false,
-    }]
-}
-
+/// The Platform group (mockup 01): Applications (phase 25, the workloads grouped by their
+/// labels) next to Flux, Argo CD and Helm, then the operators and cluster updates.
 fn administration_views() -> Vec<ViewEntry> {
     vec![
         ViewEntry {
+            id: "applications",
+            label: "Applications",
+            icon: IconName::Blocks,
+            kind: ViewKind::Custom("applications".into()),
+            needs_olm: false,
+        },
+        ViewEntry {
             id: "operators",
-            label: "Installed Operators",
+            label: "Installed operators",
             icon: IconName::Blocks,
             kind: ViewKind::Operators,
             needs_olm: true,
@@ -100,14 +98,14 @@ fn administration_views() -> Vec<ViewEntry> {
         // Helm doesn't need OLM (phase 12 shows it next to the operators).
         ViewEntry {
             id: "helm",
-            label: "Helm Releases",
+            label: "Helm releases",
             icon: IconName::Anchor,
             kind: ViewKind::Custom("helm_releases".into()),
             needs_olm: false,
         },
         ViewEntry {
             id: "updates",
-            label: "Cluster Updates",
+            label: "Cluster updates",
             icon: IconName::ArrowUp,
             kind: ViewKind::Updates,
             needs_olm: false,
@@ -428,7 +426,7 @@ pub const GROUPS: &[GroupDef] = &[
         label: "Workloads",
         collapsible: true,
         kinds: WORKLOADS,
-        views: workloads_views,
+        views: no_views,
     },
     GroupDef {
         id: "network",
@@ -439,7 +437,7 @@ pub const GROUPS: &[GroupDef] = &[
     },
     GroupDef {
         id: "config",
-        label: "Config & Secrets",
+        label: "Config & secrets",
         collapsible: true,
         kinds: CONFIG,
         views: no_views,
@@ -453,14 +451,14 @@ pub const GROUPS: &[GroupDef] = &[
     },
     GroupDef {
         id: "devices",
-        label: "Device Resources",
+        label: "Device resources",
         collapsible: true,
         kinds: DEVICES,
         views: no_views,
     },
     GroupDef {
         id: "access",
-        label: "Access Control",
+        label: "Access control",
         collapsible: true,
         kinds: ACCESS,
         views: no_views,
@@ -474,7 +472,7 @@ pub const GROUPS: &[GroupDef] = &[
     },
     GroupDef {
         id: "administration",
-        label: "Administration",
+        label: "Platform",
         collapsible: true,
         kinds: &[],
         views: administration_views,
@@ -719,7 +717,7 @@ pub type ViewCountFn = Arc<dyn Fn(&ClusterId, &App) -> Option<usize>>;
 /// View rows and root markers other crates added.
 #[derive(Default)]
 pub struct ViewRows {
-    /// Counts of view entries inside groups (`ViewEntry::id`), e.g. Workloads' Applications.
+    /// Counts of view entries inside groups (`ViewEntry::id`), e.g. Platform's Applications.
     pub counts: Vec<(&'static str, ViewCountFn)>,
     pub rows: Vec<ViewRow>,
     pub markers: Vec<RootMarkerFn>,

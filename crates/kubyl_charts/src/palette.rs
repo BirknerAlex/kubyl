@@ -4,13 +4,11 @@
 //! hues (the mockup's order); slots 5–8 add magenta, mint, indigo and amber, chosen away from
 //! the status green/yellow/red. Lightness and chroma are re-stepped per theme so neighbouring
 //! slots also differ in lightness and stay apart under color-vision deficiencies. Checked with
-//! the dataviz palette validator against the card surface (`panel`), adjacent pairs:
-//!
-//! - One Dark (`#2f343e`): worst CVD ΔE 11.3, normal-vision ΔE 23.8, every color ≥ 3:1. The
-//!   validator's dark lightness band (0.48–0.67) assumes a near-black surface; on this lighter
-//!   panel it was shifted up by 0.1 so the marks keep 3:1 contrast.
-//! - One Light (`#f0f0f1`): worst CVD ΔE 8.5, normal-vision ΔE 26.1. Cyan, mint and amber are
-//!   below 3:1, so charts always show a legend and values in the tooltip.
+//! the dataviz palette validator, adjacent pairs, against the former card surfaces (`#2f343e`
+//! dark, `#f0f0f1` light): dark worst CVD ΔE 11.3, every color ≥ 3:1; light worst CVD ΔE 8.5,
+//! with cyan, mint and amber below 3:1, so charts always show a legend and values in the
+//! tooltip. Graphite's panel (`#1c1d22`) is darker and Paper's (`#ffffff`) lighter, which only
+//! raises contrast; re-run the validator when the slots change.
 //!
 //! Eight hues can't all be told apart when any two meet, so the [`ColorRegistry`] hands out the
 //! first slots first: the common case (four or fewer entities across a view's charts) stays on
@@ -182,8 +180,8 @@ mod tests {
 
     #[test]
     fn palettes_follow_the_theme() {
-        let dark = Colors::one_dark();
-        let light = Colors::one_light();
+        let dark = Colors::graphite();
+        let light = Colors::paper();
         assert!(!is_light(&dark));
         assert!(is_light(&light));
         assert_ne!(series_color(0, &dark), series_color(0, &light));

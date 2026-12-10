@@ -1,11 +1,12 @@
 # Kubyl: implementation plan
 
 Kubyl is a native Kubernetes desktop client for macOS, Windows and Linux. It is written in Rust on
-[GPUI](https://gpui.rs) (Zed's UI framework) and styled like the Zed editor (One Dark).
+[GPUI](https://gpui.rs) (Zed's UI framework), with its own design system: Graphite (dark) and
+Paper (light) themes with an Indigo accent (see "Design system" below).
 In scope: everything k9s and the old Kubernetes Dashboard do, plus selected OpenShift console
 features (operators, cluster updates).
 
-- **Mockups:** https://claude.ai/artifact/VfLbzAtjsCjQJgVM1cEW4H (source: `design/mockups/generate.py`)
+- **Mockups:** `design/mockups/` (open `index.html`; source: `01-pods.html` and `build.py`)
 - **Logo and icons:** `assets/logo/` (source: `assets/logo/generate.py`)
 
 ## How to use these plans (multi-session workflow)
@@ -24,35 +25,36 @@ Each phase file is written so one Claude Code session can own it from start to f
 
 ## Phases and dependencies
 
-| # | Phase | Depends on | Owns crates | Mockup board |
+| # | Phase | Depends on | Owns crates | Mockup |
 |---|-------|-----------|-------------|--------------|
-| 00 | [Foundation: workspace, app shell, theme](00-foundation.md) | none | `kubyl`, `kubyl_ui`, `kubyl_core`, `kubyl_settings` | all (chrome) |
-| 01 | [Cluster connectivity: kubeconfigs, auth, discovery](01-cluster-connectivity.md) | 00 | `kubyl_kube` | 5 · Clusters |
-| 02 | [Resource engine, explorer, tables, favorites](02-resource-explorer.md) | 01 | `kubyl_resources`, `kubyl_explorer` | 1 · Pods |
-| 03 | [Command palette, navigation, keymaps](03-command-palette.md) | 02 | `kubyl_palette`, `kubyl_keymap` | 6 · Palette |
-| 04 | [YAML editor, schema validation, apply](04-yaml-editor.md) | 02 | `kubyl_yaml` | 3 · YAML |
-| 05 | [Logs, exec terminal, port-forwarding](05-logs-exec-portforward.md) | 02 | `kubyl_logs`, `kubyl_terminal`, `kubyl_portforward` | 2 · Logs |
-| 06 | [Pod file browser, drag and drop transfers](06-file-browser.md) | 05 (exec) | `kubyl_files` | 9 · Files |
-| 07 | [Overview, metrics (Prometheus), events](07-metrics-events-overview.md) | 02 | `kubyl_metrics`, `kubyl_charts`, `kubyl_overview` | 4 · Overview |
-| 08 | [Service web views over temporary port-forwards](08-service-webview.md) | 02, 05 | `kubyl_webview` (new) | 10 · Web view |
+| 00 | [Foundation: workspace, app shell, theme](00-foundation.md) | none | `kubyl`, `kubyl_ui`, `kubyl_core`, `kubyl_settings` | all (shell: 01) |
+| 01 | [Cluster connectivity: kubeconfigs, auth, discovery](01-cluster-connectivity.md) | 00 | `kubyl_kube` | 10 · Clusters |
+| 02 | [Resource engine, explorer, tables, favorites](02-resource-explorer.md) | 01 | `kubyl_resources`, `kubyl_explorer` | 01 · Pods |
+| 03 | [Command palette, navigation, keymaps](03-command-palette.md) | 02 | `kubyl_palette`, `kubyl_keymap` | 03 · Palette |
+| 04 | [YAML editor, schema validation, apply](04-yaml-editor.md) | 02 | `kubyl_yaml` | 04 · YAML |
+| 05 | [Logs, exec terminal, port-forwarding](05-logs-exec-portforward.md) | 02 | `kubyl_logs`, `kubyl_terminal`, `kubyl_portforward` | 05 · Logs |
+| 06 | [Pod file browser, drag and drop transfers](06-file-browser.md) | 05 (exec) | `kubyl_files` | closest screen |
+| 07 | [Overview, metrics (Prometheus), events](07-metrics-events-overview.md) | 02 | `kubyl_metrics`, `kubyl_charts`, `kubyl_overview` | 02 · Overview |
+| 08 | [Service web views over temporary port-forwards](08-service-webview.md) | 02, 05 | `kubyl_webview` (new) | closest screen |
 | 09 | [Packaging, release, auto-update, hardening](09-packaging-release.md) | 00 (CI), then all | `script/`, `.github/`, `crates/kubyl` bundling | none |
-| 10 | [Argo CD: applications, sync, history, rollback](10-argocd.md) | 02, 04, 05 (08 optional) | `kubyl_argocd` (new) | 12–15 · Argo CD |
-| 11 | [Kubeconfig editor: clusters, credentials, contexts, connection test](11-kubeconfig-editor.md) | 01, 04 | `kubyl_kubeconfig` (new) | 11 · Kubeconfig editor |
-| 12 | [Operators (OLM) and Helm releases](12-operators-olm.md) | 02, 04 | `kubyl_operators` | 7 · Operators |
-| 13 | [Cluster updates](13-cluster-updates.md) | 02, 07, 12 | `kubyl_updates` | 8 · Updates |
-| 14 | [Alerts: Alertmanager, silences, alerting rules](14-alerts.md) | 02, 05, 07 (08 optional) | `kubyl_alerts` (new) | 16 · Alerts |
-| 15 | [Polish: connection dots, one entry per cluster and user, ConfigMap data](15-sidebar-details-polish.md) | 01, 02, 03 (part 3 after 11) | none (small commits in `kubyl_explorer`, `kubyl_kube`, `kubyl_palette`) | 17 · Cluster status and ConfigMap data |
-| 16 | [Network flows: Cilium/Hubble, NetObserv, Calico/Whisker](16-network-flows.md) | 02, 05, 07 | `kubyl_netflow` (new) | 18 · Network flows |
+| 10 | [Argo CD: applications, sync, history, rollback](10-argocd.md) | 02, 04, 05 (08 optional) | `kubyl_argocd` (new) | 07 · GitOps |
+| 11 | [Kubeconfig editor: clusters, credentials, contexts, connection test](11-kubeconfig-editor.md) | 01, 04 | `kubyl_kubeconfig` (new) | 10 · Clusters |
+| 12 | [Operators (OLM) and Helm releases](12-operators-olm.md) | 02, 04 | `kubyl_operators` | closest screen |
+| 13 | [Cluster updates](13-cluster-updates.md) | 02, 07, 12 | `kubyl_updates` | closest screen |
+| 14 | [Alerts: Alertmanager, silences, alerting rules](14-alerts.md) | 02, 05, 07 (08 optional) | `kubyl_alerts` (new) | 06 · Alerts |
+| 15 | [Polish: connection dots, one entry per cluster and user, ConfigMap data](15-sidebar-details-polish.md) | 01, 02, 03 (part 3 after 11) | none (small commits in `kubyl_explorer`, `kubyl_kube`, `kubyl_palette`) | closest screen |
+| 16 | [Network flows: Cilium/Hubble, NetObserv, Calico/Whisker](16-network-flows.md) | 02, 05, 07 | `kubyl_netflow` (new) | 09 · Network |
 | 17 | [Code-review fixes: 96 findings, all fixed](17-review-fixes.md) | all | per work package | none |
-| 18 | [Prometheus: web UI for Prometheus, Thanos Query, VictoriaMetrics](18-prometheus.md) | 02, 07 | `kubyl_prometheus` (new) | none yet |
+| 18 | [Prometheus: web UI for Prometheus, Thanos Query, VictoriaMetrics](18-prometheus.md) | 02, 07 | `kubyl_prometheus` (new) | closest screen |
 | 19 | [Split domain logic from the UI: GPUI-free `*_core` crates](19-core-split.md) | all | `kubyl_base`, `kubyl_*_core` (new); one split crate at a time | none |
 | 20 | [The rest of the services on Host](20-services-on-host.md) | 19 | the coordinating services of alerts, Prometheus, flows, Argo CD, OLM/Helm and updates, and the core crates they move into | none |
-| 21 | [Agents over ACP: Claude, Codex, Gemini, Copilot with cluster tools](21-agents-acp.md) | 02, 04, 05, 07 (14, 18 optional) | `kubyl_agent`, `kubyl_agent_core` (new); shared commits in `kubyl_resources_core` (`redact`), `kubyl_core` (`AskAgent`), `kubyl_logs`, `kubyl_overview` (events), `kubyl_alerts`(`_core`), `kubyl_argocd`(`_core`) | 19 · Agents |
-| 22 | [Helm: charts, install, upgrade, rollback, uninstall](22-helm.md) | 04, 12 (05 optional) | `kubyl_helm`, `kubyl_helm_core` (new; phase 12's Helm code moves here) | 20 · Helm |
-| 23 | [Flux CD: sources, Kustomizations, HelmReleases, reconcile, suspend](23-flux.md) | 02, 04, 05, 07 (21, 22 optional) | `kubyl_flux`, `kubyl_flux_core` (new); shared commits in `kubyl_base`/`kubyl_core` (`FluxCaps`), `kubyl_kube_core` (caps from discovery), `kubyl_explorer` (view rows in contributed groups), `kubyl_palette` (`:` views), `kubyl` (init) | 21 · Flux |
-| 24 | [Missing resource views: device resources, admission policies, Gateway API, VPA, EndpointSlices](24-resource-views.md) | 02, 04 | none (small commits in `kubyl_explorer`, `kubyl_resources_core`, `kubyl_resources`; shared commits in `kubyl_core` (`CellButton::link`), `kubyl_palette` (short names), `kubyl_explorer_core`, `kubyl_agent`(`_core`) (related columns, `describe_as`)) | 22 · Resource views |
-| 25 | [Lens parity: CSV export, local terminal, Applications, Ask AI, Security Center, Cost, cloud discovery](25-lens-parity.md) | 02, 05, 07, 11, 21, 22, 24 | `kubyl_security`, `kubyl_security_core`, `kubyl_cost`, `kubyl_cost_core` (new); shared commits listed in the phase file | 23 · Lens parity |
-| 26 | [Agent changes and Kubyl as an MCP server](26-mcp-server.md) | 21 | `kubyl_mcp`, `kubyl_mcp_core` (new); the MCP server and tools move out of `kubyl_agent_core` | none yet |
+| 21 | [Agents over ACP: Claude, Codex, Gemini, Copilot with cluster tools](21-agents-acp.md) | 02, 04, 05, 07 (14, 18 optional) | `kubyl_agent`, `kubyl_agent_core` (new); shared commits in `kubyl_resources_core` (`redact`), `kubyl_core` (`AskAgent`), `kubyl_logs`, `kubyl_overview` (events), `kubyl_alerts`(`_core`), `kubyl_argocd`(`_core`) | closest screen |
+| 22 | [Helm: charts, install, upgrade, rollback, uninstall](22-helm.md) | 04, 12 (05 optional) | `kubyl_helm`, `kubyl_helm_core` (new; phase 12's Helm code moves here) | 08 · Helm |
+| 23 | [Flux CD: sources, Kustomizations, HelmReleases, reconcile, suspend](23-flux.md) | 02, 04, 05, 07 (21, 22 optional) | `kubyl_flux`, `kubyl_flux_core` (new); shared commits in `kubyl_base`/`kubyl_core` (`FluxCaps`), `kubyl_kube_core` (caps from discovery), `kubyl_explorer` (view rows in contributed groups), `kubyl_palette` (`:` views), `kubyl` (init) | 07 · GitOps |
+| 24 | [Missing resource views: device resources, admission policies, Gateway API, VPA, EndpointSlices](24-resource-views.md) | 02, 04 | none (small commits in `kubyl_explorer`, `kubyl_resources_core`, `kubyl_resources`; shared commits in `kubyl_core` (`CellButton::link`), `kubyl_palette` (short names), `kubyl_explorer_core`, `kubyl_agent`(`_core`) (related columns, `describe_as`)) | closest screen |
+| 25 | [Lens parity: CSV export, local terminal, Applications, Ask AI, Security Center, Cost, cloud discovery](25-lens-parity.md) | 02, 05, 07, 11, 21, 22, 24 | `kubyl_security`, `kubyl_security_core`, `kubyl_cost`, `kubyl_cost_core` (new); shared commits listed in the phase file | closest screen |
+| 26 | [Agent changes and Kubyl as an MCP server](26-mcp-server.md) | 21 | `kubyl_mcp`, `kubyl_mcp_core` (new); the MCP server and tools move out of `kubyl_agent_core` | closest screen |
+| 27 | [Design system: Graphite/Paper themes, shell, components, views](27-design-system.md) | all | `kubyl_ui`, `kubyl` (shell); per-view commits in the feature crates | all (01–10) |
 
 ```
 00 ─▶ 01 ─▶ 02 ─┬─▶ 03
@@ -86,8 +88,8 @@ Cargo.toml                  # [workspace], shared deps pinned in [workspace.depe
 crates/
   kubyl/                    # binary: main(), app init, window, menus, bundling metadata
   kubyl_core/               # GPUI side of kubyl_base: registries, actions, spawn_kube, GpuiHost, toasts
-  kubyl_ui/                 # theme tokens, Zed-like components (TitleBar, Sidebar, Tabs, StatusBar,
-                            #   Dock, Table, KeyHints, Chip, Pill, Toast, Modal), icons
+  kubyl_ui/                 # theme tokens (Graphite/Paper), components (Toolbar, Sidebar, Tabs,
+                            #   StatusBar, Dock, Table, KeyHints, Chip, Pill, Card, Toast, Modal), icons
   kubyl_settings/           # settings + state persistence (JSON in platform config dir)
   kubyl_kube/               # kubeconfig sources, auth, ConnectionManager, discovery, client pool
   kubyl_resources/          # resource registry, watch cache (reflectors), columns, actions
@@ -120,7 +122,7 @@ crates/
                             #   netflow, operators, updates, prometheus, files, kubeconfig, webview,
                             #   palette, explorer, overview, selfupdate, agent, flux, mcp
 assets/                     # logo, icons, fonts, keymaps, themes
-design/mockups/             # mockup generator (HTML design canvas)
+design/mockups/             # mockups: 10 HTML screens (01-pods.html is hand-written, build.py makes the rest)
 plans/                      # these plans
 ```
 
@@ -129,8 +131,8 @@ plans/                      # these plans
 | Topic | Decision | Notes |
 |---|---|---|
 | Domain logic without GPUI (phase 19) | Every crate with logic has a GPUI-free `kubyl_<name>_core` next to it (`kubyl_base` at the bottom). Stateful services are plain state structs on `kubyl_base::Host`; the GPUI crate wraps them in an entity (`kubyl_core::host::{Hosts, hosted}`), derefs to them for reads and keeps every public path through re-exports | `script/check-core-crates.sh` (CI) rejects `gpui`, `gpui-component` and the UI crates in a core crate's tree. Colors stay in the GPUI crates (extension traits). See `plans/19-core-split.md`. |
-| UI framework | `gpui = { package = "gpui-pre", version = "=0.3.8" }` and `gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8" }` (decided 2026-09-24, bumped 2026-10-08). `gpui-pre-*` are crates.io snapshots of `zed-industries/zed` (0.3.8 = zed@`279fe07`) published by the gpui-component maintainers; the crates.io `gpui` (0.2.2, Oct 2025) is stale | GPUI's API changes often. Bump `gpui-pre-*`, `gpui-component`, `gpui-base` and `gpui-kit-assets` together, in their own PR (gpui-component pins an exact snapshot). `gpui_platform` uses `runtime_shaders`, so macOS builds don't need Xcode's Metal toolchain. |
-| Components | `gpui-component =0.7.1` + `gpui-base =0.7.1` (longbridge/gpui-kit, Apache-2.0) for inputs, menus, dialogs, toasts, resizable splits, title bar window controls. Since 0.7, `Root` lives in `gpui-base` and draws the dialog, sheet and notification layers itself (a plugin `gpui_component::init` registers); views don't render them | Licenses verified at phase 00 (Apache-2.0). Kubyl's own chrome (tabs, tree rows, status bar, table) lives in `kubyl_ui` to match the mockups exactly. **Do not depend on Zed's `editor`, `terminal_view`, `workspace` crates: they are GPL-3.0.** `cargo deny check` enforces this. |
+| UI framework | `gpui = "=0.3.0"` and `gpui_platform = "=0.3.0"`, the official standalone GPUI from [zed-industries/gpui](https://github.com/zed-industries/gpui) on crates.io (decided 2026-09-24 on the `gpui-pre` snapshots of zed-industries/zed; moved to the official crates 2026-12-10). Needs Rust 1.100 | GPUI's API changes often. Bump `gpui`, `gpui_platform`, `gpui_shared_string`, `gpui-component`, `gpui-base` and `gpui-kit-assets` together, in their own PR (gpui-kit pins an exact GPUI). `gpui_platform` uses `runtime_shaders`, so macOS builds don't need Xcode's Metal toolchain. `KeyBinding::new` and `Keystroke::parse` reject `secondary-`: use `kubyl_core::keys::{binding, keystroke}`, which resolve it for the host OS. |
+| Components | `gpui-component` + `gpui-base` + `gpui-kit-assets` (longbridge/gpui-kit, Apache-2.0), pinned to a gpui-kit commit by git until its first crates.io release on official GPUI (0.13.0 still pins `gpui-pre`; `deny.toml` allows that one git source) for inputs, menus, dialogs, toasts, resizable splits, title bar window controls. Since 0.7, `Root` lives in `gpui-base` and draws the dialog, sheet and notification layers itself (a plugin `gpui_component::init` registers); views don't render them | Licenses verified at phase 00 (Apache-2.0). Kubyl's own chrome (tabs, tree rows, status bar, table) lives in `kubyl_ui` to match the mockups exactly. **Do not depend on Zed's `editor`, `terminal_view`, `workspace` crates: they are GPL-3.0.** `cargo deny check` enforces this. |
 | Kubernetes client | `kube` + `k8s-openapi` (latest), features `runtime`, `ws`, `oauth`, `oidc`, `gzip`, `rustls-tls` + `ring`, `http-proxy`, `socks5` | Dynamic API (`DynamicObject`, `discovery`) is the default path. Typed APIs only where needed. Get clients, discovery, namespaces and caps from `kubyl_kube::ConnectionManager::global(cx)` (phase 01), never build your own. Exec and OIDC credentials are injected by Kubyl's auth layer, not by kube. |
 | Async | Dedicated multi-thread **Tokio** runtime on background threads. GPUI's executor drives UI only. | Bridge in `kubyl_core::runtime`: `spawn_kube(fut) -> Task<T>` plus channels into `cx.spawn`. No Tokio calls on the UI thread. |
 | State model | Per-cluster **watch caches** (kube `reflector` stores) feed GPUI `Entity<…>` models via batched diffs (≤ 60 Hz) | Views never await network calls directly. |
@@ -472,23 +474,60 @@ one list. That list is the only shared line, and it is append-only.
   `kubyl_resources_core::errors::describe(&err, verb, resource, namespace)` turns a failed API
   request into a message that names what's missing (moved there from the Helm/OLM core crates).
 
-### UX principles (from the mockups)
+### Design system (from the mockups)
 
-- Zed look: One Dark tokens, 13px IBM Plex Sans UI, IBM Plex Mono for data, focus = 1px accent
-  outline, no gradients, keyboard first.
-- Multi-root sidebar like Zed's project panel: every cluster is a root. **Favorites** (namespaces
-  from any cluster or kubeconfig file) are pinned at the top.
-- Everything live: lists are watch-driven. Nothing needs a manual refresh.
-- Safety: production clusters get a red title-bar badge. Destructive actions need typed
-  confirmation there. Clusters can be set read-only.
-- k9s parity: single-key actions in list views (`l` logs, `s` shell, `e` edit, `d` describe,
-  `⌃d` delete, `⇧f` port-forward, `/` filter, `:` command), shown in a key-hint bar.
+Kubyl is a calm, dense power-user tool that feels at home on macOS: little decoration, no
+playfulness, keyboard first.
+
+- **Themes:** Graphite (dark) and Paper (light), both first-class. Tokens live in
+  `kubyl_ui::theme::Colors`; never hard-code colors in views. Main Graphite values: window
+  `#17181c`, surface `#1c1d22`, surface-2 `#222329`, raised `#26272e`, text `#ececf1` /
+  `#a4a6b3` / `#6e7080`, lines are white at 6.5 % (subtle) and 11 % (strong).
+- **Accent:** Indigo (`#8b8cff` dark, `#5b5df0` light) marks selection, focus, links and primary
+  buttons. It is never a status color. Status colors: green ok, amber warning, red error, grey
+  idle/completed; each has a soft 10–14 % tint for backgrounds. Production clusters use orange.
+- **Type:** the system UI font on macOS (SF Pro), IBM Plex Sans elsewhere, 13 px. IBM Plex Mono
+  only for names, values and code, never for labels. Section labels are 11 px semibold in the
+  tertiary text color, not uppercase.
+- **Shell:** a floating, rounded glass sidebar (inset 8 px) with the traffic lights and the scope
+  card at the top, then Recent, Pinned and the active cluster's sections (Insights, Workloads,
+  Resources, Platform).
+- **Scope:** every tab has its own cluster and namespace. The scope card shows the active tab's:
+  the cluster row (avatar, name, connection, version) opens the cluster picker, the namespace row
+  below it (a field) the namespace picker. Both change the active tab only: a list re-scopes or
+  moves to the other cluster in place, a tab of one object opens that cluster's Overview next to
+  it, and ⌥↵ in the namespace picker applies to every tab of the cluster. New tabs start in the
+  active tab's scope. Recent lists the last three other cluster / namespace pairs. Views have no
+  namespace dropdown of their own. When split panes show different scopes, each names its scope
+  at the end of its tab bar. A production cluster rings its avatar in orange and tints the card.
+- **Layout:** the main column has a 52 px toolbar per view: title and subtitle on the left, view
+  switchers (segmented control) next to it, the ⌘K field and dock toggles on the right. Tabs show
+  in a compact strip only when a pane has more than one tab. The inspector (right dock) has a
+  surface background, a header with kind, name and status pills, quick-action tiles, tabs and
+  content as grouped cards. A slim 26 px status bar shows connection state on the left and the
+  focused view's key hints on the right.
+- **Tables:** 32 px rows, 30 px header in tertiary text, no zebra striping, a 2 px accent bar on
+  the selected row. Status is a dot plus text, with the reason inline in tertiary text. Names are
+  truncated in the middle so the distinguishing suffix stays visible. Usage is a bar against the
+  limit (amber from 80 %). Rows can be grouped (e.g. pods by owner) with problem groups first.
+- **Filters:** status chips double as counters and one-click filters; the filter field holds
+  tokens (`ns:`, `label:`, `node:`, `status:`).
+- **Problems first:** views lead with what needs attention (problem card in the inspector, the
+  overview's attention list) and offer the next action right there (previous logs, diagnose,
+  open the policy). Destructive and bulk actions show a preview and a server dry run first.
+- **Everything live:** lists are watch-driven. Nothing needs a manual refresh.
+- **Safety:** production clusters are tinted orange (scope card, badges). Destructive actions
+  need confirmation there; clusters can be set read-only. GitOps-managed objects say so before
+  you edit them.
+- **k9s parity:** single-key actions in list views (`l` logs, `s` shell, `e` edit, `d` describe,
+  `⌃d` delete, `⇧f` port-forward, `/` filter, `:` command), shown in the status bar.
 
 ## Global definition of done (every phase)
 
 - `cargo fmt`, `cargo clippy --workspace -- -D warnings` and `cargo test --workspace` pass on the
   three CI OSes.
-- New UI matches its mockup board closely. Deviations are noted in the Handoff log.
+- New UI matches its mockup closely (or the closest one, for screens without a mockup) and
+  follows "Design system" above. Deviations are noted in the Handoff log.
 - Works against a local `kind` cluster (`script/dev-cluster.sh`, created in phase 00). Features that
   need extras (Prometheus, OLM, cert-manager) come with a setup script in `script/`.
 - No blocking calls on the UI thread. Lists stay smooth at 5,000 rows.

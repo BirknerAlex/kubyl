@@ -6,9 +6,13 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, Context, IntoElement, Render, SharedString, Window, div, prelude::*};
+use kubyl_core::Tone;
 use kubyl_helm_core::present;
 use kubyl_helm_core::preview::{Change, Counts, ObjectChange, Preview};
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, EmptyState, Icon, IconName, UnderlineTab, fonts, h_flex, u,
+    underline_tabs, v_flex,
+};
 
 use crate::widgets;
 
@@ -213,7 +217,7 @@ impl PreviewPane {
             .gap(u(8.0))
             .px(u(8.0))
             .py(u(4.0))
-            .rounded(u(5.0))
+            .rounded(u(kubyl_ui::sizes::RADIUS))
             .cursor_pointer()
             .text_size(u(12.0))
             .when(selected, |this| {
@@ -322,7 +326,7 @@ impl PreviewPane {
     fn object_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(change) = self.preview.changes.get(self.selected) else {
-            return widgets::empty("The chart renders no objects.", &colors);
+            return EmptyState::new("The chart renders no objects.").into_any_element();
         };
         let body: AnyElement = match change.change {
             Change::Changed if !change.diff.is_empty() => {
@@ -353,15 +357,15 @@ impl PreviewPane {
             (PreviewKind::Rollback, Change::Changed) => "current → target revision".into(),
         };
         let toggle = (change.change == Change::Changed && !change.diff.is_empty()).then(|| {
-            widgets::toggle_chip(
-                "preview-side-by-side",
-                "side by side",
-                self.side_by_side,
-                cx.listener(|this, _, _, cx| {
+            Button::new("preview-side-by-side")
+                .small()
+                .icon(IconName::Columns)
+                .label("Side by side")
+                .selected(self.side_by_side)
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.side_by_side = !this.side_by_side;
                     cx.notify();
-                }),
-            )
+                }))
         });
         let secret = change.key.kind == "Secret";
         v_flex()
@@ -405,10 +409,10 @@ impl PreviewPane {
     fn values_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(diff) = &self.preview.values else {
-            return widgets::empty("", &colors);
+            return EmptyState::new("").into_any_element();
         };
         let body = if diff.is_empty() {
-            widgets::empty("The user-supplied values don't change.", &colors)
+            EmptyState::new("The user-supplied values don't change.").into_any_element()
         } else if self.reveal {
             kubyl_yaml::diff_view(diff, false, &colors)
         } else {
@@ -546,31 +550,24 @@ impl Render for PreviewPane {
                 .as_ref()
                 .map(|d| d.change_count())
                 .unwrap_or_default();
-            h_flex()
-                .flex_none()
-                .h(u(34.0))
-                .px(u(12.0))
-                .gap(u(6.0))
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(widgets::toggle_chip(
-                    "preview-tab-objects",
-                    "Manifest",
-                    self.tab == Tab::Objects,
-                    cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Objects;
-                        cx.notify();
-                    }),
-                ))
-                .child(widgets::toggle_chip(
-                    "preview-tab-values",
-                    format!("Values · {}", plural(changes, "change")),
-                    self.tab == Tab::Values,
-                    cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Values;
-                        cx.notify();
-                    }),
-                ))
+            underline_tabs(&colors)
+                .child(
+                    UnderlineTab::new("preview-tab-objects", "Manifest")
+                        .selected(self.tab == Tab::Objects)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab = Tab::Objects;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    UnderlineTab::new("preview-tab-values", "Values")
+                        .count(plural(changes, "change"), Tone::Neutral)
+                        .selected(self.tab == Tab::Values)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab = Tab::Values;
+                            cx.notify();
+                        })),
+                )
         });
         let main = match self.tab {
             Tab::Objects => self.object_body(cx),

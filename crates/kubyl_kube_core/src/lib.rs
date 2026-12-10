@@ -20,6 +20,7 @@ pub mod cli;
 pub mod client;
 pub mod cluster_info;
 pub mod discovery;
+pub mod folders;
 pub mod groups;
 pub mod kubeconfig;
 pub mod manager;

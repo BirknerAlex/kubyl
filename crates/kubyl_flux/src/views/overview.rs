@@ -10,8 +10,8 @@ use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, FontWeight, IntoElement, Render,
     SharedString, Subscription, Window, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use kubyl_core::Tone;
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ActiveContext, ClusterId, Gvr, ResourceRef, TabView, ViewKind, ViewRequest};
 use kubyl_flux_core::detect::{Controller, Install};
@@ -20,7 +20,10 @@ use kubyl_flux_core::model::FluxObject;
 use kubyl_flux_core::overview::{Attention, Health, Summary};
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey, StoreStatus};
-use kubyl_ui::{ActiveColors, Chip, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Chip, EmptyState, FilterChip, Icon, IconName, LiveIndicator, Section, StatusDot,
+    StatusPill, card, dropdown_button, fonts, h_flex, sizes, truncate_middle, u, v_flex, view_bar,
+};
 use serde_json::Value;
 
 use crate::actions;
@@ -33,6 +36,8 @@ pub const VIEW_KIND: &str = "flux_overview";
 pub const CONTEXT: &str = "FluxOverview";
 /// Events listed under "Recent activity".
 const ACTIVITY_ROWS: usize = 60;
+/// Object names (`namespace/name`) differ at the end: they shorten in the middle.
+const NAME_CHARS: usize = 56;
 
 /// Opens the overview of `cluster`.
 pub fn open(cluster: &ClusterId, window: &mut Window, cx: &mut App) {
@@ -309,30 +314,21 @@ impl OverviewView {
         let install = Flux::try_global(cx).and_then(|f| f.read(cx).install(&self.cluster));
         let version = install.as_ref().and_then(|i| i.version());
         let namespace = install.as_ref().and_then(|i| i.namespace.clone());
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(Icon::new(IconName::Gauge).color(colors.accent))
-            .child(div().font_weight(FontWeight::MEDIUM).child("Flux overview"))
+        // The window toolbar shows the title; the view bar adds the install's facts.
+        view_bar()
+            .text_size(u(12.0))
+            .text_color(colors.text_faint)
+            .child("Flux")
             .when_some(version, |this, v| this.child(Chip::new(v).mono()))
             .when_some(namespace, |this, ns| {
-                this.child(
-                    div()
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child(format!("controllers in {ns}")),
-                )
+                this.child(div().child(format!("controllers in {ns}")))
             })
             .child(div().flex_1())
-            .child(
-                Chip::new(if self.loading(cx) { "…" } else { "live" })
-                    .dot(colors.green)
-                    .text_color(colors.green),
-            )
+            .child(if self.loading(cx) {
+                LiveIndicator::new(false).label("Loading")
+            } else {
+                LiveIndicator::new(true)
+            })
     }
 
     fn render_banner(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -365,21 +361,21 @@ impl OverviewView {
             })
             .unwrap_or_else(|| "Controllers: looking…".into());
         h_flex()
-            .mx(u(16.0))
-            .mt(u(14.0))
+            .mx(u(18.0))
+            .mt(u(2.0))
             .p(u(12.0))
             .gap(u(12.0))
-            .rounded(u(8.0))
+            .rounded(u(sizes::RADIUS_CARD))
             .bg(color.opacity(0.1))
             .border_1()
-            .border_color(color.opacity(0.35))
+            .border_color(color.opacity(0.22))
             .child(Icon::new(icon).size(20.0).color(color))
             .child(
                 v_flex()
                     .gap(u(2.0))
                     .child(
                         div()
-                            .text_size(u(14.0))
+                            .text_size(u(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color)
                             .child(title),
@@ -438,7 +434,7 @@ impl OverviewView {
                     .min_w(u(120.0))
                     .p(u(12.0))
                     .gap(u(6.0))
-                    .rounded(u(8.0))
+                    .rounded(u(sizes::RADIUS_CARD))
                     .bg(colors.panel)
                     .border_1()
                     .border_color(colors.border_variant)
@@ -479,21 +475,21 @@ impl OverviewView {
                             .gap(u(10.0))
                             .text_size(u(11.5))
                             .when(failed > 0, |this| {
-                                this.child(widgets::pill(format!("{failed} failing"), colors.red))
+                                this.child(StatusPill::new(format!("{failed} failing"), Tone::Bad))
                             })
                             .when(suspended > 0, |this| {
-                                this.child(widgets::pill(
+                                this.child(StatusPill::new(
                                     format!("{suspended} suspended"),
-                                    colors.purple,
+                                    Tone::Info,
                                 ))
                             })
                             .when(failed == 0 && suspended == 0 && total > 0, |this| {
-                                this.child(widgets::pill("all good", colors.green))
+                                this.child(StatusPill::new("all good", Tone::Good))
                             }),
                     )
             });
         h_flex()
-            .mx(u(16.0))
+            .mx(u(18.0))
             .mt(u(12.0))
             .gap(u(10.0))
             .children(tiles)
@@ -502,41 +498,14 @@ impl OverviewView {
 
     fn render_attention(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
-        let mut list = v_flex()
-            .flex_1()
-            .min_w_0()
-            .rounded(u(8.0))
-            .border_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(u(12.0))
-                    .h(u(32.0))
-                    .bg(colors.subheader_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(widgets::title_line(
-                        format!("Needs attention · {}", self.summary.problems.len()),
-                        &colors,
-                    )),
-            );
-        if self.summary.problems.is_empty() {
-            list = list.child(
-                div()
-                    .p(u(14.0))
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child("Nothing needs attention."),
-            );
-        }
+        let empty = self.summary.problems.is_empty();
+        let mut list = card(&colors);
         for (index, problem) in self.summary.problems.iter().enumerate() {
             let object = problem.object.clone();
-            let color = match problem.why {
-                Attention::Waiting(_) => colors.yellow,
-                Attention::Suspended => colors.purple,
-                Attention::Stalled => colors.orange,
-                _ => colors.red,
+            let tone = match problem.why {
+                Attention::Waiting(_) => Tone::Warning,
+                Attention::Suspended => Tone::Info,
+                _ => Tone::Bad,
             };
             list =
                 list.child(
@@ -568,13 +537,14 @@ impl OverviewView {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .font_family(fonts::MONO)
                                         .text_size(u(12.0))
                                         .truncate()
-                                        .child(problem.object.key()),
+                                        .child(truncate_middle(&problem.object.key(), NAME_CHARS)),
                                 )
                                 .child(div().flex_1())
-                                .child(widgets::pill(problem.why.label(), color)),
+                                .child(StatusPill::new(problem.why.label(), tone)),
                         )
                         .child(
                             div()
@@ -586,7 +556,19 @@ impl OverviewView {
                         ),
                 );
         }
-        list.into_any_element()
+        Section::new("flux-attention-section", "Needs attention")
+            .count(self.summary.problems.len())
+            .child(if empty {
+                // An inline empty note: one quiet line, never inside a card.
+                div()
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child("Nothing needs attention.")
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            })
+            .into_any_element()
     }
 
     fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -604,57 +586,40 @@ impl OverviewView {
         let filter = self.activity.clone();
         let menu = |id: &'static str,
                     label: String,
-                    active: bool,
                     choices: Vec<String>,
                     set: fn(&mut ActivityFilter, Option<String>)| {
             let weak = weak.clone();
-            MenuButton::new(id)
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(12.0))
-                        .text_color(if active {
-                            colors.chip_selected_text
-                        } else {
-                            colors.text_muted
+            dropdown_button(id, label, None, &colors).dropdown_menu(move |menu, _, _| {
+                let all = weak.clone();
+                let mut menu = menu.max_h(gpui::px(360.0)).scrollable(true).item(
+                    PopupMenuItem::new("All").on_click(move |_, _, cx| {
+                        all.update(cx, |this, cx| {
+                            set(&mut this.activity, None);
+                            cx.notify();
                         })
-                        .child(label)
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |menu, _, _| {
-                    let all = weak.clone();
-                    let mut menu = menu.max_h(gpui::px(360.0)).scrollable(true).item(
-                        PopupMenuItem::new("All").on_click(move |_, _, cx| {
-                            all.update(cx, |this, cx| {
-                                set(&mut this.activity, None);
+                        .ok();
+                    }),
+                );
+                for choice in &choices {
+                    let weak = weak.clone();
+                    let value = choice.clone();
+                    menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
+                        move |_, _, cx| {
+                            let value = value.clone();
+                            weak.update(cx, |this, cx| {
+                                set(&mut this.activity, Some(value));
                                 cx.notify();
                             })
                             .ok();
-                        }),
-                    );
-                    for choice in &choices {
-                        let weak = weak.clone();
-                        let value = choice.clone();
-                        menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
-                            move |_, _, cx| {
-                                let value = value.clone();
-                                weak.update(cx, |this, cx| {
-                                    set(&mut this.activity, Some(value));
-                                    cx.notify();
-                                })
-                                .ok();
-                            },
-                        ));
-                    }
-                    menu
-                })
+                        },
+                    ));
+                }
+                menu
+            })
         };
         let kind_menu = menu(
             "flux-activity-kind",
             filter.kind.clone().unwrap_or_else(|| "All kinds".into()),
-            filter.kind.is_some(),
             kinds.iter().map(|k| k.to_string()).collect(),
             |f, v| f.kind = v,
         );
@@ -664,53 +629,19 @@ impl OverviewView {
                 .namespace
                 .clone()
                 .unwrap_or_else(|| "All namespaces".into()),
-            filter.namespace.is_some(),
             namespaces,
             |f, v| f.namespace = v,
         );
-        let warnings = div()
-            .id("flux-activity-warnings")
-            .cursor_pointer()
+        let warnings = FilterChip::new("flux-activity-warnings", "Warnings")
+            .dot(colors.yellow)
+            .selected(filter.warnings_only)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.activity.warnings_only = !this.activity.warnings_only;
                 cx.notify();
-            }))
-            .child(
-                Chip::new("Warnings")
-                    .dot(colors.yellow)
-                    .selected(filter.warnings_only),
-            );
+            }));
         let now = jiff::Timestamp::now();
-        let mut list = v_flex()
-            .flex_1()
-            .min_w_0()
-            .rounded(u(8.0))
-            .border_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(u(12.0))
-                    .h(u(32.0))
-                    .gap(u(6.0))
-                    .bg(colors.subheader_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(widgets::title_line("Recent activity", &colors))
-                    .child(div().flex_1())
-                    .child(warnings)
-                    .child(kind_menu)
-                    .child(ns_menu),
-            );
-        if events.is_empty() {
-            list = list.child(
-                div()
-                    .p(u(14.0))
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child("No recent events (Kubernetes keeps them for an hour)."),
-            );
-        }
+        let empty = events.is_empty();
+        let mut list = card(&colors);
         for (index, event) in events.iter().enumerate() {
             let warning = event["type"].as_str() == Some("Warning");
             let kind = event
@@ -779,10 +710,11 @@ impl OverviewView {
                                         .child(div().text_color(colors.text_dim).child(kind))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .font_family(fonts::MONO)
                                                 .text_size(u(11.5))
                                                 .truncate()
-                                                .child(name),
+                                                .child(truncate_middle(&name, NAME_CHARS)),
                                         )
                                         .child(
                                             div()
@@ -805,41 +737,51 @@ impl OverviewView {
                         ),
                 );
         }
-        list.into_any_element()
+        Section::new("flux-activity-section", "Recent activity")
+            .trailing(
+                h_flex()
+                    .gap(u(6.0))
+                    .child(warnings)
+                    .child(kind_menu)
+                    .child(ns_menu),
+            )
+            .child(if empty {
+                // An inline empty note: one quiet line, never inside a card.
+                div()
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child("No recent events (Kubernetes keeps them for an hour).")
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            })
+            .into_any_element()
     }
 
     fn render_controllers(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let install = Flux::try_global(cx).and_then(|f| f.read(cx).install(&self.cluster));
-        let mut section = v_flex()
+        let wrap = |card: gpui::Div| {
             // In the scrolling body: clipped (rounded corners), it would otherwise shrink to the
             // viewport and cut off its last rows.
-            .flex_none()
-            .mx(u(16.0))
-            .mb(u(16.0))
-            .rounded(u(8.0))
-            .border_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(u(12.0))
-                    .h(u(32.0))
-                    .bg(colors.subheader_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(widgets::title_line("Controllers", &colors)),
-            );
+            div()
+                .flex_none()
+                .mx(u(18.0))
+                .mb(u(16.0))
+                .child(Section::new("flux-controllers-section", "Controllers").child(card))
+                .into_any_element()
+        };
+        let mut section = card(&colors).flex_none();
         let Some(install) = install else {
-            return section
-                .child(
+            return wrap(
+                section.child(
                     div()
                         .p(u(12.0))
                         .text_size(u(12.0))
                         .text_color(colors.text_dim)
                         .child("Looking for Flux's controllers…"),
-                )
-                .into_any_element();
+                ),
+            );
         };
         if install.forbidden {
             section = section.child(
@@ -862,14 +804,11 @@ impl OverviewView {
                     .text_size(u(12.0))
                     .border_b_1()
                     .border_color(colors.row_border)
-                    .child(widgets::pill(
-                        "",
-                        if controller.is_ready() {
-                            colors.green
-                        } else {
-                            colors.red
-                        },
-                    ))
+                    .child(StatusDot::new(if controller.is_ready() {
+                        colors.green
+                    } else {
+                        colors.red
+                    }))
                     .child(
                         div()
                             .w(u(220.0))
@@ -889,7 +828,7 @@ impl OverviewView {
                     ))),
             );
         }
-        section.into_any_element()
+        wrap(section)
     }
 }
 
@@ -945,17 +884,17 @@ impl Render for OverviewView {
                 .child(tiles)
                 .child(
                     h_flex()
-                        .mx(u(16.0))
+                        .mx(u(18.0))
                         .my(u(12.0))
                         .gap(u(12.0))
                         .items_start()
-                        .child(attention)
-                        .child(activity),
+                        .child(div().flex_1().min_w_0().child(attention))
+                        .child(div().flex_1().min_w_0().child(activity)),
                 )
                 .child(controllers)
                 .into_any_element()
         } else {
-            widgets::empty("This cluster doesn't serve Flux's CRDs.", &colors)
+            EmptyState::new("This cluster doesn't serve Flux's CRDs.").into_any_element()
         };
         v_flex()
             .key_context(CONTEXT)

@@ -15,7 +15,10 @@ use kubyl_helm_core::cli::HelmInfo;
 use kubyl_helm_core::cmd::{self, RollbackSpec};
 use kubyl_helm_core::decode::{Release, Summary};
 use kubyl_helm_core::preview;
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, EmptyState, Icon, IconName, ProdBadge, StatusPill, fonts, h_flex, u,
+    v_flex,
+};
 
 use super::preview::{PreviewKind, PreviewPane};
 use super::{
@@ -329,7 +332,7 @@ impl RollbackDialog {
                     .gap(u(8.0))
                     .px(u(10.0))
                     .py(u(6.0))
-                    .rounded(u(6.0))
+                    .rounded(u(kubyl_ui::sizes::RADIUS))
                     .text_size(u(12.0))
                     .when(on, |this| {
                         this.bg(colors.selection)
@@ -361,10 +364,9 @@ impl RollbackDialog {
                             .font_family(fonts::MONO)
                             .child(number.to_string()),
                     )
-                    .child(div().flex_none().w(u(118.0)).child(widgets::pill(
+                    .child(div().flex_none().w(u(118.0)).child(StatusPill::new(
                         revision.status.clone(),
                         status_tone(&revision.status),
-                        &colors,
                     )))
                     .child(
                         div()
@@ -489,9 +491,9 @@ impl Render for RollbackDialog {
             super::operation(id, cx)
         } else {
             let diff: AnyElement = match &self.diff {
-                Diff::None => widgets::empty("Pick a revision.", &colors),
-                Diff::Loading(_) => widgets::empty("Reading both revisions…", &colors),
-                Diff::Failed(err) => widgets::empty(err.clone(), &colors),
+                Diff::None => EmptyState::new("Pick a revision.").into_any_element(),
+                Diff::Loading(_) => EmptyState::new("Reading both revisions…").into_any_element(),
+                Diff::Failed(err) => EmptyState::new(err.clone()).into_any_element(),
                 Diff::Ready(pane) => pane.clone().into_any_element(),
             };
             h_flex()

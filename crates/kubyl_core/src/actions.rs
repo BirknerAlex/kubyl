@@ -42,6 +42,19 @@ pub struct EditKubeconfig {
     pub context: Option<String>,
 }
 
+/// Changes the scope of the active tab (the sidebar's scope card, the cluster and namespace
+/// pickers, recent scopes). The workspace handles it: a list moves to `cluster` or re-scopes to
+/// `namespaces`; a tab without a scope opens the cluster's Overview instead. Other tabs keep
+/// theirs.
+#[derive(Clone, PartialEq, Debug, Deserialize, Action)]
+#[action(namespace = kubyl, no_json)]
+pub struct ScopeActiveTab {
+    pub cluster: ClusterId,
+    /// `None` keeps the tab's namespaces (or, on another cluster, starts in that cluster's
+    /// initial namespace). `Some(vec![])` = all namespaces.
+    pub namespaces: Option<Vec<String>>,
+}
+
 /// Opens a tab for `request` in the active pane of the focused window.
 #[derive(Clone, PartialEq, Debug, Deserialize, Action)]
 #[action(namespace = kubyl, no_json)]

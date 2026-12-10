@@ -10,12 +10,14 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
     uniform_list,
 };
+use kubyl_core::Tone;
 use kubyl_core::{
     ClusterId, ColumnDef, ColumnWidth, Gvr, ResourceRef, TabView, ViewKind, ViewRequest,
 };
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey, StoreStatus};
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconName, KeyHints, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Chip, Colors, EmptyState, Icon, IconName, KeyHints, Section, StatusPill, fonts,
+    h_flex, sizes, u, v_flex,
 };
 
 use crate::model::{Application, GROUP, GroupKind, Project, SyncWindow};
@@ -60,10 +62,10 @@ struct Row {
 /// A window's state now: active or not.
 fn window_line(window: &SyncWindow, colors: &Colors) -> AnyElement {
     let active = windows::is_active(window, jiff::Timestamp::now());
-    let color = match (window.kind.as_str(), active) {
-        ("deny", true) => colors.red,
-        ("allow", true) => colors.green,
-        _ => colors.text_dim,
+    let tone = match (window.kind.as_str(), active) {
+        ("deny", true) => Tone::Bad,
+        ("allow", true) => Tone::Good,
+        _ => Tone::Muted,
     };
     let mut applies: Vec<String> = Vec::new();
     if !window.applications.is_empty() {
@@ -80,13 +82,13 @@ fn window_line(window: &SyncWindow, colors: &Colors) -> AnyElement {
         .child(
             h_flex()
                 .gap(u(6.0))
-                .child(widgets::pill(
+                .child(StatusPill::new(
                     format!(
                         "{} {}",
                         window.kind,
                         if active { "· active now" } else { "" }
                     ),
-                    color,
+                    tone,
                 ))
                 .child(
                     div()
@@ -244,11 +246,11 @@ impl ProjectsView {
                         .child("—")
                         .into_any_element()
                 } else if active.iter().any(|w| w.kind == "deny") {
-                    widgets::pill("deny window now", colors.red).into_any_element()
+                    StatusPill::new("deny window now", Tone::Bad).into_any_element()
                 } else if active.iter().any(|w| w.kind == "allow") {
-                    widgets::pill("allow window now", colors.green).into_any_element()
+                    StatusPill::new("allow window now", Tone::Good).into_any_element()
                 } else {
-                    widgets::pill(
+                    StatusPill::new(
                         format!(
                             "{} window{}",
                             spec.sync_windows.len(),
@@ -258,7 +260,7 @@ impl ProjectsView {
                                 "s"
                             }
                         ),
-                        colors.text_dim,
+                        Tone::Muted,
                     )
                     .into_any_element()
                 };
@@ -289,7 +291,7 @@ impl ProjectsView {
                     widgets::row(
                         ("argo-project", index),
                         selected == Some(index),
-                        32.0,
+                        sizes::TABLE_ROW,
                         &colors,
                     )
                     .children(
@@ -316,11 +318,14 @@ impl ProjectsView {
             .and_then(|i| self.rows.get(i))
             .cloned()
         else {
-            return widgets::empty("Select a project.", &colors);
+            return EmptyState::new("Select a project.").into_any_element();
         };
         let spec = &row.project.spec;
         let list = |title: &str, items: Vec<String>, empty: &str| {
-            let mut section = widgets::section(title.to_string(), &colors);
+            let mut section = Section::new(
+                SharedString::from(format!("argo-project-{title}")),
+                title.to_string(),
+            );
             if items.is_empty() {
                 section = section.child(
                     div()
@@ -348,7 +353,7 @@ impl ProjectsView {
             out.extend(deny.iter().map(|g| format!("deny  {}", g.label())));
             out
         };
-        let mut roles = widgets::section(format!("Roles · {}", spec.roles.len()), &colors);
+        let mut roles = Section::new("argo-project-roles", "Roles").count(spec.roles.len());
         for role in &spec.roles {
             roles = roles.child(
                 v_flex()
@@ -384,7 +389,7 @@ impl ProjectsView {
                     }),
             );
         }
-        let mut sync_windows = widgets::section("Sync windows", &colors);
+        let mut sync_windows = Section::new("argo-project-windows", "Sync windows");
         if spec.sync_windows.is_empty() {
             sync_windows = sync_windows.child(
                 div()
@@ -439,41 +444,48 @@ impl ProjectsView {
                     )
                     .child(Chip::new(format!("{} apps", row.apps))),
             )
-            .child(sync_windows)
-            .child(list(
-                "Source repositories",
-                spec.source_repos.clone(),
-                "none",
-            ))
-            .when(!spec.source_namespaces.is_empty(), |this| {
-                this.child(list(
-                    "Source namespaces (apps in any namespace)",
-                    spec.source_namespaces.clone(),
-                    "",
-                ))
-            })
-            .child(list(
-                "Destinations",
-                spec.destinations.iter().map(|d| d.label()).collect(),
-                "none",
-            ))
-            .child(list(
-                "Cluster resources",
-                kinds(
-                    &spec.cluster_resource_whitelist,
-                    &spec.cluster_resource_blacklist,
-                ),
-                "none allowed (the default)",
-            ))
-            .child(list(
-                "Namespace resources",
-                kinds(
-                    &spec.namespace_resource_whitelist,
-                    &spec.namespace_resource_blacklist,
-                ),
-                "all allowed (the default)",
-            ))
-            .child(roles)
+            .child(
+                v_flex()
+                    .px(u(12.0))
+                    .pt(u(10.0))
+                    .pb(u(4.0))
+                    .gap(u(14.0))
+                    .child(sync_windows)
+                    .child(list(
+                        "Source repositories",
+                        spec.source_repos.clone(),
+                        "none",
+                    ))
+                    .when(!spec.source_namespaces.is_empty(), |this| {
+                        this.child(list(
+                            "Source namespaces (apps in any namespace)",
+                            spec.source_namespaces.clone(),
+                            "",
+                        ))
+                    })
+                    .child(list(
+                        "Destinations",
+                        spec.destinations.iter().map(|d| d.label()).collect(),
+                        "none",
+                    ))
+                    .child(list(
+                        "Cluster resources",
+                        kinds(
+                            &spec.cluster_resource_whitelist,
+                            &spec.cluster_resource_blacklist,
+                        ),
+                        "none allowed (the default)",
+                    ))
+                    .child(list(
+                        "Namespace resources",
+                        kinds(
+                            &spec.namespace_resource_whitelist,
+                            &spec.namespace_resource_blacklist,
+                        ),
+                        "all allowed (the default)",
+                    ))
+                    .child(roles),
+            )
             .into_any_element()
     }
 }
@@ -509,23 +521,21 @@ impl Render for ProjectsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let status = self.projects.as_ref().map(|s| s.read(cx).status().clone());
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(6.0))
+        // The view bar: the count in its chip, then Live (no free-text counts).
+        let toolbar = kubyl_ui::view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_color(colors.text_dim)
-            .child(Icon::new(IconName::FolderKanban).color(colors.accent))
+            .child(
+                kubyl_ui::FilterChip::new("argo-projects-all", "All")
+                    .count(self.rows.len())
+                    .selected(true),
+            )
+            .child(div().flex_1())
             .child(
                 div()
-                    .text_color(colors.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Projects"),
-            )
-            .child("·")
-            .child(self.rows.len().to_string());
+                    .flex_none()
+                    .child(widgets::live_indicator(status.as_ref())),
+            );
         let body = if self.rows.is_empty() {
             let message = match status {
                 None => "This cluster doesn't serve AppProjects.".to_string(),
@@ -533,7 +543,7 @@ impl Render for ProjectsView {
                 Some(s) if !s.is_settled() => "Loading…".to_string(),
                 _ => "No projects.".to_string(),
             };
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "argo-projects-rows",

@@ -1,27 +1,25 @@
-//! The Alerts tab: summary line, filters, the grouped table and the details pane.
-
-use std::ops::Range;
+//! The Alerts tab: filter chips, the alerts as card rows grouped by severity, and the details
+//! pane.
 
 use gpui::{
     AnyElement, App, Context, Focusable as _, FontWeight, IntoElement, SharedString, Window, div,
-    prelude::*, px, uniform_list,
+    list, prelude::*, px,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
-use kubyl_core::{ClusterId, ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, Chip, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_core::ClusterId;
+use kubyl_ui::{
+    ActiveColors, Chip, Colors, EmptyState, FilterChip, Icon, IconName, StatusPill,
+    dropdown_button, filter_field, fonts, h_flex, kv_link, u, v_flex, vsep,
+};
 
 use super::rows::{self, Row, SEVERITY_CHIPS, STATE_CHIPS};
 use super::widgets::{self, severity_color};
 use super::{AlertsView, states};
 use crate::merge::Heartbeat;
 use crate::model::{Alert, AlertState, TargetKind};
-use crate::service::Counts;
 use crate::settings::GroupBy;
-
-const ROW_HEIGHT: f32 = 31.0;
 
 pub(crate) fn target_icon(kind: TargetKind) -> IconName {
     match kind {
@@ -39,45 +37,6 @@ pub(crate) fn target_icon(kind: TargetKind) -> IconName {
 }
 
 impl AlertsView {
-    fn columns(&self) -> Vec<ColumnDef> {
-        let flex = |weight: f32, min: f32| ColumnWidth::Flex { weight, min };
-        let details = self.details_open && self.selected.is_some();
-        let mut columns = vec![ColumnDef::new(
-            "severity",
-            "Severity",
-            ColumnWidth::Fixed(88.0),
-        )];
-        if self.cluster.is_none() {
-            columns.push(ColumnDef::new(
-                "cluster",
-                "Cluster",
-                ColumnWidth::Fixed(130.0),
-            ));
-        }
-        columns.extend([
-            ColumnDef::new("alert", "Alert", flex(1.3, 150.0)),
-            ColumnDef::new("state", "State", ColumnWidth::Fixed(86.0)),
-            ColumnDef::new("since", "Since", ColumnWidth::Fixed(62.0)),
-            ColumnDef::new("summary", "Summary", flex(1.6, 120.0)),
-            ColumnDef::new("target", "Target", flex(1.2, 110.0)),
-        ]);
-        if !details && self.sources > 1 {
-            columns.push(ColumnDef::new(
-                "source",
-                "Source",
-                ColumnWidth::Fixed(150.0),
-            ));
-        }
-        if !details {
-            columns.extend([
-                ColumnDef::new("namespace", "Namespace", ColumnWidth::Fixed(110.0)),
-                ColumnDef::new("receivers", "Receivers", ColumnWidth::Fixed(130.0)),
-                ColumnDef::new("labels", "Labels", flex(1.2, 120.0)),
-            ]);
-        }
-        columns
-    }
-
     pub(crate) fn render_alerts_tab(
         &mut self,
         window: &mut Window,
@@ -87,7 +46,6 @@ impl AlertsView {
             return self.render_blocking(blocking, cx);
         }
         let colors = cx.colors().clone();
-        let summary = self.render_summary(cx);
         let filters = self.render_filters(window, cx);
         let all_clear = self.alerts.iter().all(|a| a.state == AlertState::Resolved)
             && self.filters.is_empty()
@@ -95,30 +53,24 @@ impl AlertsView {
         let body = if all_clear {
             self.render_all_clear(cx)
         } else if self.rows.is_empty() {
-            widgets::empty(
-                if self.alerts.is_empty() {
-                    "No alerts."
-                } else {
-                    "No alerts match the filters."
-                },
-                &colors,
-            )
+            EmptyState::new(if self.alerts.is_empty() {
+                "No alerts."
+            } else {
+                "No alerts match the filters."
+            })
+            .into_any_element()
         } else {
-            let columns = self.columns();
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(widgets::header(&columns, &colors))
+                .border_t_1()
+                .border_color(colors.border_variant)
                 .child(
-                    uniform_list(
-                        "alerts-rows",
-                        self.rows.len(),
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            this.render_rows(range, cx)
-                        }),
+                    list(
+                        self.list.clone(),
+                        cx.processor(|this, index: usize, _, cx| this.render_row(index, cx)),
                     )
-                    .flex_1()
-                    .track_scroll(&self.scroll),
+                    .flex_1(),
                 )
                 .into_any_element()
         };
@@ -129,7 +81,7 @@ impl AlertsView {
             .map(|entry| self.render_details(entry, window, cx));
         v_flex()
             .size_full()
-            .when(!all_clear, |this| this.child(summary).child(filters))
+            .when(!all_clear, |this| this.child(filters))
             .child(
                 self.focus_area()
                     .items_start()
@@ -146,100 +98,9 @@ impl AlertsView {
             .into_any_element()
     }
 
-    fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The Alertmanager's health in the view bar: the heartbeat, rules that fail, staleness.
+    pub(crate) fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
-        let counts = Counts::of(&self.alerts);
-        let mut parts: Vec<AnyElement> = Vec::new();
-        let bold = |text: String, color| {
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
-                .child(text)
-                .into_any_element()
-        };
-        let sep = || {
-            div()
-                .text_color(colors.text_faint)
-                .child("·")
-                .into_any_element()
-        };
-        let mut firing_parts = Vec::new();
-        if counts.critical > 0 {
-            firing_parts.push(bold(format!("{} critical", counts.critical), colors.red));
-        }
-        if counts.warning > 0 {
-            firing_parts.push(bold(format!("{} warning", counts.warning), colors.yellow));
-        }
-        if counts.info > 0 {
-            firing_parts.push(bold(format!("{} info", counts.info), colors.accent));
-        }
-        if counts.other > 0 {
-            firing_parts.push(bold(format!("{} other", counts.other), colors.text_muted));
-        }
-        if firing_parts.is_empty() {
-            parts.push(
-                div()
-                    .text_color(colors.green)
-                    .child("Nothing firing")
-                    .into_any_element(),
-            );
-        } else {
-            for (i, part) in firing_parts.into_iter().enumerate() {
-                if i > 0 {
-                    parts.push(sep());
-                }
-                parts.push(part);
-            }
-            parts.push(
-                div()
-                    .text_color(colors.text_muted)
-                    .child("firing")
-                    .into_any_element(),
-            );
-        }
-        if counts.pending > 0 {
-            parts.push(sep());
-            parts.push(bold(format!("{} pending", counts.pending), colors.yellow));
-        }
-        let mut quiet = Vec::new();
-        if counts.silenced > 0 {
-            quiet.push(format!("{} silenced", counts.silenced));
-        }
-        if counts.inhibited > 0 {
-            quiet.push(format!("{} inhibited", counts.inhibited));
-        }
-        if !quiet.is_empty() {
-            // Listed after the active alerts; clicking hides or shows them.
-            let shown = self.filters.show_suppressed;
-            let tooltip: SharedString = if shown {
-                "Firing, but nobody is notified. Click to hide them.".into()
-            } else {
-                "Hidden. Click to list them after the active alerts.".into()
-            };
-            parts.push(sep());
-            parts.push(
-                h_flex()
-                    .id("summary-suppressed")
-                    .gap(u(4.0))
-                    .cursor_pointer()
-                    .text_color(colors.text_muted)
-                    .hover(|s| s.text_color(colors.text))
-                    .child(Icon::new(IconName::BellOff).size(12.0))
-                    .child(quiet.join(" · "))
-                    .when(!shown, |this| {
-                        this.child(div().text_color(colors.text_dim).child("(hidden)"))
-                    })
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filters.show_suppressed = !this.filters.show_suppressed;
-                        this.save_options(cx);
-                        this.rebuild(cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
         let now = Timestamp::now();
         let mut right: Vec<AnyElement> = Vec::new();
         if let Some(cluster) = &self.cluster
@@ -308,17 +169,10 @@ impl AlertsView {
         }
         h_flex()
             .flex_none()
-            .h(u(34.0))
-            .px(u(14.0))
-            .gap(u(6.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .text_size(u(12.5))
+            .gap(u(14.0))
+            .text_size(u(11.5))
             .whitespace_nowrap()
-            .overflow_hidden()
-            .children(parts)
-            .child(div().flex_1())
-            .child(h_flex().gap(u(16.0)).children(right))
+            .children(right)
             .into_any_element()
     }
 
@@ -331,33 +185,35 @@ impl AlertsView {
             .focus_handle(cx)
             .is_focused(window);
         let error = self.filters.query.error().map(str::to_string);
-        let input = div()
+        // The object filter sits in the field as a token (`.tok`).
+        let token = self.filters.object.as_ref().map(|object| {
+            h_flex()
+                .id("alerts-object-filter")
+                .flex_none()
+                .h(u(20.0))
+                .px(u(6.0))
+                .gap(u(4.0))
+                .rounded(u(5.0))
+                .bg(colors.accent_soft)
+                .text_color(colors.accent)
+                .cursor_pointer()
+                .child(object.label())
+                .child(Icon::new(IconName::X).size(10.0).color(colors.accent))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filters.object = None;
+                    this.rebuild(cx);
+                }))
+        });
+        let input = filter_field(focused, &colors)
             .id("alerts-filter")
-            .flex_none()
-            .w(u(210.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if error.is_some() {
-                colors.red
-            } else if focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .font_family(fonts::MONO)
-            .text_size(u(11.5))
-            .child(Icon::new(IconName::Funnel).size(12.0))
+            .min_w(u(180.0))
+            .when(error.is_some(), |this| this.border_color(colors.red))
+            .children(token)
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w_0().text_color(colors.text).child(
                     Input::new(&self.filter_input)
                         .appearance(false)
-                        .text_size(u(11.5)),
+                        .text_size(u(12.5)),
                 ),
             )
             .when_some(error, |this, error| {
@@ -369,35 +225,44 @@ impl AlertsView {
         let chip = |id: SharedString,
                     label: String,
                     count: usize,
-                    dot: Option<gpui::Hsla>,
+                    swatch: Option<gpui::Hsla>,
                     selected: bool| {
-            let mut chip = Chip::new(format!("{label} {count}")).selected(selected);
-            if let Some(dot) = dot {
-                chip = chip.dot(dot);
-            }
-            div().id(id).cursor_pointer().child(chip)
+            FilterChip::new(id, label)
+                .count(count)
+                .when_some(swatch, |this, color| this.dot(color))
+                .selected(selected)
         };
         let mut row = h_flex()
             .flex_none()
-            .h(u(38.0))
-            .px(u(12.0))
+            .min_h(u(44.0))
+            .py(u(8.0))
+            .px(u(14.0))
             .gap(u(6.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(input);
-        if let Some(object) = &self.filters.object {
+            .flex_wrap();
+        for key in STATE_CHIPS {
+            let count = counts.states.get(key).copied().unwrap_or(0);
+            let selected = self.filters.states.contains(key);
+            if count == 0 && !selected {
+                continue;
+            }
             row = row.child(
-                div()
-                    .id("alerts-object-filter")
-                    .cursor_pointer()
-                    .child(Chip::new(object.label()).mono().selected(true).removable())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filters.object = None;
-                        this.rebuild(cx);
-                    })),
+                chip(
+                    format!("state-chip-{key}").into(),
+                    capitalize(key),
+                    count,
+                    None,
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.filters.states.remove(key) {
+                        this.filters.states.insert(key.to_string());
+                    }
+                    this.save_options(cx);
+                    this.rebuild(cx);
+                })),
             );
         }
+        row = row.child(vsep(&colors));
         for key in SEVERITY_CHIPS {
             let count = counts.severities.get(key).copied().unwrap_or(0);
             let selected = self.filters.severities.contains(key);
@@ -423,48 +288,12 @@ impl AlertsView {
                 })),
             );
         }
-        row = row.child(div().w(u(1.0)).h(u(16.0)).mx(u(4.0)).bg(colors.border));
-        for key in STATE_CHIPS {
-            let count = counts.states.get(key).copied().unwrap_or(0);
-            let selected = self.filters.states.contains(key);
-            if count == 0 && !selected {
-                continue;
-            }
-            row = row.child(
-                chip(
-                    format!("state-chip-{key}").into(),
-                    capitalize(key),
-                    count,
-                    None,
-                    selected,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.filters.states.remove(key) {
-                        this.filters.states.insert(key.to_string());
-                    }
-                    this.save_options(cx);
-                    this.rebuild(cx);
-                })),
-            );
-        }
-        row.child(div().flex_1())
+        row.child(vsep(&colors))
+            .child(input)
             .child(self.namespace_menu(cx))
             .child(self.receiver_menu(cx))
             .child(self.group_menu(cx))
             .into_any_element()
-    }
-
-    fn dropdown_label(label: String, active: bool, colors: &Colors) -> impl IntoElement {
-        h_flex()
-            .gap(u(4.0))
-            .text_size(u(12.0))
-            .text_color(if active {
-                colors.chip_selected_text
-            } else {
-                colors.text_muted
-            })
-            .child(label)
-            .child(Icon::new(IconName::ChevronDown).size(11.0))
     }
 
     fn namespace_menu(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -487,10 +316,8 @@ impl AlertsView {
             .as_ref()
             .map(|n| n.to_string());
         let weak = cx.entity().downgrade();
-        MenuButton::new("alerts-namespace")
-            .ghost()
-            .compact()
-            .child(Self::dropdown_label(title, current.is_some(), &colors))
+        dropdown_button("alerts-namespace", title, None, &colors)
+            .flex_none()
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.max_h(px(420.0)).scrollable(true);
                 let pick = |value: Option<String>, follow: bool| {
@@ -553,10 +380,8 @@ impl AlertsView {
             .map(|r| format!("Receiver: {r}"))
             .unwrap_or_else(|| "All receivers".into());
         let weak = cx.entity().downgrade();
-        MenuButton::new("alerts-receiver")
-            .ghost()
-            .compact()
-            .child(Self::dropdown_label(title, current.is_some(), &colors))
+        dropdown_button("alerts-receiver", title, None, &colors)
+            .flex_none()
             .dropdown_menu(move |menu, _, _| {
                 let pick = |value: Option<String>| {
                     let weak = weak.clone();
@@ -592,186 +417,321 @@ impl AlertsView {
         let colors = cx.colors().clone();
         let current = self.options.group_by;
         let weak = cx.entity().downgrade();
-        MenuButton::new("alerts-group")
-            .ghost()
-            .compact()
-            .child(Self::dropdown_label(
-                format!("Group: {}", current.label()),
-                false,
-                &colors,
-            ))
-            .dropdown_menu(move |mut menu, _, _| {
-                for by in GroupBy::ALL {
-                    let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(capitalize(by.label()))
-                            .checked(by == current)
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |this, cx| {
-                                    this.options.group_by = by;
-                                    this.save_options(cx);
-                                    this.rebuild(cx);
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        dropdown_button(
+            "alerts-group",
+            format!("Group by: {}", current.label()),
+            None,
+            &colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |mut menu, _, _| {
+            for by in GroupBy::ALL {
+                let weak = weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(capitalize(by.label()))
+                        .checked(by == current)
+                        .on_click(move |_, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.options.group_by = by;
+                                this.save_options(cx);
+                                this.rebuild(cx);
+                            })
+                            .ok();
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
     }
 
-    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A header row (group, suppressed, resolved): 32 px on the raised surface (`.agh`).
+    fn header_row(id: impl Into<gpui::ElementId>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
+        h_flex()
+            .id(id)
+            .w_full()
+            .flex_none()
+            .h(u(32.0))
+            .pl(u(10.0))
+            .pr(u(18.0))
+            .gap(u(8.0))
+            .bg(colors.surface)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .text_size(u(12.0))
+            .whitespace_nowrap()
+            .overflow_hidden()
+    }
+
+    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
-        let columns = self.columns();
         let selected = self.selected_index();
         let now = Timestamp::now();
-        range
-            .filter_map(|index| {
-                let row = self.rows.get(index)?.clone();
-                Some(match row {
-                    Row::Group {
-                        key,
-                        label,
-                        count,
-                        severity,
-                        oldest,
-                        collapsed,
-                    } => widgets::row(("alert-group", index), false, ROW_HEIGHT, &colors)
-                        .gap(u(8.0))
-                        .cursor_pointer()
-                        .child(
-                            Icon::new(if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .size(12.0)
-                            .color(colors.text_dim),
-                        )
-                        .child(
-                            div()
-                                .font_family(fonts::MONO)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(u(12.5))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .px(u(5.0))
-                                .rounded(u(4.0))
-                                .bg(colors.chip_background)
-                                .font_family(fonts::MONO)
-                                .text_size(u(11.0))
-                                .text_color(colors.text_muted)
-                                .child(format!("×{count}")),
-                        )
-                        .child(widgets::severity_pill(&severity, &colors))
-                        .when_some(oldest, |this, oldest| {
-                            this.child(
-                                div()
-                                    .text_color(colors.text_dim)
-                                    .child(format!("· oldest {}", widgets::ago(Some(oldest), now))),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx)))
-                        .into_any_element(),
-                    Row::Suppressed {
-                        silenced,
-                        inhibited,
-                    } => {
-                        let mut text = format!("{silenced} silenced");
-                        if inhibited > 0 {
-                            text.push_str(&format!(" · {inhibited} inhibited"));
-                        }
-                        widgets::row(("alert-suppressed", index), false, ROW_HEIGHT, &colors)
-                            .gap(u(8.0))
-                            .text_color(colors.text_dim)
-                            .child(Icon::new(IconName::BellOff).size(12.0))
-                            .child(text)
-                            .child(widgets::text_button("show-suppressed", "Show", &colors, {
-                                let weak = cx.entity().downgrade();
-                                move |_, _, cx| {
-                                    weak.update(cx, |this, cx| {
-                                        this.filters.show_suppressed = true;
-                                        this.save_options(cx);
-                                        this.rebuild(cx);
-                                    })
-                                    .ok();
-                                }
-                            }))
-                            .into_any_element()
-                    }
-                    Row::ResolvedHeader { count, collapsed } => {
-                        widgets::row(("alert-resolved", index), false, ROW_HEIGHT, &colors)
-                            .gap(u(8.0))
-                            .cursor_pointer()
-                            .text_color(colors.text_dim)
-                            .child(
-                                Icon::new(if collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .size(12.0),
-                            )
-                            .child(
-                                Icon::new(IconName::CircleCheck)
-                                    .size(12.0)
-                                    .color(colors.green),
-                            )
-                            .child(format!("{count} resolved in the last 15 min"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.resolved_open = !this.resolved_open;
-                                this.rebuild(cx);
-                            }))
-                            .into_any_element()
-                    }
-                    Row::Alert {
-                        index: alert_index,
-                        resolved,
-                        nested,
-                    } => {
-                        let (alert, cluster) = if resolved {
-                            (
-                                self.resolved.get(alert_index)?.clone(),
-                                self.resolved_clusters.get(alert_index)?.clone(),
-                            )
-                        } else {
-                            (
-                                self.alerts.get(alert_index)?.clone(),
-                                self.alert_clusters.get(alert_index)?.clone(),
-                            )
-                        };
-                        let is_selected = selected == Some(index);
-                        widgets::row(("alert-row", index), is_selected, ROW_HEIGHT, &colors)
-                            .when(resolved, |this| this.opacity(0.65))
-                            .when(alert.state.suppressed(), |this| this.opacity(0.8))
-                            .children(columns.iter().map(|def| {
-                                widgets::column_cell(def).child(self.cell(
-                                    &alert,
-                                    &cluster,
-                                    def.id.as_ref(),
-                                    nested,
-                                    now,
-                                    &colors,
-                                    cx,
-                                ))
-                            }))
-                            .on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, window, cx| {
-                                    this.focus.focus(window, cx);
-                                    this.select_row(index, cx);
-                                    if event.click_count() == 2 {
-                                        this.details_open = true;
-                                    }
-                                },
-                            ))
-                            .into_any_element()
-                    }
+        let Some(row) = self.rows.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        match row {
+            Row::Group {
+                key,
+                label,
+                count,
+                severity,
+                oldest,
+                collapsed,
+            } => Self::header_row(("alert-group", index), &colors)
+                .cursor_pointer()
+                .hover(|s| s.bg(colors.hover))
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(12.0)
+                    .color(colors.text_faint),
+                )
+                .child(widgets::severity_square(
+                    severity_color(&severity, &colors),
+                    9.0,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(capitalize(&label)),
+                )
+                .child(div().text_color(colors.text_faint).child(count.to_string()))
+                .child(div().flex_1())
+                .when_some(oldest, |this, oldest| {
+                    this.child(
+                        div()
+                            .text_color(colors.text_faint)
+                            .child(format!("oldest {}", widgets::ago(Some(oldest), now))),
+                    )
                 })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx)))
+                .into_any_element(),
+            Row::Suppressed {
+                silenced,
+                inhibited,
+            } => {
+                let mut text = format!("{silenced} silenced");
+                if inhibited > 0 {
+                    text.push_str(&format!(" · {inhibited} inhibited"));
+                }
+                Self::header_row(("alert-suppressed", index), &colors)
+                    .text_color(colors.text_muted)
+                    .child(Icon::new(IconName::BellOff).size(12.0))
+                    .child(text)
+                    .child(kv_link("show-suppressed", "Show", &colors, {
+                        let weak = cx.entity().downgrade();
+                        move |_, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.filters.show_suppressed = true;
+                                this.save_options(cx);
+                                this.rebuild(cx);
+                            })
+                            .ok();
+                        }
+                    }))
+                    .into_any_element()
+            }
+            Row::ResolvedHeader { count, collapsed } => {
+                Self::header_row(("alert-resolved", index), &colors)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.hover))
+                    .text_color(colors.text_muted)
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(12.0)
+                        .color(colors.text_faint),
+                    )
+                    .child(widgets::severity_square(colors.green, 9.0))
+                    .child(format!("{count} resolved in the last 15 min"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.resolved_open = !this.resolved_open;
+                        this.rebuild(cx);
+                    }))
+                    .into_any_element()
+            }
+            Row::Alert {
+                index: alert_index,
+                resolved,
+                nested,
+            } => {
+                let pair = if resolved {
+                    self.resolved
+                        .get(alert_index)
+                        .cloned()
+                        .zip(self.resolved_clusters.get(alert_index).cloned())
+                } else {
+                    self.alerts
+                        .get(alert_index)
+                        .cloned()
+                        .zip(self.alert_clusters.get(alert_index).cloned())
+                };
+                let Some((alert, cluster)) = pair else {
+                    return div().into_any_element();
+                };
+                self.render_alert_row(
+                    index,
+                    &alert,
+                    &cluster,
+                    resolved,
+                    nested,
+                    selected == Some(index),
+                    now,
+                    &colors,
+                    cx,
+                )
+            }
+        }
+    }
+
+    /// An alert as a card row (mockup `.alr`): severity square, name with its state, the summary,
+    /// label chips; since and target on the right.
+    #[allow(clippy::too_many_arguments)]
+    fn render_alert_row(
+        &self,
+        index: usize,
+        alert: &Alert,
+        cluster: &ClusterId,
+        resolved: bool,
+        nested: bool,
+        is_selected: bool,
+        now: Timestamp,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover = colors.hover;
+        let suppressed = alert.state.suppressed();
+        let state_tag: Option<(IconName, String, gpui::Hsla)> = match alert.state {
+            AlertState::Silenced => Some((IconName::BellOff, "silenced".into(), colors.text_faint)),
+            AlertState::Inhibited => {
+                Some((IconName::EyeOff, "inhibited".into(), colors.text_faint))
+            }
+            AlertState::Pending => Some((IconName::Clock, "pending".into(), colors.yellow)),
+            AlertState::Resolved => Some((IconName::CircleCheck, "resolved".into(), colors.green)),
+            _ => None,
+        };
+        let tag = state_tag.map(|(icon, text, color)| {
+            let tooltip = self.suppressed_by(alert, cluster, now, cx);
+            h_flex()
+                .id(SharedString::from(format!("state-{}", alert.fingerprint)))
+                .flex_none()
+                .h(u(18.0))
+                .px(u(6.0))
+                .gap(u(4.0))
+                .rounded(u(5.0))
+                .border_1()
+                .border_color(colors.border_variant)
+                .text_size(u(11.0))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(color)
+                .child(Icon::new(icon).size(11.0).color(color))
+                .child(text)
+                .when_some(tooltip, |this, tooltip| {
+                    this.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                    })
+                })
+        });
+        let summary = alert.summary().to_string();
+        let hidden = ["alertname", "severity"];
+        let labels: Vec<Chip> = alert
+            .labels
+            .iter()
+            .filter(|(k, _)| !hidden.contains(&k.as_str()))
+            .take(5)
+            .map(|(k, v)| Chip::new(format!("{k}={v}")).mono())
+            .collect();
+        let since = self.cell(alert, cluster, "since", nested, now, colors, cx);
+        let side = if self.cluster.is_none() {
+            div()
+                .max_w(u(160.0))
+                .truncate()
+                .text_color(colors.text_faint)
+                .child(Self::cluster_name(cluster, cx))
+                .into_any_element()
+        } else {
+            self.cell(alert, cluster, "target", nested, now, colors, cx)
+        };
+        h_flex()
+            .id(("alert-row", index))
+            .relative()
+            .w_full()
+            .items_start()
+            .gap(u(12.0))
+            .pl(u(if nested { 22.0 } else { 10.0 }))
+            .pr(u(18.0))
+            .py(u(11.0))
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .map(|this| {
+                if is_selected {
+                    this.bg(colors.accent_soft)
+                        .child(widgets::selection_bar(colors))
+                } else {
+                    this.hover(move |s| s.bg(hover))
+                }
             })
-            .collect()
+            .child(div().mt(u(4.0)).child(widgets::severity_square(
+                severity_color(&alert.severity, colors),
+                9.0,
+            )))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .when(suppressed, |this| this.opacity(0.55))
+                    .when(resolved, |this| this.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .gap(u(8.0))
+                            .text_size(u(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(div().min_w_0().truncate().child(alert.name.clone()))
+                            .children(tag),
+                    )
+                    .when(!summary.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt(u(2.0))
+                                .truncate()
+                                .text_size(u(12.5))
+                                .text_color(colors.text_muted)
+                                .child(summary),
+                        )
+                    })
+                    .when(!labels.is_empty(), |this| {
+                        this.child(h_flex().mt(u(6.0)).gap(u(5.0)).flex_wrap().children(labels))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
+                    .max_w(u(220.0))
+                    .items_end()
+                    .gap(u(2.0))
+                    .text_size(u(12.0))
+                    .child(since)
+                    .child(side),
+            )
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.select_row(index, cx);
+                    if event.click_count() == 2 {
+                        this.details_open = true;
+                    }
+                }),
+            )
+            .into_any_element()
     }
 
     /// "Silenced by alice@example.com: “…” · ends in 2h 51m", or who inhibits it.
@@ -856,7 +816,11 @@ impl AlertsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match column {
-            "severity" => widgets::severity_pill(&alert.severity, colors),
+            "severity" => StatusPill::new(
+                alert.severity.label().to_string(),
+                widgets::severity_tone(&alert.severity),
+            )
+            .into_any_element(),
             "cluster" => div()
                 .truncate()
                 .text_color(colors.text_muted)
@@ -929,7 +893,7 @@ impl AlertsView {
                                 .color(colors.accent),
                         )
                         .child(
-                            widgets::link(
+                            kv_link(
                                 SharedString::from(format!("target-{}", alert.fingerprint)),
                                 target.name.clone(),
                                 colors,
@@ -976,7 +940,7 @@ impl AlertsView {
                             .iter()
                             .filter(|(k, _)| !shown.contains(&k.as_str()))
                             .take(4)
-                            .map(|(k, v)| widgets::label_chip(k, v, colors)),
+                            .map(|(k, v)| Chip::new(format!("{k}={v}")).mono()),
                     )
                     .into_any_element()
             }
@@ -988,10 +952,10 @@ impl AlertsView {
         let colors = cx.colors().clone();
         let now = Timestamp::now();
         let Some(cluster) = &self.cluster else {
-            return widgets::empty("No alerts firing.", &colors);
+            return EmptyState::new("No alerts firing.").into_any_element();
         };
         let Some(state) = self.state(cluster, cx) else {
-            return widgets::empty("No alerts firing.", &colors);
+            return EmptyState::new("No alerts firing.").into_any_element();
         };
         let counts = state.counts();
         let mut lines: Vec<AnyElement> = Vec::new();
@@ -1025,7 +989,7 @@ impl AlertsView {
         }
         if !quiet.is_empty() {
             lines.push(
-                widgets::text_button("all-clear-show", quiet.join(" · "), &colors, {
+                kv_link("all-clear-show", quiet.join(" · "), &colors, {
                     let weak = cx.entity().downgrade();
                     move |_, _, cx| {
                         weak.update(cx, |this, cx| {
@@ -1080,7 +1044,7 @@ impl AlertsView {
             .child(
                 div()
                     .pt(u(6.0))
-                    .text_size(u(16.0))
+                    .text_size(u(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("No alerts firing"),
             )
@@ -1138,7 +1102,7 @@ impl AlertsView {
                         .text_size(u(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text_dim)
-                        .child("CLUSTERS WITHOUT ALERTS"),
+                        .child("Clusters without alerts"),
                 )
                 .children(lines.into_iter().map(|(name, text, color)| {
                     h_flex()

@@ -75,6 +75,24 @@ pub trait TabView: Render + Focusable {
         false
     }
 
+    /// The namespaces the view shows when the scope card may re-scope it (empty = all
+    /// namespaces). `None`: the view has no namespace scope of its own.
+    fn scope_namespaces(&self, _cx: &App) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Re-scopes the view to `namespaces` (empty = all). Called only when
+    /// [`Self::scope_namespaces`] is `Some`.
+    fn set_scope_namespaces(
+        &mut self,
+        _namespaces: Vec<String>,
+        _window: &mut Window,
+        _cx: &mut gpui::Context<Self>,
+    ) where
+        Self: Sized,
+    {
+    }
+
     /// The request that rebuilds this view on the next start. `None` = not restored.
     fn view_request(&self, _cx: &App) -> Option<ViewRequest> {
         None
@@ -108,6 +126,8 @@ pub trait TabHandle: 'static {
     fn wants_close(&self, cx: &App) -> bool;
     fn view_request(&self, cx: &App) -> Option<ViewRequest>;
     fn tab_context(&self, cx: &App) -> Option<TabContext>;
+    fn scope_namespaces(&self, cx: &App) -> Option<Vec<String>>;
+    fn set_scope_namespaces(&self, namespaces: Vec<String>, window: &mut Window, cx: &mut App);
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn to_any_view(&self) -> AnyView;
     fn boxed_clone(&self) -> Box<dyn TabHandle>;
@@ -146,6 +166,16 @@ impl<T: TabView> TabHandle for Entity<T> {
 
     fn tab_context(&self, cx: &App) -> Option<TabContext> {
         self.read(cx).tab_context(cx)
+    }
+
+    fn scope_namespaces(&self, cx: &App) -> Option<Vec<String>> {
+        self.read(cx).scope_namespaces(cx)
+    }
+
+    fn set_scope_namespaces(&self, namespaces: Vec<String>, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| {
+            view.set_scope_namespaces(namespaces, window, cx)
+        });
     }
 
     fn focus_handle(&self, cx: &App) -> FocusHandle {

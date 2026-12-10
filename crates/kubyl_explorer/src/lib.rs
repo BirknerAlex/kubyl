@@ -9,14 +9,15 @@
 //! - [`dialogs`]: confirmations (typed on PROD clusters), revision picker; other crates reuse
 //!   them for their own confirmations.
 //! - [`favorites`]: the favorites model (state.json).
+//! - [`log_request`]: asks a logs view for a container's previous instance (crash card).
 
 pub mod actions;
 pub mod catalog;
 pub mod details;
 pub mod dialogs;
 pub mod favorites;
-pub mod groups;
 pub mod list;
+pub mod log_request;
 pub mod namespaces;
 pub mod sidebar;
 
@@ -50,7 +51,6 @@ pub fn favorites_view_kind() -> ViewKind {
 pub fn init(cx: &mut App) {
     Settings::register::<settings::ExplorerSettings>(cx);
     favorites::Favorites::install(cx);
-    groups::SidebarGroups::install(cx);
     cx.default_global::<list::PendingFilter>();
     list::init(cx);
     actions::init(cx);

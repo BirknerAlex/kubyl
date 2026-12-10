@@ -9,10 +9,13 @@ use gpui::{
     AnyElement, Context, Entity, Focusable as _, FontWeight, IntoElement, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use jiff::Timestamp;
 use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, Chip, Icon, IconName, fonts, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, EmptyState, FilterChip, Icon, IconName, KvList, Section, filter_field,
+    fonts, padded_card, u, v_flex, view_bar, vsep,
+};
 
 use super::{PrometheusView, widgets};
 use crate::model::{Health, Pool, Target, Targets};
@@ -174,10 +177,11 @@ impl PrometheusView {
         let colors = cx.colors().clone();
         let Some(targets) = self.targets.data.clone() else {
             return match &self.targets.error {
-                Some(error) => {
-                    widgets::empty(format!("Couldn't read the targets: {error}"), &colors)
-                }
-                None => widgets::empty("Loading targets…", &colors),
+                Some(error) => EmptyState::new("Couldn't read the targets")
+                    .icon(IconName::TriangleAlert)
+                    .hint(error.to_string())
+                    .into_any_element(),
+                None => EmptyState::new("Loading targets…").into_any_element(),
             };
         };
         let filter = self.targets_tab.filter.read(cx).value().to_string();
@@ -199,52 +203,69 @@ impl PrometheusView {
             targets.count(Health::Down),
             targets.count(Health::Unknown),
         );
-        let chip =
-            |id: &'static str, label: String, value: Option<Health>, cx: &mut Context<Self>| {
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .child(Chip::new(label).selected(health == value))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.targets_tab.health = value;
-                        cx.notify();
-                    }))
-            };
-        let toolbar = widgets::toolbar(&colors)
-            .child(div().child(format!("{} targets", targets.active.len())))
-            .child(chip("targets-all", "All".into(), None, cx))
-            .child(chip("targets-up", format!("Up {up}"), Some(Health::Up), cx))
+        let chip = |id: &'static str,
+                    label: &'static str,
+                    count: usize,
+                    value: Option<Health>,
+                    alert: Option<gpui::Hsla>,
+                    cx: &mut Context<Self>| {
+            FilterChip::new(id, label)
+                .count(count)
+                .alert(alert.filter(|_| count > 0))
+                .selected(health == value)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.targets_tab.health = value;
+                    cx.notify();
+                }))
+        };
+        let toolbar = view_bar()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(chip(
+                "targets-all",
+                "All",
+                targets.active.len(),
+                None,
+                None,
+                cx,
+            ))
+            .child(chip("targets-up", "Up", up, Some(Health::Up), None, cx))
             .child(chip(
                 "targets-down",
-                format!("Down {down}"),
+                "Down",
+                down,
                 Some(Health::Down),
+                Some(colors.red),
                 cx,
             ))
             .when(unknown > 0, |this| {
                 this.child(chip(
                     "targets-unknown",
-                    format!("Unknown {unknown}"),
+                    "Unknown",
+                    unknown,
                     Some(Health::Unknown),
+                    None,
                     cx,
                 ))
             })
-            .child(div().flex_1())
-            .child(widgets::filter_box(
-                &self.targets_tab.filter,
-                260.0,
-                focused,
-                &colors,
-            ));
+            .child(vsep(&colors))
+            .child(
+                filter_field(focused, &colors).child(
+                    div().flex_1().min_w_0().text_color(colors.text).child(
+                        Input::new(&self.targets_tab.filter)
+                            .appearance(false)
+                            .text_size(u(12.5)),
+                    ),
+                ),
+            );
         let cols = columns();
         let body = if self.targets_tab.rows.is_empty() {
-            widgets::empty(
-                if targets.active.is_empty() {
-                    "This server has no scrape targets."
-                } else {
-                    "No targets match."
-                },
-                &colors,
-            )
+            EmptyState::new(if targets.active.is_empty() {
+                "This server has no scrape targets."
+            } else {
+                "No targets match."
+            })
+            .into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -366,7 +387,7 @@ impl PrometheusView {
                             .collect::<Vec<_>>()
                             .join(" ");
                         let cells: Vec<AnyElement> = vec![
-                            widgets::health_label(target.health, &colors),
+                            widgets::health_label(target.health),
                             div()
                                 .truncate()
                                 .child(target.url.clone())
@@ -414,7 +435,7 @@ impl PrometheusView {
         let now = Timestamp::now();
         let url = target.url.clone();
         let mut rows: Vec<(&'static str, AnyElement)> = vec![
-            ("State", widgets::health_label(target.health, &colors)),
+            ("State", widgets::health_label(target.health)),
             ("Pool", div().child(target.pool.clone()).into_any_element()),
             (
                 "Last scrape",
@@ -451,30 +472,54 @@ impl PrometheusView {
             .border_l_1()
             .border_color(colors.border_variant)
             .child(
-                widgets::section("Endpoint", &colors)
-                    .child(widgets::code(target.url.clone(), &colors))
-                    .child(widgets::button(
-                        "target-copy-url",
-                        Some(IconName::Copy),
-                        "Copy URL",
-                        false,
-                        &colors,
-                        move |_, _, cx| widgets::copy(url.clone(), "the target URL", cx),
-                    )),
-            )
-            .child(widgets::section("Status", &colors).child(widgets::kv(rows, &colors)))
-            .when_some(target.last_error.clone(), |this, error| {
-                this.child(
-                    widgets::section("Last error", &colors)
-                        .child(widgets::code(error, &colors).text_color(colors.red)),
-                )
-            })
-            .child(
-                widgets::section("Labels", &colors).child(widgets::chips(&target.labels, &colors)),
-            )
-            .child(
-                widgets::section("Discovered labels (before relabeling)", &colors)
-                    .child(widgets::chips(&target.discovered, &colors)),
+                widgets::sections()
+                    .child(
+                        Section::new("endpoint", "Endpoint").child(
+                            padded_card(&colors)
+                                .text_size(u(12.0))
+                                .child(widgets::code(target.url.clone(), &colors))
+                                .child(
+                                    Button::new("target-copy-url")
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("Copy URL")
+                                        .on_click(move |_, _, cx| {
+                                            widgets::copy(url.clone(), "the target URL", cx)
+                                        }),
+                                ),
+                        ),
+                    )
+                    .child(
+                        Section::new("status", "Status").child(
+                            rows.into_iter()
+                                .fold(KvList::new().label_width(116.0), |list, (k, v)| {
+                                    list.row(k, v)
+                                }),
+                        ),
+                    )
+                    .when_some(target.last_error.clone(), |this, error| {
+                        this.child(
+                            Section::new("last-error", "Last error").child(
+                                padded_card(&colors)
+                                    .text_size(u(12.0))
+                                    .child(widgets::code(error, &colors).text_color(colors.red)),
+                            ),
+                        )
+                    })
+                    .child(
+                        Section::new("labels", "Labels").child(
+                            padded_card(&colors)
+                                .text_size(u(12.0))
+                                .child(widgets::chips(&target.labels)),
+                        ),
+                    )
+                    .child(
+                        Section::new("discovered", "Discovered labels (before relabeling)").child(
+                            padded_card(&colors)
+                                .text_size(u(12.0))
+                                .child(widgets::chips(&target.discovered)),
+                        ),
+                    ),
             )
             .into_any_element()
     }

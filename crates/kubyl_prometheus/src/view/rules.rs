@@ -9,10 +9,13 @@ use gpui::{
     AnyElement, Context, Entity, Focusable as _, FontWeight, IntoElement, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use jiff::Timestamp;
 use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, Chip, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, EmptyState, FilterChip, Icon, IconName, KvList, Section, Segment,
+    Segmented, filter_field, fonts, h_flex, padded_card, u, v_flex, view_bar, vsep,
+};
 
 use super::{PrometheusView, widgets};
 use crate::model::{Rule, RuleGroup, RuleKind};
@@ -172,8 +175,11 @@ impl PrometheusView {
         let colors = cx.colors().clone();
         let Some(groups) = self.rules.data.clone() else {
             return match &self.rules.error {
-                Some(error) => widgets::empty(format!("Couldn't read the rules: {error}"), &colors),
-                None => widgets::empty("Loading rules…", &colors),
+                Some(error) => EmptyState::new("Couldn't read the rules")
+                    .icon(IconName::TriangleAlert)
+                    .hint(error.to_string())
+                    .into_any_element(),
+                None => EmptyState::new("Loading rules…").into_any_element(),
             };
         };
         let filter = self.rules_tab.filter.read(cx).value().to_string();
@@ -199,17 +205,44 @@ impl PrometheusView {
                          label: &'static str,
                          value: Option<RuleKind>,
                          cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .child(Chip::new(label).selected(kind == value))
+            Segment::new(id, label)
+                .selected(kind == value)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.rules_tab.kind = value;
                     cx.notify();
                 }))
         };
-        let toolbar = widgets::toolbar(&colors)
-            .child(div().child(format!("{} rules", all.len())))
+        let toolbar = view_bar()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .text_size(u(12.0))
+            .text_color(colors.text_muted)
+            .child(
+                Segmented::new()
+                    .child(kind_chip("rules-all", "All", None, cx))
+                    .child(kind_chip(
+                        "rules-alerting",
+                        "Alerting",
+                        Some(RuleKind::Alerting),
+                        cx,
+                    ))
+                    .child(kind_chip(
+                        "rules-recording",
+                        "Recording",
+                        Some(RuleKind::Recording),
+                        cx,
+                    )),
+            )
+            .child(
+                FilterChip::new("rules-problems", "Firing, pending or failing")
+                    .selected(problems_only)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.rules_tab.problems_only = !this.rules_tab.problems_only;
+                        cx.notify();
+                    })),
+            )
+            .child(vsep(&colors))
+            .child(div().flex_none().child(format!("{} rules", all.len())))
             .when(firing > 0, |this| {
                 this.child(
                     div()
@@ -231,46 +264,23 @@ impl PrometheusView {
                         .child(format!("{failing} failing")),
                 )
             })
-            .child(kind_chip("rules-all", "All", None, cx))
-            .child(kind_chip(
-                "rules-alerting",
-                "Alerting",
-                Some(RuleKind::Alerting),
-                cx,
-            ))
-            .child(kind_chip(
-                "rules-recording",
-                "Recording",
-                Some(RuleKind::Recording),
-                cx,
-            ))
             .child(
-                div()
-                    .id("rules-problems")
-                    .cursor_pointer()
-                    .child(Chip::new("Firing, pending or failing").selected(problems_only))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rules_tab.problems_only = !this.rules_tab.problems_only;
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1())
-            .child(widgets::filter_box(
-                &self.rules_tab.filter,
-                260.0,
-                focused,
-                &colors,
-            ));
+                filter_field(focused, &colors).child(
+                    div().flex_1().min_w_0().text_color(colors.text).child(
+                        Input::new(&self.rules_tab.filter)
+                            .appearance(false)
+                            .text_size(u(12.5)),
+                    ),
+                ),
+            );
         let cols = columns();
         let body = if self.rules_tab.rows.is_empty() {
-            widgets::empty(
-                if all.is_empty() {
-                    "This server has no rules."
-                } else {
-                    "No rules match."
-                },
-                &colors,
-            )
+            EmptyState::new(if all.is_empty() {
+                "This server has no rules."
+            } else {
+                "No rules match."
+            })
+            .into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -399,7 +409,7 @@ impl PrometheusView {
                                     RuleKind::Recording => "recording",
                                 })
                                 .into_any_element(),
-                            widgets::health_label(rule.health, &colors),
+                            widgets::health_label(rule.health),
                             div()
                                 .text_color(colors.text_muted)
                                 .child(if rule.duration > 0.0 {
@@ -447,7 +457,7 @@ impl PrometheusView {
         let query = rule.query.clone();
         let rows: Vec<(&'static str, AnyElement)> = vec![
             ("State", state_cell(rule, &colors)),
-            ("Health", widgets::health_label(rule.health, &colors)),
+            ("Health", widgets::health_label(rule.health)),
             (
                 "For",
                 div()
@@ -495,85 +505,112 @@ impl PrometheusView {
             .border_l_1()
             .border_color(colors.border_variant)
             .child(
-                widgets::section(rule.name.clone(), &colors)
-                    .child(widgets::code(rule.query.clone(), &colors))
-                    .child(widgets::button(
-                        "rule-copy-expression",
-                        Some(IconName::Copy),
-                        "Copy expression",
-                        false,
-                        &colors,
-                        move |_, _, cx| widgets::copy(query.clone(), "the expression", cx),
-                    )),
-            )
-            .child(widgets::section("Status", &colors).child(widgets::kv(rows, &colors)))
-            .when_some(rule.last_error.clone(), |this, error| {
-                this.child(
-                    widgets::section("Last error", &colors)
-                        .child(widgets::code(error, &colors).text_color(colors.red)),
-                )
-            })
-            .when(!rule.labels.is_empty(), |this| {
-                this.child(
-                    widgets::section("Labels", &colors)
-                        .child(widgets::chips(&rule.labels, &colors)),
-                )
-            })
-            .when(!rule.annotations.is_empty(), |this| {
-                this.child(widgets::section("Annotations", &colors).children(
-                    rule.annotations.iter().map(|(k, v)| {
-                        v_flex()
-                            .gap(u(2.0))
-                            .child(
-                                div()
-                                    .text_size(u(11.0))
-                                    .text_color(colors.text_dim)
-                                    .child(k.clone()),
-                            )
-                            .child(div().text_size(u(12.0)).child(v.clone()))
-                    }),
-                ))
-            })
-            .when(!rule.alerts.is_empty(), |this| {
-                this.child(
-                    widgets::section(format!("Active alerts ({})", rule.alerts.len()), &colors)
-                        .children(rule.alerts.iter().take(50).map(|alert| {
-                            v_flex()
-                                .gap(u(4.0))
+                widgets::sections()
+                    .child(
+                        Section::new("expression", rule.name.clone()).child(
+                            padded_card(&colors)
+                                .text_size(u(12.0))
+                                .child(widgets::code(rule.query.clone(), &colors))
                                 .child(
-                                    h_flex()
-                                        .gap(u(8.0))
-                                        .text_size(u(11.5))
-                                        .child(
-                                            div()
-                                                .text_color(if alert.state == "firing" {
-                                                    colors.red
-                                                } else {
-                                                    colors.yellow
-                                                })
-                                                .child(alert.state.clone()),
-                                        )
-                                        .child(div().text_color(colors.text_dim).child(format!(
-                                                "since {}",
-                                                widgets::ago(alert.active_at, now)
-                                                    .trim_end_matches(" ago")
-                                            )))
-                                        .when_some(alert.value.clone(), |this, value| {
-                                            this.child(
-                                                div()
-                                                    .font_family(fonts::MONO)
-                                                    .text_color(colors.text_muted)
-                                                    .child(format!(
-                                                        "value {}",
-                                                        widgets::format_value(&value)
-                                                    )),
-                                            )
+                                    Button::new("rule-copy-expression")
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("Copy expression")
+                                        .on_click(move |_, _, cx| {
+                                            widgets::copy(query.clone(), "the expression", cx)
                                         }),
-                                )
-                                .child(widgets::chips(&alert.labels, &colors))
-                        })),
-                )
-            })
+                                ),
+                        ),
+                    )
+                    .child(
+                        Section::new("status", "Status").child(
+                            rows.into_iter()
+                                .fold(KvList::new().label_width(116.0), |list, (k, v)| {
+                                    list.row(k, v)
+                                }),
+                        ),
+                    )
+                    .when_some(rule.last_error.clone(), |this, error| {
+                        this.child(
+                            Section::new("last-error", "Last error").child(
+                                padded_card(&colors)
+                                    .text_size(u(12.0))
+                                    .child(widgets::code(error, &colors).text_color(colors.red)),
+                            ),
+                        )
+                    })
+                    .when(!rule.labels.is_empty(), |this| {
+                        this.child(
+                            Section::new("labels", "Labels").child(
+                                padded_card(&colors)
+                                    .text_size(u(12.0))
+                                    .child(widgets::chips(&rule.labels)),
+                            ),
+                        )
+                    })
+                    .when(!rule.annotations.is_empty(), |this| {
+                        this.child(Section::new("annotations", "Annotations").child(
+                            rule.annotations.iter().fold(
+                                KvList::new().label_width(116.0),
+                                |list, (k, v)| {
+                                    list.row(k.clone(), div().whitespace_normal().child(v.clone()))
+                                },
+                            ),
+                        ))
+                    })
+                    .when(!rule.alerts.is_empty(), |this| {
+                        this.child(
+                            Section::new("active-alerts", "Active alerts")
+                                .count(rule.alerts.len())
+                                .child(padded_card(&colors).text_size(u(12.0)).children(
+                                    rule.alerts.iter().take(50).map(|alert| {
+                                        v_flex()
+                                            .gap(u(4.0))
+                                            .child(
+                                                h_flex()
+                                                    .gap(u(8.0))
+                                                    .text_size(u(11.5))
+                                                    .child(
+                                                        div()
+                                                            .text_color(
+                                                                if alert.state == "firing" {
+                                                                    colors.red
+                                                                } else {
+                                                                    colors.yellow
+                                                                },
+                                                            )
+                                                            .child(alert.state.clone()),
+                                                    )
+                                                    .child(div().text_color(colors.text_dim).child(
+                                                        format!(
+                                                                "since {}",
+                                                                widgets::ago(alert.active_at, now)
+                                                                    .trim_end_matches(" ago")
+                                                            ),
+                                                    ))
+                                                    .when_some(
+                                                        alert.value.clone(),
+                                                        |this, value| {
+                                                            this.child(
+                                                                div()
+                                                                    .font_family(fonts::MONO)
+                                                                    .text_color(colors.text_muted)
+                                                                    .child(format!(
+                                                                        "value {}",
+                                                                        widgets::format_value(
+                                                                            &value
+                                                                        )
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
+                                            .child(widgets::chips(&alert.labels))
+                                    }),
+                                )),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }

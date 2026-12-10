@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Guidance for coding agents (Claude Code, Codex, …) working on Kubyl, a native Kubernetes
-desktop client (macOS, Windows, Linux) in Rust on GPUI, styled like Zed.
+desktop client (macOS, Windows, Linux) in Rust on GPUI, with its own design system (Graphite and Paper themes, Indigo accent).
 
 ## Start here
 - `plans/README.md`: architecture, crate ownership, extension points, decision table, definition
@@ -9,8 +9,10 @@ desktop client (macOS, Windows, Linux) in Rust on GPUI, styled like Zed.
   phases before it (what exists, stubs, gotchas).
 - Keep the phase file's checkboxes, **Status** line and **Handoff log** current. Cross-cutting
   decisions go into `plans/README.md`.
-- Mockups: https://claude.ai/artifact/VfLbzAtjsCjQJgVM1cEW4H (source:
-  `design/mockups/generate.py`). New UI must match its board.
+- Mockups: `design/mockups/` (open `index.html`; source: `01-pods.html` and `build.py`, run
+  `python3 design/mockups/build.py` after editing). New UI must match them; screens without a
+  mockup follow the patterns of the closest one. Design rules: "Design system" in
+  `plans/README.md`.
 
 ## Hard rules
 - Never depend on GPL crates from Zed (`editor`, `workspace`, `terminal_view`…).

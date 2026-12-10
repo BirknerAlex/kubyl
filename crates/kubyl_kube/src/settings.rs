@@ -1,7 +1,7 @@
 //! The `"kubernetes"` settings.json section (from `kubyl_kube_core`), plus theme colors for its
 //! color tags.
 
-use gpui::{App, Hsla};
+use gpui::Hsla;
 pub use kubyl_kube_core::settings::*;
 use kubyl_ui::Colors;
 
@@ -23,10 +23,4 @@ impl ColorTagExt for ColorTag {
             ColorTag::Gray => colors.text_faint,
         }
     }
-}
-
-/// The color of a context: its tag, or a stable default.
-pub fn context_color(id: &str, settings: &ContextSettings, cx: &App) -> Hsla {
-    use kubyl_ui::ActiveColors as _;
-    context_color_tag(id, settings).color(cx.colors())
 }

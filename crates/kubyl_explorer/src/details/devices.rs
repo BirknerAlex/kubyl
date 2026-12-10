@@ -13,13 +13,13 @@ use kubyl_resources::dra::{self, Claim, Class, Slice};
 use kubyl_resources::format::{
     array_at, human_duration, name, namespace, seconds_since, timestamp,
 };
-use kubyl_ui::{Chip, Colors, Icon, IconName, fonts, h_flex, tone_color, u, v_flex};
+use kubyl_ui::{Chip, Colors, Icon, IconName, KvList, fonts, h_flex, tone_color, u, v_flex};
 use serde_json::Value;
 
 use super::parts::{
-    Wrapped, card, cel, empty, kv_row, list, mono_at, mono_link, state, subtitle, text, text_at,
+    Wrapped, card, cel, empty, kv_row, list, mono_at, mono_link, subtitle, text, text_at,
 };
-use super::{DetailsContent, Target, chips, section};
+use super::{DetailsContent, Target, bare_section, chips, section};
 
 /// Devices listed per slice or node before "… N more".
 const DEVICE_LIMIT: usize = 24;
@@ -476,11 +476,10 @@ impl DetailsContent {
         cx: &gpui::App,
     ) -> Vec<AnyElement> {
         let class = Class::parse(object);
-        let mut facts = v_flex().gap(u(4.0));
+        let mut facts = KvList::new().label_width(110.0);
         let drivers = class.drivers();
-        facts = facts.child(kv_row(
+        facts = facts.row(
             "Drivers",
-            110.0,
             text(
                 if drivers.is_empty() {
                     "any (no driver selector)".into()
@@ -489,11 +488,9 @@ impl DetailsContent {
                 },
                 colors.text,
             ),
-            colors,
-        ));
-        facts = facts.child(kv_row(
+        );
+        facts = facts.row(
             "Extended resource",
-            110.0,
             text(
                 class
                     .extended_resource_name
@@ -501,13 +498,8 @@ impl DetailsContent {
                     .unwrap_or_else(|| "none".into()),
                 colors.text,
             ),
-            colors,
-        ));
-        let mut out = vec![
-            section("Device class", colors)
-                .child(facts)
-                .into_any_element(),
-        ];
+        );
+        let mut out = vec![bare_section("Device class").child(facts).into_any_element()];
 
         let mut selectors = list();
         if class.selectors.is_empty() {
@@ -626,18 +618,15 @@ impl DetailsContent {
             .as_deref()
             .map(|h| dra::allocations(&slice, h))
             .unwrap_or_default();
-        let mut facts = v_flex().gap(u(4.0));
-        facts = facts.child(kv_row(
+        let mut facts = KvList::new().label_width(80.0);
+        facts = facts.row(
             "Driver",
-            70.0,
             text(slice.driver.clone(), colors.text)
                 .font_family(fonts::MONO)
                 .text_size(u(11.5)),
-            colors,
-        ));
-        facts = facts.child(kv_row(
+        );
+        facts = facts.row(
             "Pool",
-            70.0,
             text(
                 format!(
                     "{} · generation {} · {} slice{}",
@@ -648,8 +637,7 @@ impl DetailsContent {
                 ),
                 colors.text,
             ),
-            colors,
-        ));
+        );
         let node = match &slice.node {
             Some(node) => {
                 let reference = ResourceRef::object(
@@ -662,19 +650,17 @@ impl DetailsContent {
             }
             None => text(slice.node_label(), colors.text).into_any_element(),
         };
-        facts = facts.child(kv_row("Node", 70.0, node, colors));
+        facts = facts.row("Node", node);
         if holders.is_some() {
-            facts = facts.child(kv_row(
+            facts = facts.row(
                 "Allocated",
-                70.0,
                 text(
                     format!("{} of {} devices", held.len(), slice.devices.len()),
                     colors.text,
                 ),
-                colors,
-            ));
+            );
         }
-        let mut out = vec![section("Slice", colors).child(facts).into_any_element()];
+        let mut out = vec![bare_section("Slice").child(facts).into_any_element()];
 
         let mut devices = list();
         for (ix, device) in slice.devices.iter().take(DEVICE_LIMIT).enumerate() {
@@ -831,12 +817,10 @@ impl DetailsContent {
             if let Some(parsed) = &parsed {
                 let label = parsed.state();
                 let tone = dra::claim_tone(&label);
-                head = head.child(state(
-                    SharedString::from(format!("pod-claim-{ix}-state")),
-                    label,
-                    tone,
-                    colors,
-                ));
+                head = head.child(
+                    kubyl_ui::StatusPill::new(label, tone)
+                        .selectable_as(SharedString::from(format!("pod-claim-{ix}-state"))),
+                );
             }
             let mut facts = Vec::new();
             if let Some(template) = &pod_claim.template {

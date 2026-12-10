@@ -20,7 +20,7 @@ use kubyl_core::{
     ViewRegistry, ViewRequest,
 };
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, Colors, IconName, fonts, h_flex, sizes, u, v_flex};
 
 use crate::check::Check;
 use crate::model::{Scope, Status};
@@ -390,27 +390,15 @@ impl UpdatesView {
             .child(
                 div()
                     .flex_none()
-                    .text_size(u(18.0))
+                    .text_size(u(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Cluster updates"),
             )
             .when(updating, |this| {
                 this.child(
-                    h_flex()
-                        .flex_none()
-                        .gap(u(4.0))
-                        .px(u(7.0))
-                        .h(u(20.0))
-                        .rounded(u(4.0))
-                        .bg(colors.accent.opacity(0.15))
-                        .text_size(u(11.5))
-                        .text_color(colors.accent)
-                        .child(
-                            Icon::new(IconName::RefreshCw)
-                                .size(11.0)
-                                .color(colors.accent),
-                        )
-                        .child("updating"),
+                    kubyl_ui::Pill::new("Updating", kubyl_core::Tone::Info)
+                        .color(colors.accent)
+                        .icon(IconName::RefreshCw),
                 )
             })
             .child(
@@ -443,22 +431,10 @@ impl UpdatesView {
         text: String,
         colors: &Colors,
     ) -> AnyElement {
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(u(8.0))
-            .p(u(32.0))
-            .child(Icon::new(icon).size(28.0).color(colors.text_dim))
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
-            .child(
-                div()
-                    .max_w(u(560.0))
-                    .text_size(u(12.5))
-                    .text_color(colors.text_muted)
-                    .text_center()
-                    .child(text),
-            )
+        let _ = colors;
+        kubyl_ui::EmptyState::new(title)
+            .icon(icon)
+            .hint(text)
             .into_any_element()
     }
 }

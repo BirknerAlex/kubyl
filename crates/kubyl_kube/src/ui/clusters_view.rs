@@ -1,23 +1,32 @@
-//! The Clusters & kubeconfigs tab (mockup board 5): kubeconfig sources on the left, the merged
-//! context table, safety settings and connection details on the right.
+//! The Clusters tab (mockup 10): the merged contexts as cards, the kubeconfig sources and what
+//! Kubyl loads below them. The selected context (appearance, production safeguards, the
+//! connection step by step, details) shows in the right dock's Details panel
+//! ([`kubyl_core::Inspector`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString, Styled,
-    Subscription, Window, actions, div, point, prelude::*, px, relative,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle,
+    SharedString, Styled, Subscription, Window, actions, div, point, prelude::*, px,
 };
+use gpui_component::Sizable as _;
 use gpui_component::WindowExt as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::switch::Switch;
+use kubyl_core::Tone;
 use kubyl_core::actions::{EditKubeconfig, NewKubeconfig};
-use kubyl_core::{ClusterId, Notification, NotificationCenter, TabView, ViewRequest};
+use kubyl_core::inspector::delegate;
+use kubyl_core::{
+    ActiveView, ClusterId, CustomDetails, Inspector, Notification, NotificationCenter, TabView,
+    ViewRequest,
+};
 use kubyl_ui::{
-    ActiveColors, Button, Colors, Icon, IconButton, IconName, StatusDot, fonts, h_flex, u, v_flex,
+    ActiveColors, Button, Colors, Icon, IconButton, IconName, IssueCard, KvList, Pill, ProdBadge,
+    Section, StatusDot, StatusPill, Toggle, card, filter_field, fonts, h_flex, kv_link, kv_mono,
+    kv_text, sizes, switch_row, u, v_flex, view_bar,
 };
 
 use super::{PasteKubeconfig, browse_kubeconfigs, clusters_view_kind, open_sign_in, switch_to};
@@ -54,15 +63,17 @@ pub struct ClustersView {
     filter: Entity<InputState>,
     default_namespace: Entity<InputState>,
     selected: Option<ClusterId>,
-    /// Groups whose contexts are listed.
-    expanded: std::collections::HashSet<ClusterId>,
-    /// Scroll of the contexts column and of the sources column.
+    /// Scroll of the main column and of the context column.
     scroll: ScrollHandle,
-    sources_scroll: ScrollHandle,
-    /// The rows the keyboard moves through, in order, with their child index in the table.
+    inspector_scroll: ScrollHandle,
+    /// The cards the keyboard moves through, in order, with their child index in the grid.
     nav: Vec<(ClusterId, usize)>,
-    /// Bounds of the table's children at the last paint (the header is child 0).
+    /// Bounds of the grid's children at the last paint.
     row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Width of the main column at the last paint: picks the number of card columns.
+    width: Rc<Cell<f32>>,
+    /// The selected context's details for the Details panel (built once).
+    inspector: Option<AnyView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -76,8 +87,15 @@ impl ClustersView {
             cx.subscribe(&manager, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::ContextsChanged) {
                     this.ensure_selection(cx);
+                    this.sync_inspector(cx);
                 }
                 cx.notify();
+            }),
+            // Activating the tab puts its context back into the Details panel.
+            cx.observe_global::<ActiveView>(|this, cx| {
+                if ActiveView::get(cx) == Some(&ViewRequest::new(clusters_view_kind())) {
+                    this.sync_inspector(cx);
+                }
             }),
             cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -96,11 +114,12 @@ impl ClustersView {
             filter,
             default_namespace,
             selected: manager.read(cx).active().cloned(),
-            expanded: std::collections::HashSet::new(),
             scroll: ScrollHandle::new(),
-            sources_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
             nav: Vec::new(),
             row_bounds: Rc::default(),
+            width: Rc::default(),
+            inspector: None,
             _subscriptions: subscriptions,
         };
         this.ensure_selection(cx);
@@ -132,6 +151,35 @@ impl ClustersView {
             self.sync_inputs(window, cx);
             cx.notify();
         }
+        self.sync_inspector(cx);
+    }
+
+    /// Shows the selected context in the Details panel (or clears it).
+    fn sync_inspector(&mut self, cx: &mut Context<Self>) {
+        let manager = ConnectionManager::global(cx);
+        let name = self
+            .selected
+            .as_ref()
+            .filter(|id| manager.read(cx).context(id).is_some())
+            .map(|id| manager.read(cx).display_name(id));
+        let Some(name) = name else {
+            Inspector::clear(cx);
+            return;
+        };
+        let view = match &self.inspector {
+            Some(view) => view.clone(),
+            None => {
+                let view = delegate(cx, Self::render_inspector);
+                self.inspector = Some(view.clone());
+                view
+            }
+        };
+        Inspector::show(
+            cx,
+            CustomDetails::new(name, view)
+                .icon(IconName::Server.path())
+                .scope(Some(ViewRequest::new(clusters_view_kind()))),
+        );
     }
 
     /// Moves the selection through the listed contexts and scrolls it into view.
@@ -213,207 +261,45 @@ impl ClustersView {
         }
     }
 
-    fn render_sources(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The view bar: the filter (it shrinks first), then the way in. The sources section says how
+    /// many contexts each file has.
+    fn render_view_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
-        let manager = ConnectionManager::global(cx);
-        let manager = manager.read(cx);
-        let selected_file = self
-            .selected
-            .as_ref()
-            .and_then(|id| manager.context(id))
-            .map(|c| (c.source_path.clone(), c.file.clone()));
-        let rows = source_rows(manager.sources());
-        let first_context = |row: &SourceRow| {
-            manager
-                .entries()
-                .iter()
-                .find(|c| row.contains(&c.source_path, &c.file))
-                .map(|c| c.id.clone())
-        };
-        let settings = kubyl_settings::Settings::get::<crate::settings::KubeSettings>(cx).clone();
-        let env_files = std::env::var_os("KUBECONFIG")
-            .map(|v| {
-                std::env::split_paths(&v)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .count()
-            })
-            .unwrap_or(0);
-        let loading = manager.is_loading();
-        let elements: Vec<AnyElement> = rows
-            .iter()
-            .enumerate()
-            .map(|(ix, row)| {
-                let selected = selected_file
-                    .as_ref()
-                    .is_some_and(|(source, file)| row.contains(source, file));
-                let target = first_context(row);
-                source_row(ix, row, selected, &colors)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        if let Some(id) = target.clone() {
-                            this.select(id, window, cx);
-                        }
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-
-        let load_toggle =
-            |id: &'static str,
-             title: &'static str,
-             sub: String,
-             on: bool,
-             set: fn(&mut ConnectionManager, bool, &mut Context<ConnectionManager>),
-             cx: &mut Context<Self>| {
-                h_flex()
-                    .gap(u(12.0))
-                    .px(u(4.0))
-                    .py(u(6.0))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_size(u(12.5)).child(title))
-                            .child(
-                                div()
-                                    .text_size(u(11.5))
-                                    .text_color(colors.text_dim)
-                                    .child(sub),
-                            ),
-                    )
-                    .child(Switch::new(id).checked(on).on_click(cx.listener(
-                        move |_, checked: &bool, _, cx| {
-                            let checked = *checked;
-                            ConnectionManager::global(cx).update(cx, |m, cx| set(m, checked, cx));
-                        },
-                    )))
-            };
-
-        let column = v_flex()
-            .id("kubeconfig-sources")
-            .track_scroll(&self.sources_scroll)
-            .size_full()
-            .px(u(12.0))
-            .py(u(16.0))
-            .gap(u(4.0))
-            .overflow_y_scroll()
+        let focused = self.filter.read(cx).focus_handle(cx).is_focused(window);
+        view_bar()
+            .border_b_1()
+            .border_color(colors.border_variant)
             .child(
-                h_flex()
-                    .mx(u(4.0))
-                    .mb(u(8.0))
+                filter_field(focused, &colors)
+                    .flex_1()
+                    .min_w(u(120.0))
                     .child(
                         div()
                             .flex_1()
-                            .text_size(u(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Kubeconfig sources"),
-                    )
-                    .child(
-                        Button::new("new-kubeconfig")
-                            .ghost()
-                            .label("New…")
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(NewKubeconfig), cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("add-source")
-                            .icon(IconName::Plus)
-                            .label("Add")
-                            .on_click(|_, _, cx| browse_kubeconfigs(cx)),
+                            .min_w_0()
+                            .child(Input::new(&self.filter).appearance(false).cleanable(true)),
                     ),
             )
-            .children(elements)
-            .when(rows.is_empty(), |this| {
-                this.child(
-                    div()
-                        .px(u(12.0))
-                        .py(u(10.0))
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child(if loading {
-                            "Loading kubeconfigs…"
-                        } else {
-                            "No kubeconfigs yet."
-                        }),
-                )
-            })
-            .child(drop_zone(&colors, cx))
+            // "Connect cluster" is the dashed card of the grid.
             .child(
-                v_flex()
-                    .mt(u(12.0))
-                    .pt(u(6.0))
-                    .border_t_1()
-                    .border_color(colors.border_variant)
-                    .child(load_toggle(
-                        "load-default-kubeconfig",
-                        "Load ~/.kube/config",
-                        "The default kubeconfig of kubectl".into(),
-                        settings.load_default_kubeconfig,
-                        |m, on, cx| m.set_load_default_kubeconfig(on, cx),
-                        cx,
-                    ))
-                    .child(load_toggle(
-                        "load-kubeconfig-env",
-                        "Load $KUBECONFIG",
-                        match env_files {
-                            0 => "Not set in Kubyl's environment".into(),
-                            1 => "1 file from the environment".into(),
-                            n => format!("{n} files from the environment, merged"),
-                        },
-                        settings.load_kubeconfig_env,
-                        |m, on, cx| m.set_load_kubeconfig_env(on, cx),
-                        cx,
-                    ))
-                    .child(load_toggle(
-                        "group-contexts",
-                        "One entry per cluster and user",
-                        "Contexts that differ only in their namespace (oc project) share one \
-                         sidebar row"
-                            .into(),
-                        settings.group_contexts,
-                        |m, on, cx| m.set_group_contexts(on, cx),
-                        cx,
-                    )),
+                div().flex_none().child(
+                    Button::new("add-source")
+                        .icon(IconName::Folder)
+                        .label("Add kubeconfig…")
+                        .on_click(|_, _, cx| browse_kubeconfigs(cx)),
+                ),
             )
-            .child(div().flex_1().min_h(u(12.0)))
-            .child(
-                div()
-                    .px(u(4.0))
-                    .text_size(u(11.5))
-                    .line_height(u(17.0))
-                    .text_color(colors.text_dim)
-                    .child(
-                        "Only the kubeconfig editor writes files: Kubyl's own freely, others \
-                         after you turn on editing for them. Removing a source only stops \
-                         loading it. Contexts from every source are merged; name collisions get \
-                         the file name as suffix.",
-                    ),
-            );
-        div()
-            .relative()
-            .w(u(330.0))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(colors.border_variant)
-            .child(column)
-            .vertical_scrollbar(&self.sources_scroll)
+            .into_any_element()
     }
 
-    fn render_contexts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The contexts as cards (mockup 10), plus the "Connect cluster" card.
+    fn render_cards(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let query = self.filter.read(cx).value().to_lowercase();
         let manager_entity = ConnectionManager::global(cx);
         let manager = manager_entity.read(cx);
         let total = manager.all_contexts().len();
-        let shown = manager.contexts().count();
-        let source_count = manager
-            .sources()
-            .iter()
-            .filter(|s| s.context_count() > 0)
-            .count();
-        // Every context of the files, as they are: groups list their members below them.
-        let entries: Vec<(ContextInfo, ConnectionState, Hsla, SharedString, bool)> = manager
+        let cards: Vec<CardData> = manager
             .entries()
             .iter()
             .filter(|c| {
@@ -428,89 +314,37 @@ impl ClustersView {
                     || c.member_names().any(|m| m.to_lowercase().contains(&query))
             })
             .map(|c| {
-                (
-                    c.clone(),
-                    manager.state(&c.id),
-                    manager.color(&c.id, cx),
-                    manager.display_name(&c.id),
-                    manager.context_settings(&c.id).hidden,
-                )
+                let settings = manager.context_settings(&c.id);
+                let summary = manager
+                    .cluster(&c.id)
+                    .and_then(|cl| cl.info.as_ref())
+                    .map(|i| i.summary());
+                CardData {
+                    info: c.clone(),
+                    state: manager.state(&c.id),
+                    color: manager.color(&c.id, cx),
+                    name: manager.display_name(&c.id),
+                    production: settings.production,
+                    read_only: settings.read_only,
+                    hidden: settings.hidden,
+                    summary,
+                }
             })
             .collect();
 
-        let header = h_flex()
-            .gap(u(10.0))
-            .child(
-                div()
-                    .text_size(u(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Contexts"),
-            )
-            .child(
-                div()
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child(format!(
-                        "{total} from {source_count} source{}{}",
-                        if source_count == 1 { "" } else { "s" },
-                        if shown != total {
-                            format!(" · {shown} in the sidebar")
-                        } else {
-                            String::new()
-                        }
-                    )),
-            )
-            .child(div().flex_1())
-            .child(
-                div().w(u(220.0)).child(
-                    Input::new(&self.filter)
-                        .prefix(Icon::new(IconName::Search).size(12.0))
-                        .cleanable(true),
-                ),
-            );
-
-        let th = |label: &'static str| div().min_w_0().truncate().child(label);
-        let table_header = table_row(&colors)
-            .h(u(28.0))
-            .bg(colors.subheader_background)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .text_color(colors.text_dim)
-            .child(div().w(u(22.0)).flex_none())
-            .child(col(1.1).child(th("CONTEXT")))
-            .child(col(1.3).child(th("API SERVER")))
-            .child(col(1.2).child(th("AUTH")))
-            .child(div().w(u(150.0)).flex_none().child(th("STATUS")));
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut nav = Vec::with_capacity(entries.len());
-        for (info, state, color, name, hidden) in entries {
-            // Child 0 of the table is its header.
-            nav.push((info.id.clone(), rows.len() + 1));
-            let selected = self.selected.as_ref() == Some(&info.id);
-            let id = info.id.clone();
-            let state_color = state.color(&colors);
-            let group = info.is_group();
-            let expanded = group && (self.expanded.contains(&info.id) || !query.is_empty());
-            let toggle_id = info.id.clone();
-            rows.push(
-                table_row(&colors)
-                    .id(SharedString::from(format!("ctx-{}", info.id)))
-                    .h(u(34.0))
-                    .border_b_1()
-                    .border_color(colors.row_border)
-                    .cursor_pointer()
-                    .when(selected, |this| {
-                        this.bg(colors.selection)
-                            .border_1()
-                            .border_color(colors.accent)
-                    })
-                    .when(!selected, |this| {
-                        let hover = colors.hover;
-                        this.hover(move |s| s.bg(hover))
-                    })
-                    .when(hidden, |this| this.opacity(0.55))
+        let columns = match self.width.get() {
+            w if w > 0.0 && w < 520.0 => 1,
+            w if w > 0.0 && w < 820.0 => 2,
+            _ => 3,
+        };
+        let mut nav = Vec::with_capacity(cards.len());
+        let mut children: Vec<AnyElement> = Vec::with_capacity(cards.len() + 1);
+        for card in cards {
+            nav.push((card.info.id.clone(), children.len()));
+            let selected = self.selected.as_ref() == Some(&card.info.id);
+            let id = card.info.id.clone();
+            children.push(
+                context_card(&card, selected, &colors)
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.focus.focus(window, cx);
                         this.select(id.clone(), window, cx);
@@ -518,147 +352,17 @@ impl ClustersView {
                             switch_to(&id, window, cx);
                         }
                     }))
-                    .child(div().w(u(22.0)).flex_none().child(StatusDot::new(color)))
-                    .child(
-                        col(1.1).child(
-                            h_flex()
-                                .gap(u(6.0))
-                                .min_w_0()
-                                .when(group, |this| {
-                                    this.child(
-                                        div()
-                                            .id(SharedString::from(format!("expand-{}", info.id)))
-                                            .flex_none()
-                                            .child(
-                                                Icon::new(if expanded {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronRight
-                                                })
-                                                .size(12.0)
-                                                .color(colors.text_dim),
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !this.expanded.remove(&toggle_id) {
-                                                        this.expanded.insert(toggle_id.clone());
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                })
-                                .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
-                                .when(group, |this| {
-                                    this.child(
-                                        div()
-                                            .flex_none()
-                                            .px(u(6.0))
-                                            .rounded(u(4.0))
-                                            .bg(colors.chip_background)
-                                            .text_size(u(11.0))
-                                            .text_color(colors.text_muted)
-                                            .child(format!("{} contexts", info.members.len())),
-                                    )
-                                }),
-                        ),
-                    )
-                    .child(
-                        col(1.3)
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .text_color(colors.text_muted)
-                            .child(
-                                div()
-                                    .truncate()
-                                    .child(info.server.clone().unwrap_or_else(|| "—".into())),
-                            ),
-                    )
-                    .child(
-                        col(1.2)
-                            .text_color(colors.text_muted)
-                            .child(div().truncate().child(info.auth.label())),
-                    )
-                    .child(
-                        h_flex()
-                            .w(u(150.0))
-                            .flex_none()
-                            .gap(u(6.0))
-                            .text_color(state_color)
-                            .child(StatusDot::new(state_color))
-                            .child(div().truncate().child(state.label())),
-                    )
                     .into_any_element(),
             );
-            if !expanded {
-                continue;
-            }
-            let separate = info.id.clone();
-            rows.push(
-                table_row(&colors)
-                    .min_h(u(26.0))
-                    .py(u(3.0))
-                    .pl(u(56.0))
-                    .gap(u(6.0))
-                    .border_b_1()
-                    .border_color(colors.row_border)
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
-                    .child(Icon::new(IconName::Info).size(12.0))
-                    .child(div().min_w_0().truncate().child(
-                        "Shown as one cluster in the sidebar: same file, cluster and user; only \
-                         the namespace differs.",
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("separate-{}", info.id)))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(colors.accent)
-                            .child("Show contexts separately")
-                            .on_click(move |_, _, cx| {
-                                ConnectionManager::global(cx)
-                                    .update(cx, |m, cx| m.set_group_separate(&separate, true, cx));
-                            }),
-                    )
-                    .into_any_element(),
-            );
-            for member in &info.members {
-                rows.push(
-                    table_row(&colors)
-                        .h(u(28.0))
-                        .border_b_1()
-                        .border_color(colors.row_border)
-                        .child(div().w(u(56.0)).flex_none())
-                        .child(
-                            col(1.1)
-                                .font_family(fonts::MONO)
-                                .text_size(u(11.5))
-                                .text_color(colors.text_muted)
-                                .child(div().truncate().child(member.context.clone())),
-                        )
-                        .child(
-                            col(1.3)
-                                .font_family(fonts::MONO)
-                                .text_size(u(11.5))
-                                .text_color(colors.text_dim)
-                                .child(format!(
-                                    "namespace {}",
-                                    member.namespace.as_deref().unwrap_or("default")
-                                )),
-                        )
-                        .child(col(1.2))
-                        .child(div().w(u(150.0)).flex_none())
-                        .into_any_element(),
-                );
-            }
         }
-
-        let empty = rows.is_empty();
+        let empty = children.is_empty();
+        if query.is_empty() {
+            children.push(add_card(&colors).into_any_element());
+        }
+        self.nav = nav;
         let row_bounds = self.row_bounds.clone();
-        let table = v_flex()
-            .on_children_prepainted(move |bounds, _, _| *row_bounds.borrow_mut() = bounds)
+        div()
+            .flex_none()
             .key_context(TABLE_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
@@ -674,7 +378,7 @@ impl ClustersView {
                 this.move_selection(Move::Last, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| {
-                // Only a row the table shows: the filter may hide the selected context.
+                // Only a card the grid shows: the filter may hide the selected context.
                 if let Some(id) = this
                     .selected
                     .clone()
@@ -683,182 +387,774 @@ impl ClustersView {
                     switch_to(&id, window, cx);
                 }
             }))
-            // In a scrolling column: without it the clipped table shrinks to the viewport
-            // and cuts off its last rows instead of scrolling.
-            .flex_none()
-            .bg(colors.panel)
-            .border_1()
-            .border_color(colors.border)
-            .rounded(u(8.0))
-            .overflow_hidden()
-            .child(table_header)
-            .children(rows)
-            .when(empty, |this| {
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(columns)
+                    .gap(u(12.0))
+                    .on_children_prepainted(move |bounds, _, _| *row_bounds.borrow_mut() = bounds)
+                    .children(children),
+            )
+            .when(empty && !query.is_empty(), |this| {
                 this.child(
                     div()
-                        .p(u(16.0))
+                        .py(u(10.0))
+                        .text_size(u(12.5))
                         .text_color(colors.text_dim)
                         .child(if total == 0 {
-                            "No contexts. Add a kubeconfig on the left."
+                            "No contexts. Add a kubeconfig."
                         } else {
                             "No context matches the filter."
                         }),
                 )
-            });
-
-        let selected = self
-            .selected
-            .clone()
-            .and_then(|id| Some((manager.context(&id)?.clone(), id)));
-        let cards = selected.map(|(info, id)| {
-            h_flex()
-                .flex_none()
-                .items_start()
-                .gap(u(12.0))
-                .child(self.render_safety(&id, &info, cx))
-                .child(render_connection(&id, &info, cx))
-        });
-
-        self.nav = nav;
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                v_flex()
-                    .id("contexts")
-                    .track_scroll(&self.scroll)
-                    .size_full()
-                    .overflow_y_scroll()
-                    .px(u(18.0))
-                    .py(u(16.0))
-                    .gap(u(12.0))
-                    .child(header.flex_none())
-                    .child(table)
-                    .children(cards),
-            )
-            .vertical_scrollbar(&self.scroll)
+            })
+            .into_any_element()
     }
 
-    fn render_safety(
+    fn render_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let manager = ConnectionManager::global(cx);
+        let manager = manager.read(cx);
+        let rows = source_rows(manager.sources());
+        let first_context = |row: &SourceRow| {
+            manager
+                .entries()
+                .iter()
+                .find(|c| row.contains(&c.source_path, &c.file))
+                .map(|c| c.id.clone())
+        };
+        let loading = manager.is_loading();
+        let mut elements: Vec<gpui::Stateful<gpui::Div>> = rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let target = first_context(row);
+                // Only the context card looks selected; a source row gets hover.
+                source_row(ix, row, &colors).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        if let Some(id) = target.clone() {
+                            this.select(id, window, cx);
+                        }
+                    },
+                ))
+            })
+            .collect();
+        if rows.is_empty() {
+            elements.push(
+                div()
+                    .id("no-sources")
+                    .px(u(14.0))
+                    .py(u(11.0))
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child(if loading {
+                        "Loading kubeconfigs…"
+                    } else {
+                        "No kubeconfigs yet."
+                    }),
+            );
+        }
+        elements.push(drop_zone(&colors, cx));
+        let count = elements.len();
+        let note = if rows.iter().any(SourceRow::watched) {
+            "Watched for changes · Kubyl merges files and only writes them from the editor"
+        } else {
+            "Kubyl merges files and only writes them from the editor"
+        };
+        Section::new("kubeconfig-sources", "Kubeconfig sources")
+            .trailing(div().truncate().text_color(colors.text_faint).child(note))
+            .child(
+                panel(&colors).children(elements.into_iter().enumerate().map(|(i, row)| {
+                    row.when(i + 1 < count, |row| {
+                        row.border_b_1().border_color(colors.border_variant)
+                    })
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// Which kubeconfigs Kubyl loads and how it lists their contexts.
+    fn render_loading(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let settings = kubyl_settings::Settings::get::<crate::settings::KubeSettings>(cx).clone();
+        let env_files = std::env::var_os("KUBECONFIG")
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .count()
+            })
+            .unwrap_or(0);
+        let row = |id: &'static str,
+                   title: &'static str,
+                   sub: String,
+                   on: bool,
+                   set: fn(&mut ConnectionManager, bool, &mut Context<ConnectionManager>),
+                   last: bool| {
+            switch_row(
+                title,
+                Some(sub.into()),
+                Toggle::new(id, on).on_click(move |_, _, cx| {
+                    ConnectionManager::global(cx).update(cx, |m, cx| set(m, !on, cx));
+                }),
+                &colors,
+            )
+            .px(u(14.0))
+            .py(u(9.0))
+            .when(!last, |this| {
+                this.border_b_1().border_color(colors.border_variant)
+            })
+        };
+        let rows = panel(&colors)
+            .child(row(
+                "load-default-kubeconfig",
+                "Load ~/.kube/config",
+                "The default kubeconfig of kubectl".into(),
+                settings.load_default_kubeconfig,
+                |m, on, cx| m.set_load_default_kubeconfig(on, cx),
+                false,
+            ))
+            .child(row(
+                "load-kubeconfig-env",
+                "Load $KUBECONFIG",
+                match env_files {
+                    0 => "Not set in Kubyl's environment".into(),
+                    1 => "1 file from the environment".into(),
+                    n => format!("{n} files from the environment, merged"),
+                },
+                settings.load_kubeconfig_env,
+                |m, on, cx| m.set_load_kubeconfig_env(on, cx),
+                false,
+            ))
+            .child(row(
+                "group-contexts",
+                "One entry per cluster and user",
+                "Contexts that differ only in their namespace (oc project) share one sidebar row"
+                    .into(),
+                settings.group_contexts,
+                |m, on, cx| m.set_group_contexts(on, cx),
+                true,
+            ));
+        Section::new("loading", "Loading")
+            .child(rows)
+            .into_any_element()
+    }
+
+    /// The selected context, inspector style (mockup 10's right column; the Details panel shows
+    /// it): appearance, production safeguards, the connection steps, details and actions.
+    fn render_inspector(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let manager = ConnectionManager::global(cx);
+        let selected = self.selected.clone().and_then(|id| {
+            let info = manager.read(cx).context(&id)?.clone();
+            Some((id, info))
+        });
+        // The actions stay pinned at the bottom of the panel; the rest scrolls above them.
+        let footer = selected.as_ref().map(|(id, info)| {
+            let state = manager.read(cx).state(id);
+            div()
+                .flex_none()
+                .p(u(12.0))
+                .border_t_1()
+                .border_color(colors.border_variant)
+                .child(context_buttons(id, info, &state))
+        });
+        let body = match selected {
+            Some((id, info)) => self.render_context(&id, &info, cx).into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(u(12.5))
+                .text_color(colors.text_dim)
+                .child("Select a context.")
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .text_color(colors.text)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("context-inspector")
+                            .track_scroll(&self.inspector_scroll)
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .vertical_scrollbar(&self.inspector_scroll),
+            )
+            .children(footer)
+            .into_any_element()
+    }
+
+    fn render_context(
         &self,
         id: &ClusterId,
         info: &ContextInfo,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> impl IntoElement {
         let colors = cx.colors().clone();
         let manager = ConnectionManager::global(cx);
-        let settings = manager.read(cx).context_settings(id);
-        let name = manager.read(cx).display_name(id);
-        let current_color = settings
-            .color
-            .unwrap_or_else(|| ColorTag::default_for(id.as_str(), settings.production));
+        let m = manager.read(cx);
+        let settings = m.context_settings(id);
+        let name = m.display_name(id);
+        let state = m.state(id);
+        let summary = m
+            .cluster(id)
+            .and_then(|c| c.info.as_ref())
+            .map(|i| i.summary());
+        let current_color = m.color_tag(id);
 
-        let toggle = |id_: &'static str,
-                      title: &'static str,
-                      sub: &'static str,
-                      on: bool,
-                      f: fn(&mut crate::settings::ContextSettings, bool),
-                      cx: &mut Context<Self>| {
-            option_row(title, sub, &colors).child(Switch::new(id_).checked(on).on_click(
-                cx.listener(move |this, checked: &bool, _, cx| {
-                    let checked = *checked;
-                    this.update_settings(cx, |s| f(s, checked));
-                }),
-            ))
-        };
+        // Connection steps.
+        let steps: Vec<gpui::Div> =
+            connection_steps(info, &state, m.cluster(id), summary.as_deref())
+                .into_iter()
+                .map(|(step, title, detail)| step_row(step, title, detail, &colors))
+                .collect();
 
-        let color_dots = h_flex()
+        // Header: kind, name, pills.
+        let mut pills: Vec<AnyElement> = Vec::new();
+        if settings.production {
+            pills.push(
+                Pill::new("Production", Tone::Bad)
+                    .color(colors.prod)
+                    .into_any_element(),
+            );
+        }
+        if settings.read_only {
+            pills.push(Pill::neutral("Read-only").into_any_element());
+        }
+        if let Some(summary) = &summary {
+            let distribution = summary.split(" · ").next().unwrap_or_default().to_string();
+            pills.push(Pill::neutral(distribution).into_any_element());
+        }
+        pills.push(Pill::neutral(info.auth.label()).into_any_element());
+        let header = v_flex()
+            .px(u(16.0))
+            .pt(u(14.0))
+            .pb(u(12.0))
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                h_flex()
+                    .gap(u(6.0))
+                    .text_size(u(11.0))
+                    .text_color(colors.text_faint)
+                    .child(Icon::new(IconName::Server).size(12.0))
+                    .child(if info.is_group() {
+                        "Context group"
+                    } else {
+                        "Context"
+                    }),
+            )
+            .child(
+                div()
+                    .mt(u(6.0))
+                    .mb(u(8.0))
+                    .text_size(u(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.clone()),
+            )
+            .child(h_flex().flex_wrap().gap(u(5.0)).children(pills));
+
+        // Appearance.
+        let dots = h_flex()
             .gap(u(6.0))
             .children(ColorTag::ALL.iter().map(|tag| {
                 let tag = *tag;
-                let selected = tag == current_color;
+                let color = tag.color(&colors);
+                let on = tag == current_color;
                 div()
                     .id(SharedString::from(format!("color-{tag:?}")))
-                    .size(u(16.0))
+                    .size(u(20.0))
                     .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(selected, |this| this.border_1().border_color(colors.text))
-                    .child(div().size(u(10.0)).rounded_full().bg(tag.color(&colors)))
+                    .when(on, |this| this.border_2().border_color(color))
+                    .child(
+                        div()
+                            .size(u(if on { 12.0 } else { 14.0 }))
+                            .rounded_full()
+                            .bg(color),
+                    )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.update_settings(cx, |s| s.color = Some(tag));
                     }))
             }));
+        let appearance = KvList::new()
+            .label_width(78.0)
+            .row("Name", kv_text("name", name))
+            .row_opt(
+                "Context",
+                (info.name != info.context).then(|| kv_mono("context", info.context.clone())),
+            )
+            .row("Color", dots)
+            .row(
+                "Namespace",
+                div()
+                    .w_full()
+                    .child(Input::new(&self.default_namespace).small()),
+            );
 
-        card(&colors)
-            .flex_1()
-            .min_w_0()
-            .child(card_title(format!("{name} · safety"), &colors))
-            .child(toggle(
+        // Safeguards.
+        let guard = |id_: &'static str,
+                     title: &'static str,
+                     on: bool,
+                     f: fn(&mut crate::settings::ContextSettings, bool),
+                     cx: &mut Context<Self>| {
+            switch_row(
+                title,
+                None,
+                Toggle::new(id_, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.update_settings(cx, |s| f(s, !on));
+                })),
+                &colors,
+            )
+            .px(u(11.0))
+        };
+        let safeguards = vec![
+            guard(
                 "production",
-                "Production cluster",
-                "Red accent in title bar, typed confirmation for delete / scale to 0",
+                "Production: confirm delete & scale",
                 settings.production,
                 |s, v| s.production = v,
                 cx,
-            ))
-            .child(toggle(
+            ),
+            guard(
                 "read-only",
-                "Read-only mode",
-                "Block all mutating requests from this app",
+                "Read-only: block all changes",
                 settings.read_only,
                 |s, v| s.read_only = v,
                 cx,
-            ))
-            .child(toggle(
+            ),
+            guard(
                 "hidden",
-                "Hide context",
-                "Leave it out of the sidebar and the cluster switcher",
+                "Hide from sidebar & switcher",
                 settings.hidden,
                 |s, v| s.hidden = v,
                 cx,
-            ))
-            .child(
-                option_row(
-                    "Default namespace",
-                    match &info.namespace {
-                        Some(_) => "Selected when you switch to this cluster",
-                        None => "Selected when you switch to this cluster",
-                    },
-                    &colors,
-                )
-                .child(div().w(u(150.0)).child(Input::new(&self.default_namespace))),
-            )
-            .child(
+            ),
+        ];
+
+        let error = match &state {
+            ConnectionState::AuthRequired {
+                message, detail, ..
+            } => Some((message.clone(), detail.clone())),
+            ConnectionState::Unreachable { message, .. } | ConnectionState::Forbidden(message) => {
+                Some((message.clone(), None))
+            }
+            _ => info.error.clone().map(|e| (e, None)),
+        };
+
+        let members = info.is_group().then(|| {
+            let separate = info.id.clone();
+            let mut rows: Vec<gpui::Div> = info
+                .members
+                .iter()
+                .map(|member| {
+                    h_flex()
+                        .min_h(u(30.0))
+                        .px(u(11.0))
+                        .gap(u(10.0))
+                        .text_size(u(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                .text_size(u(11.5))
+                                .child(member.context.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(11.5))
+                                .text_color(colors.text_faint)
+                                .child(format!(
+                                    "ns {}",
+                                    member.namespace.as_deref().unwrap_or("default")
+                                )),
+                        )
+                })
+                .collect();
+            rows.push(
                 h_flex()
-                    .gap(u(12.0))
-                    .pt(u(8.0))
-                    .child(div().flex_1().text_size(u(12.5)).child("Color"))
-                    .child(color_dots),
-            )
-            .into_any_element()
+                    .min_h(u(30.0))
+                    .px(u(11.0))
+                    .text_size(u(12.0))
+                    .child(kv_link(
+                        SharedString::from(format!("separate-{}", info.id)),
+                        "Show contexts separately",
+                        &colors,
+                        move |_, _, cx| {
+                            ConnectionManager::global(cx)
+                                .update(cx, |m, cx| m.set_group_separate(&separate, true, cx));
+                        },
+                    )),
+            );
+            rows
+        });
+
+        let details = connection_details(id, info, cx);
+
+        v_flex().child(header).child(
+            v_flex()
+                .px(u(12.0))
+                .py(u(12.0))
+                .gap(u(12.0))
+                .children(error.map(|(message, detail)| {
+                    IssueCard::new("Connection failed")
+                        .text(message)
+                        .when_some(detail, |this, detail| this.message(detail))
+                }))
+                .child(Section::new("appearance", "Appearance").child(appearance))
+                .child(
+                    Section::new("safeguards", "Production safeguards")
+                        .child(divided(safeguards, &colors)),
+                )
+                .child(Section::new("connection", "Connection").child(divided(steps, &colors)))
+                .when_some(members, |this, rows| {
+                    this.child(
+                        Section::new("members", "Contexts in this entry")
+                            .child(divided(rows, &colors)),
+                    )
+                })
+                .child(Section::new("details", "Details").child(details)),
+        )
     }
 }
 
-fn render_connection(
+/// What a context card shows.
+struct CardData {
+    info: ContextInfo,
+    state: ConnectionState,
+    color: Hsla,
+    name: SharedString,
+    production: bool,
+    read_only: bool,
+    hidden: bool,
+    /// `EKS · v1.30.4`, once connected.
+    summary: Option<String>,
+}
+
+/// `127.0.0.1:6443` from `https://127.0.0.1:6443/`.
+fn server_host(server: Option<&str>) -> Option<String> {
+    let server = server?;
+    let rest = server.split_once("://").map_or(server, |(_, rest)| rest);
+    Some(rest.trim_end_matches('/').to_string())
+}
+
+fn context_card(card: &CardData, selected: bool, colors: &Colors) -> gpui::Stateful<gpui::Div> {
+    let state_color = card.state.color(colors);
+    let avatar = if card.production {
+        colors.prod
+    } else {
+        card.color
+    };
+    let mut sub: Vec<String> = Vec::new();
+    match &card.summary {
+        Some(summary) => sub.push(summary.clone()),
+        None => sub.push(card.info.auth.label()),
+    }
+    if let Some(host) = server_host(card.info.server.as_deref()) {
+        sub.push(host);
+    }
+    let mut badges: Vec<AnyElement> = Vec::new();
+    if card.production {
+        badges.push(ProdBadge.into_any_element());
+    }
+    if card.read_only {
+        badges.push(Pill::neutral("Read-only").into_any_element());
+    }
+    if card.info.is_group() {
+        badges.push(
+            Pill::neutral(format!("{} contexts", card.info.members.len())).into_any_element(),
+        );
+    }
+    if card.hidden {
+        badges.push(Pill::neutral("Hidden").into_any_element());
+    }
+    let border = colors.border;
+    v_flex()
+        .id(SharedString::from(format!("ctx-{}", card.info.id)))
+        .min_h(u(118.0))
+        .min_w_0()
+        .px(u(14.0))
+        .py(u(12.0))
+        .gap(u(2.0))
+        .rounded(u(sizes::RADIUS_PANEL))
+        .bg(colors.panel)
+        .border_1()
+        .cursor_pointer()
+        .map(|this| {
+            if selected {
+                this.border_color(colors.accent)
+                    .shadow(vec![gpui::BoxShadow {
+                        color: colors.accent_soft,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(3.),
+                        inset: false,
+                    }])
+            } else {
+                this.border_color(colors.border_variant)
+                    .hover(move |s| s.border_color(border))
+            }
+        })
+        .when(card.hidden, |this| this.opacity(0.55))
+        .child(
+            h_flex()
+                .items_start()
+                .justify_between()
+                .mb(u(8.0))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .size(u(30.0))
+                        .justify_center()
+                        .rounded(u(8.0))
+                        .bg(avatar)
+                        .text_color(colors.avatar_text)
+                        .text_size(u(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(kubyl_ui::initials(&card.name)),
+                )
+                .child(h_flex().gap(u(4.0)).children(badges)),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(u(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(card.name.clone()),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(u(12.0))
+                .text_color(colors.text_faint)
+                .child(sub.join(" · ")),
+        )
+        .child(div().flex_1())
+        .child(
+            h_flex()
+                .pt(u(8.0))
+                .gap(u(6.0))
+                .text_size(u(12.0))
+                .text_color(colors.text_muted)
+                .child(StatusDot::new(state_color))
+                .child(div().truncate().child(card.state.label())),
+        )
+}
+
+fn add_card(colors: &Colors) -> gpui::Stateful<gpui::Div> {
+    let hover = colors.hover;
+    v_flex()
+        .id("connect-cluster-card")
+        .min_h(u(118.0))
+        .items_center()
+        .justify_center()
+        .gap(u(4.0))
+        .px(u(14.0))
+        .rounded(u(sizes::RADIUS_PANEL))
+        .border_1()
+        .border_dashed()
+        .border_color(colors.border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_color(colors.text_muted)
+        .child(Icon::new(IconName::Plus).size(14.0))
+        .child(div().text_size(u(12.5)).child("Connect cluster"))
+        .child(
+            div()
+                .text_size(u(11.5))
+                .text_color(colors.text_faint)
+                .child("EKS, GKE, AKS, file or token"),
+        )
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(NewKubeconfig), cx))
+}
+
+/// A bordered list (`.panel`): sources, loading options.
+fn panel(colors: &Colors) -> gpui::Div {
+    v_flex()
+        .flex_none()
+        .rounded(u(sizes::RADIUS_PANEL))
+        .bg(colors.panel)
+        .border_1()
+        .border_color(colors.border_variant)
+        .overflow_hidden()
+}
+
+/// A card whose rows are separated by thin lines.
+fn divided(rows: Vec<gpui::Div>, colors: &Colors) -> impl IntoElement {
+    let count = rows.len();
+    let line = colors.border_variant;
+    card(colors).children(
+        rows.into_iter().enumerate().map(move |(i, row)| {
+            row.when(i + 1 < count, |row| row.border_b_1().border_color(line))
+        }),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Ok,
+    Warn,
+    Failed,
+    /// Not tested (yet).
+    Idle,
+}
+
+/// The connection, step by step: where it stands and, on failure, which step failed.
+fn connection_steps(
+    info: &ContextInfo,
+    state: &ConnectionState,
+    cluster: Option<&crate::Cluster>,
+    summary: Option<&str>,
+) -> Vec<(Step, &'static str, String)> {
+    let host = server_host(info.server.as_deref()).unwrap_or_else(|| "no server".into());
+    let auth = info.auth.label();
+    let idle = |text: &str| (Step::Idle, text.to_string());
+    let (reach, login, api, perms) = match state {
+        ConnectionState::Connected { latency, version } => {
+            let listed = cluster.is_some_and(|c| c.namespaces.listed);
+            (
+                (
+                    Step::Ok,
+                    format!("{host} · {} ms", latency.as_millis().max(1)),
+                ),
+                (Step::Ok, auth),
+                (
+                    Step::Ok,
+                    summary.map_or_else(|| version.clone(), str::to_string),
+                ),
+                if listed {
+                    (Step::Ok, "namespaces: list".to_string())
+                } else {
+                    (Step::Warn, "namespaces: list denied".to_string())
+                },
+            )
+        }
+        ConnectionState::AuthRequired {
+            sign_in, rejected, ..
+        } => (
+            (Step::Ok, host),
+            (
+                Step::Warn,
+                if *sign_in && !*rejected {
+                    "sign-in required".to_string()
+                } else {
+                    "credentials rejected".to_string()
+                },
+            ),
+            idle("—"),
+            idle("—"),
+        ),
+        ConnectionState::Forbidden(_) => (
+            (Step::Ok, host),
+            (Step::Ok, auth),
+            (Step::Failed, "forbidden".to_string()),
+            (Step::Failed, "API read denied".to_string()),
+        ),
+        ConnectionState::Unreachable { .. } => (
+            (Step::Failed, format!("{host} unreachable")),
+            idle("—"),
+            idle("—"),
+            idle("—"),
+        ),
+        ConnectionState::Connecting => (idle("connecting…"), idle("—"), idle("—"), idle("—")),
+        ConnectionState::Disconnected => (idle("not connected"), idle(&auth), idle("—"), idle("—")),
+    };
+    vec![
+        (reach.0, "Network & TLS", reach.1),
+        (login.0, "Authentication", login.1),
+        (api.0, "API server", api.1),
+        (perms.0, "Permissions", perms.1),
+    ]
+}
+
+fn step_row(step: Step, title: &'static str, detail: String, colors: &Colors) -> gpui::Div {
+    let (fg, bg) = match step {
+        Step::Ok => (colors.green, colors.green_soft),
+        Step::Warn => (colors.yellow, colors.yellow_soft),
+        Step::Failed => (colors.red, colors.red_soft),
+        Step::Idle => (colors.text_faint, colors.hover),
+    };
+    let mark = match step {
+        Step::Ok => Icon::new(IconName::Check)
+            .size(11.0)
+            .color(fg)
+            .into_any_element(),
+        Step::Failed => Icon::new(IconName::X)
+            .size(11.0)
+            .color(fg)
+            .into_any_element(),
+        Step::Warn => div()
+            .text_size(u(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(fg)
+            .child("!")
+            .into_any_element(),
+        Step::Idle => Icon::new(IconName::Minus)
+            .size(10.0)
+            .color(fg)
+            .into_any_element(),
+    };
+    h_flex()
+        .px(u(11.0))
+        .py(u(8.0))
+        .gap(u(9.0))
+        .text_size(u(12.5))
+        .child(
+            h_flex()
+                .flex_none()
+                .size(u(20.0))
+                .justify_center()
+                .rounded_full()
+                .bg(bg)
+                .child(mark),
+        )
+        .child(
+            div()
+                .flex_none()
+                .when(step == Step::Idle, |this| {
+                    this.text_color(colors.text_muted)
+                })
+                .child(title),
+        )
+        .child(
+            div().flex_1().min_w_0().flex().justify_end().child(
+                div()
+                    .truncate()
+                    .text_size(u(11.5))
+                    .text_color(colors.text_faint)
+                    .child(detail),
+            ),
+        )
+}
+
+/// Source, server, auth, token, CA, proxy, version, discovery, namespaces.
+fn connection_details(
     id: &ClusterId,
     info: &ContextInfo,
     cx: &mut Context<ClustersView>,
-) -> AnyElement {
+) -> KvList {
     let colors = cx.colors().clone();
     let manager = ConnectionManager::global(cx);
     let m = manager.read(cx);
     let state = m.state(id);
     let cluster = m.cluster(id);
-    let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
-    let text = |s: String| div().truncate().child(s).into_any_element();
-    let mono = |s: String| {
-        div()
-            .truncate()
-            .font_family(fonts::MONO)
-            .text_size(u(11.5))
-            .child(s)
-            .into_any_element()
-    };
+    let mut rows = KvList::new().label_width(78.0);
+    let text = |id: &'static str, s: String| kv_text(id, s);
+    let mono = |id: &'static str, s: String| kv_mono(id, s);
     let dim = |s: &'static str| {
         div()
             .text_color(colors.text_dim)
@@ -866,14 +1162,11 @@ fn render_connection(
             .into_any_element()
     };
 
-    rows.push(("Source", mono(display_path(&info.file))));
-    if info.name != info.context {
-        rows.push(("Context", mono(info.context.clone())));
-    }
-    rows.push((
+    rows = rows.row("Source", mono("source", display_path(&info.file)));
+    rows = rows.row(
         "Server",
-        mono(info.server.clone().unwrap_or_else(|| "—".into())),
-    ));
+        mono("server", info.server.clone().unwrap_or_else(|| "—".into())),
+    );
     let auth = match &info.auth {
         AuthMethod::Oidc(params) => format!(
             "OIDC · {} · client {}",
@@ -885,7 +1178,7 @@ fn render_connection(
         }
         other => other.label(),
     };
-    rows.push(("Auth", text(auth)));
+    rows = rows.row("Auth", text("auth", auth));
     let token = match (&info.auth, cluster.and_then(|c| c.credential_expires_at)) {
         (AuthMethod::Exec(_) | AuthMethod::Oidc(_) | AuthMethod::OpenShift, Some(at)) => {
             Some(expiry_label(at))
@@ -895,7 +1188,7 @@ fn render_connection(
         _ => None,
     };
     if let Some(token) = token {
-        rows.push(("Token", text(token)));
+        rows = rows.row("Token", text("token", token));
     }
     let ca = if info.insecure_skip_tls_verify {
         h_flex()
@@ -910,29 +1203,29 @@ fn render_connection(
             .into_any_element()
     } else {
         match &info.ca {
-            CaSource::Inline => text("inline certificate".into()),
-            CaSource::File(path) => mono(display_path(path)),
-            CaSource::System => text("system trust store".into()),
+            CaSource::Inline => text("ca", "inline certificate".into()),
+            CaSource::File(path) => mono("ca", display_path(path)),
+            CaSource::System => text("ca", "system trust store".into()),
         }
     };
-    rows.push(("CA", ca));
+    rows = rows.row("CA", ca);
     if let Some(name) = &info.tls_server_name {
-        rows.push(("TLS name", mono(name.clone())));
+        rows = rows.row("TLS name", mono("tls name", name.clone()));
     }
     let proxy = cluster
         .and_then(|c| c.proxy.clone())
         .or_else(|| info.proxy_url.clone());
-    rows.push((
+    rows = rows.row(
         "Proxy",
         match proxy {
-            Some(proxy) => mono(proxy),
+            Some(proxy) => mono("proxy", proxy),
             None => dim("none"),
         },
-    ));
+    );
     if let Some(cluster_info) = cluster.and_then(|c| c.info.as_ref()) {
-        rows.push(("Version", text(cluster_info.summary())));
+        rows = rows.row("Version", text("version", cluster_info.summary()));
         if let Some(user) = &cluster_info.user {
-            rows.push(("User", mono(user.clone())));
+            rows = rows.row("User", mono("user", user.clone()));
         }
     }
     if let Some(cluster) = cluster.filter(|_| state.is_connected()) {
@@ -941,67 +1234,55 @@ fn render_connection(
             (Some(d), None) => format!("{} kinds", d.kind_count()),
             (None, _) => "running…".into(),
         };
-        rows.push(("Discovery", text(discovery)));
+        rows = rows.row("Discovery", text("discovery", discovery));
         let ns = &cluster.namespaces;
-        rows.push((
+        rows = rows.row(
             "Namespaces",
             if ns.listed {
-                text(format!("{} (watched)", ns.names.len()))
+                text("namespaces", format!("{} (watched)", ns.names.len()))
             } else {
-                text(format!("{} (listing not allowed)", ns.names.len()))
+                text(
+                    "namespaces",
+                    format!("{} (listing not allowed)", ns.names.len()),
+                )
             },
-        ));
+        );
     }
+    rows
+}
 
-    let error = match &state {
-        ConnectionState::AuthRequired {
-            message, detail, ..
-        } => Some((message.clone(), detail.clone())),
-        ConnectionState::Unreachable { message, .. } | ConnectionState::Forbidden(message) => {
-            Some((message.clone(), None))
-        }
-        _ => info.error.clone().map(|e| (e, None)),
-    };
+/// Edit, sign in, connect or disconnect, switch to.
+fn context_buttons(
+    id: &ClusterId,
+    info: &ContextInfo,
+    state: &ConnectionState,
+) -> impl IntoElement {
     let sign_in = matches!(state, ConnectionState::AuthRequired { sign_in: true, .. })
-        || (info.auth.is_oidc() && !state.is_connected() && state != ConnectionState::Connecting);
-
+        || (info.auth.is_oidc() && !state.is_connected() && *state != ConnectionState::Connecting);
     let id_switch = id.clone();
     let id_connect = id.clone();
     let id_sign_in = id.clone();
     let connected = state.is_connected();
-    let busy = state == ConnectionState::Connecting;
-    let buttons = h_flex()
-        .gap(u(6.0))
-        .pt(u(10.0))
+    let busy = *state == ConnectionState::Connecting;
+    let path = info.file.clone();
+    let context = info.context.clone();
+    h_flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(u(8.0))
         .child(
-            Button::new("switch-to")
-                .primary()
-                .label("Switch to")
-                .on_click(move |_, window, cx| switch_to(&id_switch, window, cx)),
-        )
-        .child(
-            Button::new("connect")
-                .icon(if connected {
-                    IconName::X
-                } else {
-                    IconName::RefreshCw
-                })
-                .label(if connected {
-                    "Disconnect"
-                } else if busy {
-                    "Connecting…"
-                } else {
-                    "Connect"
-                })
-                .disabled(busy)
-                .on_click(move |_, _, cx| {
-                    ConnectionManager::global(cx).update(cx, |m, cx| {
-                        if m.state(&id_connect).is_connected() {
-                            m.disconnect(&id_connect, cx);
-                        } else {
-                            m.connect(&id_connect, cx);
-                        }
-                    })
+            Button::new("edit-context")
+                .ghost()
+                .icon(IconName::SlidersVertical)
+                .label("Edit…")
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(EditKubeconfig {
+                            path: path.clone(),
+                            context: Some(context.clone()),
+                        }),
+                        cx,
+                    )
                 }),
         )
         .when(sign_in, |this| {
@@ -1012,65 +1293,31 @@ fn render_connection(
                     .on_click(move |_, window, cx| open_sign_in(id_sign_in.clone(), window, cx)),
             )
         })
-        .child({
-            let path = info.file.clone();
-            let context = info.context.clone();
-            Button::new("edit-context")
-                .ghost()
-                .icon(IconName::SlidersVertical)
-                .label("Edit context…")
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(
-                        Box::new(EditKubeconfig {
-                            path: path.clone(),
-                            context: Some(context.clone()),
-                        }),
-                        cx,
-                    )
-                })
-        });
-
-    card(&colors)
-        .flex_1()
-        .min_w_0()
-        .child(card_title("Connection".into(), &colors))
+        // Connected: Disconnect and "Switch to cluster". Otherwise one primary that connects
+        // and switches (switching connects).
+        .when(connected, |this| {
+            this.child(
+                Button::new("disconnect")
+                    .label("Disconnect")
+                    .on_click(move |_, _, cx| {
+                        ConnectionManager::global(cx)
+                            .update(cx, |m, cx| m.disconnect(&id_connect, cx))
+                    }),
+            )
+        })
         .child(
-            v_flex()
-                .gap(u(5.0))
-                .text_size(u(12.0))
-                .children(rows.into_iter().map(|(label, value)| {
-                    h_flex()
-                        .gap(u(8.0))
-                        .child(
-                            div()
-                                .w(u(104.0))
-                                .flex_none()
-                                .text_color(colors.text_dim)
-                                .child(label),
-                        )
-                        .child(div().flex_1().min_w_0().child(value))
-                })),
+            Button::new("switch-to")
+                .primary()
+                .label(if connected {
+                    "Switch to cluster"
+                } else if busy {
+                    "Connecting…"
+                } else {
+                    "Connect & switch"
+                })
+                .disabled(busy)
+                .on_click(move |_, window, cx| switch_to(&id_switch, window, cx)),
         )
-        .children(error.map(|(message, detail)| {
-            v_flex()
-                .mt(u(10.0))
-                .p(u(8.0))
-                .gap(u(4.0))
-                .rounded(u(6.0))
-                .bg(colors.error_row_background)
-                .text_size(u(12.0))
-                .text_color(colors.red)
-                .child(message)
-                .children(detail.map(|detail| {
-                    div()
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.0))
-                        .text_color(colors.text_muted)
-                        .child(detail)
-                }))
-        }))
-        .child(buttons)
-        .into_any_element()
 }
 
 /// A keyboard move in the context table.
@@ -1095,59 +1342,6 @@ fn expiry_label(at: jiff::Timestamp) -> String {
     }
 }
 
-fn col(weight: f32) -> gpui::Div {
-    let mut col = div().min_w_0().overflow_hidden().pr(u(10.0));
-    let style = col.style();
-    style.flex_grow = Some(weight);
-    style.flex_shrink = Some(1.0);
-    style.flex_basis = Some(relative(0.).into());
-    col
-}
-
-fn table_row(_colors: &Colors) -> gpui::Div {
-    h_flex().px(u(12.0)).whitespace_nowrap()
-}
-
-fn card(colors: &Colors) -> gpui::Div {
-    v_flex()
-        .bg(colors.panel)
-        .border_1()
-        .border_color(colors.border)
-        .rounded(u(8.0))
-        .px(u(16.0))
-        .py(u(14.0))
-}
-
-fn card_title(title: String, colors: &Colors) -> impl IntoElement {
-    div()
-        .mb(u(8.0))
-        .text_size(u(11.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text_dim)
-        .child(title.to_uppercase())
-}
-
-fn option_row(title: &'static str, sub: &'static str, colors: &Colors) -> gpui::Div {
-    h_flex()
-        .gap(u(12.0))
-        .py(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_size(u(12.5)).child(title))
-                .child(
-                    div()
-                        .text_size(u(11.5))
-                        .text_color(colors.text_dim)
-                        .child(sub),
-                ),
-        )
-}
-
-/// What a source row's button does.
 #[derive(Clone)]
 enum RowAction {
     /// Stop loading a user-added file or folder.
@@ -1176,6 +1370,12 @@ struct SourceRow {
 }
 
 impl SourceRow {
+    /// A file Kubyl watches with nothing to report: the status slot stays empty and the section
+    /// says "watched" once.
+    fn watched(&self) -> bool {
+        self.errors.is_empty() && !self.oidc && !matches!(self.action, RowAction::DeletePasted(_))
+    }
+
     /// The row shows the context defined in `file` of `source`.
     fn contains(&self, source: &Path, file: &Path) -> bool {
         self.source == source && self.file.as_deref().is_none_or(|f| f == file)
@@ -1215,9 +1415,9 @@ fn source_rows(sources: &[Source]) -> Vec<SourceRow> {
             label: spec.label(),
             sub: match spec.kind {
                 SourceKind::Env => format!("merged · {} files · {contexts}", spec.files.len()),
-                _ if spec.is_dir => format!("{} files · {contexts} · watched", source.files.len()),
+                _ if spec.is_dir => format!("{} files · {contexts}", source.files.len()),
                 _ if source.has_oidc() => format!("{contexts} · OIDC"),
-                _ => format!("{contexts} · watched for changes"),
+                _ => contexts,
             },
             icon: match spec.kind {
                 SourceKind::Env => IconName::Zap,
@@ -1241,13 +1441,7 @@ fn source_rows(sources: &[Source]) -> Vec<SourceRow> {
     }
     rows
 }
-
-fn source_row(
-    ix: usize,
-    row: &SourceRow,
-    selected: bool,
-    colors: &Colors,
-) -> gpui::Stateful<gpui::Div> {
+fn source_row(ix: usize, row: &SourceRow, colors: &Colors) -> gpui::Stateful<gpui::Div> {
     let hover = colors.hover;
     let (button_icon, tooltip): (IconName, SharedString) = match &row.action {
         RowAction::Remove(_) => (IconName::X, "Remove from Kubyl (the file stays)".into()),
@@ -1255,49 +1449,59 @@ fn source_row(
         RowAction::StopEnv => (IconName::X, "Stop loading $KUBECONFIG".into()),
         RowAction::DeletePasted(_) => (IconName::Trash, "Delete this pasted kubeconfig…".into()),
     };
+    let status: Option<(&'static str, Tone)> = if !row.errors.is_empty() {
+        Some(("Error", Tone::Bad))
+    } else if row.oidc {
+        Some(("OIDC", Tone::Warning))
+    } else if matches!(row.action, RowAction::DeletePasted(_)) {
+        Some(("Pasted", Tone::Muted))
+    } else {
+        // Watched: said once in the section's header.
+        None
+    };
     let action = row.action.clone();
     let label = row.label.clone();
     h_flex()
         .id(("source", ix))
+        .relative()
         .items_start()
-        .gap(u(10.0))
-        .px(u(12.0))
+        .gap(u(12.0))
+        .px(u(14.0))
         .py(u(10.0))
-        .rounded(u(6.0))
         .cursor_pointer()
-        .when(selected, |this| {
-            this.bg(colors.selection)
-                .border_1()
-                .border_color(colors.accent)
-        })
-        .when(!selected, |this| this.hover(move |s| s.bg(hover)))
+        .text_size(u(12.5))
+        .hover(move |s| s.bg(hover))
         .child(
             div()
                 .pt(u(1.0))
-                .child(Icon::new(row.icon).size(15.0).color(if selected {
-                    colors.accent
-                } else {
-                    colors.text_dim
-                })),
+                .child(Icon::new(row.icon).size(13.0).color(colors.text_faint)),
         )
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
+                .gap(u(2.0))
                 .child(
-                    div()
-                        .truncate()
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .text_color(colors.text)
-                        .child(row.label.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(u(11.5))
-                        .text_color(colors.text_dim)
-                        .child(row.sub.clone()),
+                    h_flex()
+                        .gap(u(12.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink(1.0)
+                                .min_w(u(60.0))
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                .text_color(colors.text)
+                                .child(row.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.text_faint)
+                                .child(row.sub.clone()),
+                        ),
                 )
                 .children(row.errors.first().map(|err| {
                     div()
@@ -1314,43 +1518,42 @@ fn source_row(
                         ))
                 })),
         )
-        .when(!row.errors.is_empty(), |this| {
-            this.child(
-                div().pt(u(2.0)).child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(13.0)
-                        .color(colors.red),
-                ),
-            )
-        })
-        .when(row.errors.is_empty() && row.oidc, |this| {
-            this.child(
-                div()
-                    .pt(u(2.0))
-                    .child(Icon::new(IconName::Key).size(13.0).color(colors.yellow)),
-            )
-        })
-        .children(row.edit.clone().map(|path| {
+        // Fixed trailing slots: the status and both buttons line up from row to row.
+        .child(
             div()
-                .id(("source-edit-tip", ix))
-                .tooltip(|window, cx| {
-                    gpui_component::tooltip::Tooltip::new("Edit this kubeconfig").build(window, cx)
-                })
-                .child(
-                    IconButton::new(("source-edit", ix), IconName::SlidersVertical)
-                        .icon_size(12.0)
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.dispatch_action(
-                                Box::new(EditKubeconfig {
-                                    path: path.clone(),
-                                    context: None,
+                .flex_none()
+                .w(u(76.0))
+                .pt(u(1.0))
+                .text_size(u(12.0))
+                .children(status.map(|(status, tone)| StatusPill::new(status, tone))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(u(24.0))
+                .children(row.edit.clone().map(|path| {
+                    div()
+                        .id(("source-edit-tip", ix))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new("Edit this kubeconfig")
+                                .build(window, cx)
+                        })
+                        .child(
+                            IconButton::new(("source-edit", ix), IconName::SlidersVertical)
+                                .icon_size(12.0)
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.dispatch_action(
+                                        Box::new(EditKubeconfig {
+                                            path: path.clone(),
+                                            context: None,
+                                        }),
+                                        cx,
+                                    );
                                 }),
-                                cx,
-                            );
-                        }),
-                )
-        }))
+                        )
+                })),
+        )
         .child(
             div()
                 .id(("source-action-tip", ix))
@@ -1478,7 +1681,8 @@ fn delete_pasted_body(path: PathBuf, label: &str, colors: &Colors) -> impl IntoE
         )
 }
 
-fn drop_zone(colors: &Colors, cx: &mut Context<ClustersView>) -> impl IntoElement {
+/// The last row of the sources list: drop files here, or browse, or paste.
+fn drop_zone(colors: &Colors, cx: &mut Context<ClustersView>) -> gpui::Stateful<gpui::Div> {
     let accent = colors.accent;
     let link = |id: &'static str, label: &'static str, on_click: fn(&mut Window, &mut App)| {
         div()
@@ -1489,39 +1693,24 @@ fn drop_zone(colors: &Colors, cx: &mut Context<ClustersView>) -> impl IntoElemen
             .on_click(move |_, window, cx| on_click(window, cx))
             .child(label)
     };
-    v_flex()
+    h_flex()
         .id("drop-zone")
-        .mt(u(10.0))
-        .items_center()
-        .gap(u(2.0))
+        .gap(u(8.0))
         .px(u(14.0))
-        .py(u(18.0))
-        .rounded(u(8.0))
-        .border_1()
-        .border_dashed()
-        .border_color(colors.border)
-        .text_size(u(12.5))
-        .line_height(u(19.0))
-        .text_color(colors.text_dim)
-        .drag_over::<ExternalPaths>(move |style, _, _, _| {
-            style.border_color(accent).bg(accent.opacity(0.08))
-        })
+        .py(u(10.0))
+        .text_size(u(12.0))
+        .text_color(colors.text_faint)
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(accent.opacity(0.08)))
         .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
             super::add_paths(paths.paths().to_vec(), cx);
         }))
-        .child(Icon::new(IconName::Upload).size(18.0))
-        .child("Drop kubeconfig files here")
-        .child(
-            h_flex()
-                .gap(u(4.0))
-                .text_size(u(12.0))
-                .child("or")
-                .child(link("browse", "browse", |_, cx| browse_kubeconfigs(cx)))
-                .child("·")
-                .child(link("paste", "paste YAML", |window, cx| {
-                    window.dispatch_action(Box::new(PasteKubeconfig), cx)
-                })),
-        )
+        .child(Icon::new(IconName::Upload).size(13.0))
+        .child("Drop kubeconfig files here, or")
+        .child(link("browse", "browse", |_, cx| browse_kubeconfigs(cx)))
+        .child("·")
+        .child(link("paste", "paste YAML", |window, cx| {
+            window.dispatch_action(Box::new(PasteKubeconfig), cx)
+        }))
 }
 
 impl Focusable for ClustersView {
@@ -1532,11 +1721,11 @@ impl Focusable for ClustersView {
 
 impl TabView for ClustersView {
     fn tab_title(&self, _: &App) -> SharedString {
-        "Clusters & kubeconfigs".into()
+        "Clusters".into()
     }
 
     fn tab_icon(&self, _: &App) -> Option<SharedString> {
-        Some(IconName::Settings.path())
+        Some(IconName::Server.path())
     }
 
     fn view_request(&self, _: &App) -> Option<ViewRequest> {
@@ -1545,23 +1734,77 @@ impl TabView for ClustersView {
 }
 
 impl Render for ClustersView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let accent = colors.accent;
-        h_flex()
+        let measured = self.width.clone();
+        let view_bar = self.render_view_bar(window, cx);
+        let cards = self.render_cards(cx);
+        let sources = self.render_sources(cx);
+        let loading = self.render_loading(cx);
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            // The width picks the number of card columns of the next frame.
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let width = f32::from(bounds.size.width);
+                        if (measured.get() - width).abs() > 0.5 {
+                            measured.set(width);
+                            window.refresh();
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                v_flex()
+                    .id("contexts")
+                    .track_scroll(&self.scroll)
+                    .size_full()
+                    .overflow_y_scroll()
+                    .px(u(16.0))
+                    .pt(u(10.0))
+                    .pb(u(16.0))
+                    .gap(u(12.0))
+                    .child(cards)
+                    .child(sources)
+                    .child(loading)
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(u(4.0))
+                            .text_size(u(11.5))
+                            .line_height(u(17.0))
+                            .text_color(colors.text_faint)
+                            .child(
+                                "Only the kubeconfig editor writes files: Kubyl's own freely, \
+                                 others after you turn on editing for them. Removing a source \
+                                 only stops loading it. Contexts from every source are merged; \
+                                 name collisions get the file name as suffix.",
+                            ),
+                    ),
+            )
+            .vertical_scrollbar(&self.scroll);
+        v_flex()
             .id("clusters-view")
             .key_context("ClustersView")
             .size_full()
-            .items_start()
             .bg(colors.background)
             .text_color(colors.text)
+            .font_family(fonts::UI)
+            .text_size(u(sizes::UI_FONT))
             // Kubeconfigs can be dropped anywhere on the view, not only on the drop zone.
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(accent.opacity(0.04)))
             .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
                 super::add_paths(paths.paths().to_vec(), cx);
             }))
-            .child(self.render_sources(cx))
-            .child(self.render_contexts(cx))
-            .child(div().w(px(0.)))
+            .child(view_bar)
+            .child(main)
     }
 }

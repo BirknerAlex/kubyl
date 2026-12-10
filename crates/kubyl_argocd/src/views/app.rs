@@ -15,12 +15,11 @@ use gpui::{
     IntoElement, KeyBinding, Render, ScrollStrategy, SharedString, Subscription, Task,
     UniformListScrollHandle, Window, actions, div, prelude::*, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
-    ActionRegistry, ClusterId, ColumnDef, ColumnWidth, Gvr, ResourceRef, TabView, ViewKind,
+    ActionRegistry, ClusterId, ColumnDef, ColumnWidth, Gvr, ResourceRef, TabView, Tone, ViewKind,
     ViewRegistry, ViewRequest, spawn_kube,
 };
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
@@ -28,8 +27,9 @@ use kubyl_resources::{
     ResourceSelection, ResourceStores, Selected, StoreHandle, StoreKey, object_key,
 };
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Icon, IconButton, IconName, KeyHints, ProdBadge, fonts, h_flex,
-    sizes, u, v_flex,
+    ActiveColors, Button, Chip, EmptyState, FilterChip, Icon, IconButton, IconName, KeyHints,
+    KvList, LiveIndicator, ProdBadge, Section, Segment, Segmented, StatusPill, Toggle, card, fonts,
+    h_flex, kv_link, kv_mono, kv_text, sizes, u, v_flex,
 };
 use kubyl_yaml::diff::LineDiff;
 use serde_json::Value;
@@ -48,7 +48,7 @@ use crate::widgets;
 
 /// `ViewKind::Custom` of an application's tab.
 pub const VIEW_KIND: &str = "argocd_app";
-const ROW_HEIGHT: f32 = 30.0;
+const ROW_HEIGHT: f32 = sizes::TABLE_ROW;
 /// How often API-mode data is fetched again while shown.
 const API_REFRESH: Duration = Duration::from_secs(10);
 
@@ -818,9 +818,10 @@ impl AppView {
             if policy.self_heal() {
                 label.push_str(" · self-heal");
             }
+            // A good state stays quiet: only the icon is green.
             h_flex()
                 .gap(u(4.0))
-                .text_color(colors.green)
+                .text_color(colors.text_muted)
                 .child(
                     Icon::new(IconName::RefreshCw)
                         .size(12.0)
@@ -837,35 +838,29 @@ impl AppView {
         let weak = cx.entity().downgrade();
         let refresh_menu = {
             let weak = weak.clone();
-            MenuButton::new("argo-app-refresh")
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(5.0))
-                        .text_size(u(12.5))
-                        .child(Icon::new(IconName::RefreshCw).size(12.0))
-                        .child("Refresh")
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |menu, _, _| {
-                    let normal = weak.clone();
-                    let hard = weak.clone();
-                    menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
-                        normal
-                            .update(cx, |this, cx| this.run(Op::Refresh { hard: false }, cx))
-                            .ok();
-                    }))
-                    .item(
-                        PopupMenuItem::new("Hard refresh (regenerate manifests)").on_click(
-                            move |_, _, cx| {
-                                hard.update(cx, |this, cx| {
-                                    this.run(Op::Refresh { hard: true }, cx)
-                                })
+            kubyl_ui::dropdown_button(
+                "argo-app-refresh",
+                "Refresh",
+                Some(IconName::RefreshCw),
+                &colors,
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let normal = weak.clone();
+                let hard = weak.clone();
+                menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
+                    normal
+                        .update(cx, |this, cx| this.run(Op::Refresh { hard: false }, cx))
+                        .ok();
+                }))
+                .item(
+                    PopupMenuItem::new("Hard refresh (regenerate manifests)").on_click(
+                        move |_, _, cx| {
+                            hard.update(cx, |this, cx| this.run(Op::Refresh { hard: true }, cx))
                                 .ok();
-                            },
-                        ),
-                    )
-                })
+                        },
+                    ),
+                )
+            })
         };
         let target = self.target.clone();
         let sync = Button::new("argo-app-sync")
@@ -879,7 +874,6 @@ impl AppView {
         let ask = Button::new("argo-app-ask")
             .ghost()
             .icon(IconName::Zap)
-            .label("Ask agent")
             .on_click(move |_, window, cx| {
                 window.dispatch_action(
                     Box::new(kubyl_core::actions::AskAgent {
@@ -891,20 +885,28 @@ impl AppView {
                     cx,
                 )
             });
+        let ask = div()
+            .id("argo-app-ask-tip")
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Ask agent").build(window, cx)
+            })
+            .child(ask);
         let ui_cluster = self.cluster().clone();
         let argo_ui = Button::new("argo-app-ui")
             .ghost()
             .icon(IconName::Globe)
-            .label("Argo CD UI")
             .on_click(move |_, window, cx| actions::open_argo_ui(&ui_cluster, window, cx));
+        let argo_ui = div()
+            .id("argo-app-ui-tip")
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Open Argo CD UI").build(window, cx)
+            })
+            .child(argo_ui);
         let more = {
             let target = self.target.clone();
             let running = app.operation_in_progress();
             let auto_on = policy.auto_sync();
-            MenuButton::new("argo-app-more")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::Ellipsis).size(14.0))
+            kubyl_ui::dropdown_icon_button("argo-app-more", IconName::Ellipsis, &colors)
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     if writable {
@@ -919,7 +921,7 @@ impl AppView {
                                 }),
                             )
                             .item(
-                                PopupMenuItem::new("Terminate Operation")
+                                PopupMenuItem::new("Terminate operation")
                                     .disabled(!running)
                                     .on_click(move |_, window, cx| {
                                         dialogs::run_confirmed(
@@ -966,66 +968,153 @@ impl AppView {
                             )
                         }),
                     )
-                    .item(PopupMenuItem::new("Copy Name").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new("Copy name").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()));
                     }))
                 })
         };
-        let tile = div()
-            .flex_none()
-            .size(u(30.0))
-            .rounded(u(7.0))
-            .bg(colors.orange.opacity(0.13))
-            .border_1()
-            .border_color(colors.orange.opacity(0.33))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(Icon::new(IconName::Layers).size(16.0).color(colors.orange));
-        h_flex()
-            .flex_none()
-            .gap(u(10.0))
-            .px(u(16.0))
-            .pt(u(12.0))
-            .pb(u(10.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(tile)
+        let history_button = Button::new("argo-app-history")
+            .icon(IconName::History)
+            .label("History")
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::History, cx)));
+        let revision = app.synced_revisions().into_iter().next();
+        let source = app.spec.all_sources().into_iter().next();
+        let last = app.last_result();
+        let stat = |label: &'static str, value: AnyElement| {
+            // Stats give way (and clip) before the actions on the right do.
+            v_flex()
+                .flex_shrink(1.0)
+                .min_w(u(40.0))
+                .overflow_hidden()
+                .gap(u(2.0))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(u(11.5))
+                        .text_color(colors.text_faint)
+                        .child(label),
+                )
+                .child(
+                    h_flex()
+                        .h(u(18.0))
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_size(u(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        };
+        let sync_status = app.sync();
+        let sync_value = match app.activity() {
+            Some(activity) => kubyl_ui::Pill::new(activity.label(), kubyl_core::Tone::Warning)
+                .icon(IconName::RefreshCw)
+                .into_any_element(),
+            None => {
+                let color = widgets::sync_color(sync_status, &colors);
+                let count = app.out_of_sync().len();
+                h_flex()
+                    .gap(u(6.0))
+                    .text_color(color)
+                    .child(Icon::new(IconName::Diff).size(13.0).color(color))
+                    .child(if count > 0 {
+                        format!("{} · {count}", sync_status.label())
+                    } else {
+                        sync_status.label().to_string()
+                    })
+                    .into_any_element()
+            }
+        };
+        let health = app.health();
+        let health_color = widgets::health_color(health, &colors);
+        let health_value = h_flex()
+            .gap(u(6.0))
+            .text_color(health_color)
+            .child(kubyl_ui::StatusDot::new(health_color))
+            .child(health.label())
+            .into_any_element();
+        let revision_value = h_flex()
+            .min_w_0()
+            .gap(u(6.0))
+            .font_weight(FontWeight::MEDIUM)
             .child(
-                v_flex()
-                    .min_w_0()
-                    .gap(u(3.0))
+                div()
+                    .flex_none()
+                    .font_family(fonts::MONO)
+                    .text_size(u(12.5))
                     .child(
-                        h_flex()
-                            .gap(u(8.0))
-                            .child(
-                                div()
-                                    .font_family(fonts::MONO)
-                                    .text_size(u(15.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(app.name().to_string()),
-                            )
-                            .child(Chip::new(app.spec.project.clone()))
-                            .child(
-                                div()
-                                    .text_size(u(12.0))
-                                    .text_color(colors.text_dim)
-                                    .child(format!("{} namespace", app.namespace())),
-                            )
-                            .when(production, |this| this.child(ProdBadge)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(u(12.0))
-                            .text_size(u(12.0))
-                            .child(widgets::sync_pill(app.sync(), &colors))
-                            .child(widgets::health_pill(app.health(), &colors))
-                            .child(auto)
-                            .when_some(app.activity(), |this, activity| {
-                                this.child(widgets::activity_chip(&activity, &colors))
-                            }),
+                        revision
+                            .as_deref()
+                            .map(short_revision)
+                            .unwrap_or_else(|| "—".to_string()),
                     ),
             )
+            .when_some(source, |this, source| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(u(12.0))
+                        .text_color(colors.text_faint)
+                        .child(format!("{} @ {}", source.repo_short(), source.target())),
+                )
+            })
+            .into_any_element();
+        let last_value = match last {
+            Some((phase, at)) => h_flex()
+                .gap(u(5.0))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors.text_muted)
+                .child(widgets::result_icon(phase, &colors).size(13.0))
+                .child(format!("{} ago", widgets::age_of(at)))
+                .into_any_element(),
+            None => div()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors.text_faint)
+                .child("never")
+                .into_any_element(),
+        };
+        let app_bar = h_flex()
+            .flex_none()
+            .mx(u(18.0))
+            .mb(u(12.0))
+            .px(u(14.0))
+            .py(u(10.0))
+            .gap(u(18.0))
+            .rounded(u(sizes::RADIUS_PANEL))
+            .bg(colors.panel)
+            .border_1()
+            .border_color(colors.border_variant)
+            .overflow_hidden()
+            .child(stat("Health", health_value).flex_none())
+            .child(stat("Sync", sync_value).flex_none())
+            .child(
+                stat("Revision", revision_value)
+                    .flex_shrink(1.0)
+                    .min_w(u(90.0)),
+            )
+            .child(stat(
+                "Project",
+                div()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(colors.text_muted)
+                    .child(app.spec.project.clone())
+                    .into_any_element(),
+            ))
+            .child(stat(
+                "Policy",
+                div()
+                    .font_weight(FontWeight::NORMAL)
+                    .child(auto)
+                    .into_any_element(),
+            ))
+            .child(stat("Last sync", last_value).flex_none())
+            .child(div().flex_1())
+            .child(history_button)
+            .when(writable, |this| this.child(refresh_menu).child(sync));
+        let view_bar = kubyl_ui::view_bar()
+            .child(self.render_subtabs(cx))
+            .when(production, |this| this.child(ProdBadge))
             .child(div().flex_1())
             .child(super::mode_button(
                 "argo-app-mode",
@@ -1033,15 +1122,17 @@ impl AppView {
                 &api_state,
                 cx,
             ))
-            .when(writable, |this| this.child(refresh_menu).child(sync))
             .child(ask)
             .child(argo_ui)
-            .child(more)
+            .child(more);
+        v_flex()
+            .flex_none()
+            .child(view_bar)
+            .child(app_bar)
             .into_any_element()
     }
 
     fn render_subtabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.colors().clone();
         let app = self.app.clone();
         let count = |tab: Tab| -> Option<String> {
             let app = app.as_ref()?;
@@ -1057,28 +1148,16 @@ impl AppView {
                 _ => None,
             }
         };
-        h_flex()
-            .flex_none()
-            .h(u(36.0))
-            .px(u(12.0))
-            .gap(u(2.0))
-            .items_stretch()
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .children(Tab::ALL.into_iter().map(|tab| {
-                let active = self.tab == tab;
-                h_flex()
-                    .id(SharedString::from(format!("argo-tab-{}", tab.label())))
-                    .px(u(10.0))
-                    .gap(u(6.0))
-                    .cursor_pointer()
-                    .text_color(if active { colors.text } else { colors.text_dim })
-                    .when(active, |this| this.border_b_2().border_color(colors.accent))
-                    .hover(|s| s.text_color(colors.text))
-                    .child(tab.label())
-                    .when_some(count(tab), |this, count| this.child(Chip::new(count)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
-            }))
+        Segmented::new().children(Tab::ALL.into_iter().map(|tab| {
+            let active = self.tab == tab;
+            Segment::new(
+                SharedString::from(format!("argo-tab-{}", tab.label())),
+                tab.label(),
+            )
+            .selected(active)
+            .when_some(count(tab), |this, count| this.count(count))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+        }))
     }
 
     fn render_summary_column(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1088,16 +1167,21 @@ impl AppView {
         };
         let writable = self.writable(cx);
         let policy = app.policy();
-        let mut column = v_flex().min_w_0();
+        let mut column = v_flex()
+            .min_w_0()
+            .px(u(12.0))
+            .pt(u(10.0))
+            .pb(u(4.0))
+            .gap(u(14.0));
 
         // Sources.
-        let mut sources = widgets::section(
+        let mut sources = Section::new(
+            "argo-sources",
             if app.spec.is_multi_source() {
                 "Sources"
             } else {
                 "Source"
             },
-            &colors,
         );
         let synced = app.synced_revisions();
         for (index, source) in app.spec.all_sources().into_iter().enumerate() {
@@ -1121,8 +1205,10 @@ impl AppView {
                             .text_size(u(12.0))
                             .child(match repo_link {
                                 Some(url) => {
-                                    widgets::url_link(("argo-src", index), repo, url, &colors)
-                                        .into_any_element()
+                                    kv_link(("argo-src", index), repo, &colors, move |_, _, cx| {
+                                        cx.open_url(&url)
+                                    })
+                                    .into_any_element()
                                 }
                                 None => div().truncate().child(repo).into_any_element(),
                             })
@@ -1143,11 +1229,11 @@ impl AppView {
                                         .text_color(colors.text_dim)
                                         .child("synced")
                                         .child(match link {
-                                            Some(url) => widgets::url_link(
+                                            Some(url) => kv_link(
                                                 ("argo-rev", index),
                                                 short,
-                                                url,
                                                 &colors,
+                                                move |_, _, cx| cx.open_url(&url),
                                             )
                                             .into_any_element(),
                                             None => widgets::mono(short),
@@ -1167,7 +1253,7 @@ impl AppView {
         let dest = match dest_cluster {
             Some(cluster) => {
                 let ns = destination.namespace.clone();
-                widgets::link(
+                kv_link(
                     "argo-app-dest",
                     dest_label,
                     &colors,
@@ -1175,21 +1261,25 @@ impl AppView {
                 )
                 .into_any_element()
             }
-            None => widgets::kv_text(dest_label),
+            None => kv_text("destination", dest_label),
         };
-        let mut facts = vec![("Destination", dest)];
-        if let Some(kind) = app
-            .status
-            .source_type
-            .clone()
-            .or_else(|| app.status.source_types.first().cloned())
-        {
-            facts.push(("Type", widgets::kv_text(kind)));
-        }
-        if let Some(set) = app.application_set() {
-            facts.push(("From", widgets::kv_text(format!("ApplicationSet {set}"))));
-        }
-        sources = sources.child(widgets::kv(facts, &colors));
+        let facts = KvList::new()
+            .label_width(78.0)
+            .row("Destination", dest)
+            .row_opt(
+                "Type",
+                app.status
+                    .source_type
+                    .clone()
+                    .or_else(|| app.status.source_types.first().cloned())
+                    .map(|kind| kv_text("type", kind)),
+            )
+            .row_opt(
+                "From",
+                app.application_set()
+                    .map(|set| kv_text("from", format!("ApplicationSet {set}"))),
+            );
+        sources = sources.child(facts);
         column = column.child(sources);
 
         // Sync policy.
@@ -1201,45 +1291,55 @@ impl AppView {
                           change: fn(bool) -> PolicyChange| {
             let weak = weak.clone();
             h_flex()
-                .gap(u(8.0))
+                .min_h(u(30.0))
+                .px(u(11.0))
+                .gap(u(10.0))
                 .text_size(u(12.0))
-                .py(u(2.0))
-                .child(div().flex_1().text_color(colors.text_muted).child(label))
-                .child(widgets::toggle(
-                    id,
-                    on,
-                    enabled,
-                    &colors,
-                    move |_, window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.run_confirmed(Op::Policy(change(!on)), window, cx)
-                        })
-                        .ok();
-                    },
-                ))
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .child(div().flex_1().text_color(colors.text_faint).child(label))
+                .child(
+                    div()
+                        .text_color(colors.text_muted)
+                        .child(if on { "on" } else { "off" }),
+                )
+                .child(
+                    Toggle::new(id, on)
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.run_confirmed(Op::Policy(change(!on)), window, cx)
+                            })
+                            .ok();
+                        }),
+                )
         };
-        let mut policy_section = widgets::section("Sync policy", &colors)
-            .child(toggle_row(
-                "argo-auto",
-                "Auto-sync",
-                policy.auto_sync(),
-                writable,
-                PolicyChange::AutoSync,
-            ))
-            .child(toggle_row(
-                "argo-prune",
-                "Prune",
-                policy.prune(),
-                writable && policy.auto_sync(),
-                PolicyChange::Prune,
-            ))
-            .child(toggle_row(
-                "argo-heal",
-                "Self-heal",
-                policy.self_heal(),
-                writable && policy.auto_sync(),
-                PolicyChange::SelfHeal,
-            ));
+        let mut policy_section = Section::new("argo-policy", "Sync policy").child(
+            card(&colors)
+                .child(toggle_row(
+                    "argo-auto",
+                    "Auto-sync",
+                    policy.auto_sync(),
+                    writable,
+                    PolicyChange::AutoSync,
+                ))
+                .child(toggle_row(
+                    "argo-prune",
+                    "Prune",
+                    policy.prune(),
+                    writable && policy.auto_sync(),
+                    PolicyChange::Prune,
+                ))
+                .child(toggle_row(
+                    "argo-heal",
+                    "Self-heal",
+                    policy.self_heal(),
+                    writable && policy.auto_sync(),
+                    PolicyChange::SelfHeal,
+                ))
+                // The last row's border would double the card's.
+                .child(div().mt(u(-1.0))),
+        );
         let mut options: Vec<String> = policy.sync_options.clone();
         if let Some(retry) = policy.retry_label() {
             options.push(retry);
@@ -1256,7 +1356,7 @@ impl AppView {
 
         // Conditions.
         if !app.status.conditions.is_empty() {
-            let mut conditions = widgets::section("Conditions", &colors);
+            let mut conditions = Section::new("argo-conditions", "Conditions");
             for condition in &app.status.conditions {
                 let (icon, color) = if condition.is_error() {
                     (IconName::CircleX, colors.red)
@@ -1291,7 +1391,7 @@ impl AppView {
         // Operation.
         column = column.child(self.render_operation(&app, compact, cx));
         if !compact && !app.status.summary.images.is_empty() {
-            column = column.child(widgets::section("Images", &colors).children(
+            column = column.child(Section::new("argo-images", "Images").children(
                 app.status.summary.images.iter().map(|image| {
                     div()
                         .truncate()
@@ -1303,18 +1403,19 @@ impl AppView {
         }
         if !compact && !app.status.summary.external_urls.is_empty() {
             column = column.child(
-                widgets::section("External URLs", &colors).children(
+                Section::new("argo-urls", "External URLs").children(
                     app.status
                         .summary
                         .external_urls
                         .iter()
                         .enumerate()
                         .map(|(i, url)| {
-                            widgets::url_link(
+                            let open = url.clone();
+                            kv_link(
                                 ("argo-ext-url", i),
                                 url.clone(),
-                                url.clone(),
                                 &colors,
+                                move |_, _, cx| cx.open_url(&open),
                             )
                         }),
                 ),
@@ -1336,7 +1437,7 @@ impl AppView {
         } else {
             "Last operation"
         };
-        let mut section = widgets::section(title, &colors);
+        let mut section = Section::new("argo-operation", title);
         let Some(state) = app.operation_state().cloned() else {
             let text = if app.operation.is_some() {
                 "Sync requested; waiting for the controller."
@@ -1347,7 +1448,7 @@ impl AppView {
                 .child(
                     div()
                         .text_size(u(12.0))
-                        .text_color(colors.text_dim)
+                        .text_color(colors.text_faint)
                         .child(text),
                 )
                 .into_any_element();
@@ -1521,31 +1622,15 @@ impl AppView {
                        on: bool,
                        mode: TreeMode,
                        cx: &mut Context<Self>| {
-            h_flex()
-                .id(id)
-                .h(u(22.0))
-                .px(u(8.0))
-                .gap(u(5.0))
-                .text_size(u(12.0))
-                .cursor_pointer()
-                .when(on, |this| {
-                    this.bg(colors.chip_selected_background)
-                        .text_color(colors.chip_selected_text)
-                })
-                .when(!on, |this| this.text_color(colors.text_dim))
-                .child(Icon::new(icon).size(12.0))
-                .child(label)
+            Segment::new(id, label)
+                .icon(icon)
+                .selected(on)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tree_mode = mode;
                     this.rebuild_rows(cx);
                 }))
         };
-        let modes = h_flex()
-            .flex_none()
-            .rounded(u(5.0))
-            .border_1()
-            .border_color(colors.border)
-            .overflow_hidden()
+        let modes = Segmented::new()
             .child(segment(
                 "argo-tree-mode",
                 IconName::ListTree,
@@ -1570,98 +1655,83 @@ impl AppView {
         let unhealthy = self.nodes.iter().filter(|n| n.unhealthy()).count();
         let total = self.nodes.len().saturating_sub(1);
         let show_chip = |id: &'static str,
-                         label: String,
+                         label: &'static str,
+                         count: usize,
                          dot: Option<gpui::Hsla>,
                          show: Show,
                          cx: &mut Context<Self>| {
-            let mut chip = Chip::new(label).selected(self.show == show);
-            if let Some(dot) = dot {
-                chip = chip.dot(dot);
+            // Zero-count chips hide unless selected; "All" always shows.
+            if count == 0 && self.show != show && show != Show::All {
+                return None;
             }
-            div()
-                .id(id)
-                .cursor_pointer()
+            let alert = dot.filter(|_| count > 0);
+            let chip = FilterChip::new(id, label)
+                .count(count)
+                .when_some(alert, |this, color| this.dot(color))
+                .alert(alert)
+                .selected(self.show == show)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.show = show;
                     this.rebuild_rows(cx);
-                }))
-                .child(chip)
+                }));
+            Some(chip)
         };
         let filter_focused = self
             .tree_filter
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let note = if api {
-            "full tree from the Argo CD API".to_string()
+        let source = if api {
+            div()
+                .flex_none()
+                .text_size(u(11.5))
+                .text_color(colors.text_dim)
+                .whitespace_nowrap()
+                .child("Full tree from the Argo CD API")
+                .into_any_element()
         } else {
-            "children from Kubyl's watches".to_string()
+            LiveIndicator::new(true)
+                .detail("children from Kubyl's watches")
+                .into_any_element()
         };
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(38.0))
-            .px(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
+        let toolbar = kubyl_ui::view_bar()
             .child(modes)
-            .child(show_chip(
+            .child(kubyl_ui::vsep(&colors))
+            .children(show_chip(
                 "argo-show-all",
-                format!("All {total}"),
+                "All",
+                total,
                 None,
                 Show::All,
                 cx,
             ))
-            .child(show_chip(
+            .children(show_chip(
                 "argo-show-oos",
-                format!("Out of sync {out_of_sync}"),
+                "Out of sync",
+                out_of_sync,
                 Some(colors.yellow),
                 Show::OutOfSync,
                 cx,
             ))
-            .child(show_chip(
+            .children(show_chip(
                 "argo-show-bad",
-                format!("Unhealthy {unhealthy}"),
+                "Unhealthy",
+                unhealthy,
                 Some(colors.red),
                 Show::Unhealthy,
                 cx,
             ))
-            .child(div().flex_1())
+            .child(kubyl_ui::vsep(&colors))
             .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
-                    .whitespace_nowrap()
-                    .when(!api, |this| this.child(Chip::new("live")))
-                    .child(note),
+                kubyl_ui::filter_field(filter_focused, &colors).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(colors.text)
+                        .child(Input::new(&self.tree_filter).appearance(false)),
+                ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(u(160.0))
-                    .h(u(24.0))
-                    .px(u(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(u(6.0))
-                    .rounded(u(5.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(if filter_focused {
-                        colors.accent
-                    } else {
-                        colors.border
-                    })
-                    .text_size(u(12.0))
-                    .child(Icon::new(IconName::Funnel).size(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.tree_filter).appearance(false)),
-                    ),
-            );
+            .child(div().flex_none().child(source));
         let columns = Self::tree_columns();
         let body = if self.rows.is_empty() {
             let message = if self.app.is_none() {
@@ -1671,7 +1741,7 @@ impl AppView {
             } else {
                 "No resources match.".to_string()
             };
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "argo-tree-rows",
@@ -1747,6 +1817,8 @@ impl AppView {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
                     .child(table)
                     .child(
                         div()
@@ -1756,7 +1828,7 @@ impl AppView {
                             .h_full()
                             .overflow_y_scroll()
                             .border_l_1()
-                            .border_color(colors.border)
+                            .border_color(colors.border_variant)
                             .bg(colors.panel)
                             .child(kubyl_ui::SelectionScope::new(
                                 ("argo-app-summary", cx.entity_id().as_u64()),
@@ -1855,10 +1927,11 @@ impl AppView {
                     .when(node.hook, |this| this.child(Chip::new("hook")));
                 let sync = match node.sync {
                     Some(sync) if node.requires_pruning => {
-                        widgets::pill("Prune", widgets::sync_color(sync, &colors))
-                            .into_any_element()
+                        StatusPill::new("Prune", widgets::sync_tone(sync)).into_any_element()
                     }
-                    Some(sync) => widgets::sync_pill(sync, &colors).into_any_element(),
+                    Some(sync) => {
+                        StatusPill::new(sync.label(), widgets::sync_tone(sync)).into_any_element()
+                    }
                     None => div()
                         .text_color(colors.text_faint)
                         .child("—")
@@ -1875,7 +1948,10 @@ impl AppView {
                                         .build(window, cx)
                                 })
                             })
-                            .child(widgets::health_pill(*health, &colors))
+                            .child(StatusPill::new(
+                                health.label(),
+                                widgets::health_tone(*health),
+                            ))
                             .into_any_element()
                     }
                     None => div()
@@ -1943,7 +2019,7 @@ impl AppView {
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(app) = self.app.clone() else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         if !self.api_connected(cx) {
             let out_of_sync = app.out_of_sync();
@@ -1970,7 +2046,10 @@ impl AppView {
                                 .text_size(u(11.5))
                                 .child(resource.name.clone()),
                         )
-                        .child(widgets::sync_pill(SyncStatus::OutOfSync, &colors)),
+                        .child(StatusPill::new(
+                            SyncStatus::OutOfSync.label(),
+                            widgets::sync_tone(SyncStatus::OutOfSync),
+                        )),
                 );
             }
             return v_flex()
@@ -2003,14 +2082,15 @@ impl AppView {
                 .into_any_element();
         }
         let diffs = match &self.diffs {
-            None => return widgets::empty("Comparing desired and live state…", &colors),
+            None => return EmptyState::new("Comparing desired and live state…").into_any_element(),
             Some(Err(err)) => {
-                return widgets::empty(format!("Couldn't load the diff: {err}"), &colors);
+                return EmptyState::new(format!("Couldn't load the diff: {err}"))
+                    .into_any_element();
             }
             Some(Ok(diffs)) => diffs.clone(),
         };
         if diffs.is_empty() {
-            return widgets::empty("Desired and live state match.", &colors);
+            return EmptyState::new("Desired and live state match.").into_any_element();
         }
         let selected = self.diff_selected.min(diffs.len() - 1);
         let side_by_side = self.side_by_side;
@@ -2162,10 +2242,8 @@ impl AppView {
             .child(div().flex_1())
             .child(format!("history limit {limit} (spec.revisionHistoryLimit)"));
         let body = if history.is_empty() {
-            widgets::empty(
-                "No deployments yet: the history grows with every sync.",
-                &colors,
-            )
+            EmptyState::new("No deployments yet: the history grows with every sync.")
+                .into_any_element()
         } else {
             uniform_list(
                 "argo-history-rows",
@@ -2232,10 +2310,13 @@ impl AppView {
                                     .color(colors.text_dim),
                             )
                             .child(match link {
-                                Some(url) => {
-                                    widgets::url_link(("argo-hist-rev", index), short, url, &colors)
-                                        .into_any_element()
-                                }
+                                Some(url) => kv_link(
+                                    ("argo-hist-rev", index),
+                                    short,
+                                    &colors,
+                                    move |_, _, cx| cx.open_url(&url),
+                                )
+                                .into_any_element(),
                                 None => widgets::mono(short),
                             })
                             .when_some(extra, |this, extra| {
@@ -2346,19 +2427,24 @@ impl AppView {
                 ];
                 let selected = self.history_selected == Some(entry.id);
                 Some(
-                    widgets::row(("argo-history-row", index), selected, 34.0, &colors)
-                        .children(
-                            columns
-                                .iter()
-                                .zip(cells)
-                                .map(|(def, cell)| widgets::column_cell(def).child(cell)),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus.focus(window, cx);
-                            this.history_selected = Some(id);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+                    widgets::row(
+                        ("argo-history-row", index),
+                        selected,
+                        sizes::TABLE_ROW,
+                        &colors,
+                    )
+                    .children(
+                        columns
+                            .iter()
+                            .zip(cells)
+                            .map(|(def, cell)| widgets::column_cell(def).child(cell)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.history_selected = Some(id);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
                 )
             })
             .collect()
@@ -2367,7 +2453,7 @@ impl AppView {
     fn render_events(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(events) = &self.events else {
-            return widgets::empty("Loading events…", &colors);
+            return EmptyState::new("Loading events…").into_any_element();
         };
         let store = events.read(cx);
         let mut rows: Vec<Arc<Value>> = store.objects().values().cloned().collect();
@@ -2377,7 +2463,7 @@ impl AppView {
             } else {
                 "Loading events…"
             };
-            return widgets::empty(message, &colors);
+            return EmptyState::new(message).into_any_element();
         }
         rows.sort_by_key(|e| std::cmp::Reverse(kubyl_resources::columns::event_time(e)));
         let columns = vec![
@@ -2419,13 +2505,9 @@ impl AppView {
                             })
                             .unwrap_or_default();
                         let cells: Vec<AnyElement> = vec![
-                            widgets::pill(
+                            StatusPill::new(
                                 if warning { "Warning" } else { "Normal" },
-                                if warning {
-                                    colors.yellow
-                                } else {
-                                    colors.text_dim
-                                },
+                                if warning { Tone::Warning } else { Tone::Muted },
                             )
                             .into_any_element(),
                             div()
@@ -2441,12 +2523,13 @@ impl AppView {
                             widgets::mono(count.to_string()),
                             widgets::mono(age),
                         ];
-                        widgets::row(("argo-event", index), false, 30.0, &colors).children(
-                            columns
-                                .iter()
-                                .zip(cells)
-                                .map(|(def, cell)| widgets::column_cell(def).child(cell)),
-                        )
+                        widgets::row(("argo-event", index), false, sizes::TABLE_ROW, &colors)
+                            .children(
+                                columns
+                                    .iter()
+                                    .zip(cells)
+                                    .map(|(def, cell)| widgets::column_cell(def).child(cell)),
+                            )
                     })),
             )
             .into_any_element()
@@ -2455,7 +2538,7 @@ impl AppView {
     fn render_logs(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(app) = self.app.clone() else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let install = ArgoCd::try_global(cx).and_then(|a| {
             a.read(cx).install_for(
@@ -2482,13 +2565,12 @@ impl AppView {
             .gap(u(12.0))
             .max_w(u(720.0))
             .child(div().text_size(u(13.0)).child("The application controller's logs, filtered to the lines about this application."))
-            .child(widgets::kv(
-                vec![
-                    ("Controller", widgets::kv_mono(controller.clone().unwrap_or_else(|| "not found".into()))),
-                    ("Filter", widgets::kv_mono(query)),
-                ],
-                &colors,
-            ))
+            .child(
+                KvList::new()
+                    .label_width(78.0)
+                    .row("Controller", kv_mono("controller", controller.clone().unwrap_or_else(|| "not found".into())))
+                    .row("Filter", kv_mono("filter", query)),
+            )
             .child(
                 h_flex().child(
                     Button::new("argo-open-logs")
@@ -2536,20 +2618,16 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let body = if self.gone {
-            widgets::empty(
-                format!("The application {} was deleted.", self.name()),
-                &colors,
-            )
+            EmptyState::new(format!("The application {} was deleted.", self.name()))
+                .into_any_element()
         } else if self.app.is_none() {
-            widgets::empty(
-                match self.own.read(cx).status() {
-                    kubyl_resources::StoreStatus::Forbidden => {
-                        "You may not read this application.".to_string()
-                    }
-                    _ => "Loading…".to_string(),
-                },
-                &colors,
-            )
+            EmptyState::new(match self.own.read(cx).status() {
+                kubyl_resources::StoreStatus::Forbidden => {
+                    "You may not read this application.".to_string()
+                }
+                _ => "Loading…".to_string(),
+            })
+            .into_any_element()
         } else {
             match self.tab {
                 Tab::Summary => self.render_summary(cx),
@@ -2561,7 +2639,6 @@ impl Render for AppView {
             }
         };
         let header = self.render_header(cx);
-        let tabs = self.render_subtabs(cx);
         let target = self.target.clone();
         v_flex()
             .key_context(APP_CONTEXT)
@@ -2647,7 +2724,6 @@ impl Render for AppView {
             }))
             .on_action(cx.listener(|this, _: &nav::Confirm, window, cx| this.confirm(window, cx)))
             .child(header)
-            .child(tabs)
             .child(v_flex().flex_1().min_h_0().child(body))
             .when(
                 self.tab != Tab::Resources && self.tab != Tab::History,

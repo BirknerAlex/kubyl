@@ -47,7 +47,7 @@
 //! - [`auth`]: auth method detection, exec plugins, OIDC sign-in/refresh, keychain store.
 //! - [`client`], [`manager`]: clients, the connection state machine, health pings, watches.
 //! - [`discovery`], [`cluster_info`], [`access`], [`openapi`]: what the cluster serves.
-//! - [`ui`]: the Clusters & kubeconfigs tab, switcher, sign-in and exec prompt modals.
+//! - [`ui`]: the Clusters tab, switcher, sign-in and exec prompt modals.
 
 pub mod manager;
 pub mod settings;

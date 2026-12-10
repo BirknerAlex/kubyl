@@ -12,7 +12,9 @@ use gpui_component::input::{InputEvent, InputState};
 use kubyl_core::{Notification, NotificationCenter, spawn_kube};
 use kubyl_helm_core::cli::{self, HelmInfo};
 use kubyl_helm_core::repo::{self, NewRepository, Repository};
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Icon, IconName, Segment, Segmented, fonts, h_flex, u, v_flex,
+};
 
 use super::{checkbox, error_line, footer, form_row, header, input_box, open};
 use crate::cli::HelmCli;
@@ -445,26 +447,25 @@ impl RepositoriesDialog {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "repositories.yaml".into());
-        let tabs = h_flex()
-            .gap(u(6.0))
-            .child(widgets::toggle_chip(
-                "repos-form-http",
-                "HTTP repository",
-                self.form == Form::Http,
-                cx.listener(|this, _, _, cx| {
-                    this.form = Form::Http;
-                    cx.notify();
-                }),
-            ))
-            .child(widgets::toggle_chip(
-                "repos-form-oci",
-                "OCI registry login",
-                self.form == Form::Oci,
-                cx.listener(|this, _, _, cx| {
-                    this.form = Form::Oci;
-                    cx.notify();
-                }),
-            ));
+        let tabs = h_flex().gap(u(6.0)).child(
+            Segmented::new()
+                .child(
+                    Segment::new("repos-form-http", "HTTP repository")
+                        .selected(self.form == Form::Http)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form = Form::Http;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Segment::new("repos-form-oci", "OCI registry login")
+                        .selected(self.form == Form::Oci)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form = Form::Oci;
+                            cx.notify();
+                        })),
+                ),
+        );
         let insecure = checkbox(
             "repos-insecure",
             self.insecure,

@@ -2,12 +2,14 @@
 //!
 //! Streams through [`crate::stream`] into a ring buffer and renders the lines that pass the
 //! level, field and search filters in a variable-height [`gpui::list`] (wrapped lines and pretty
-//! JSON span several rows) that follows the tail. Two toolbars follow the mockup:
+//! JSON span several rows) that follows the tail. The layout follows mockup 05:
 //!
-//! 1. the source (workload, pod chips, container, since) with the Follow / Timestamps / Wrap /
-//!    Previous / JSON toggles, pause and download;
-//! 2. search (text or regex, case, filter to matches, "2 of 27"), level chips with counts, field
-//!    filters added by clicking JSON keys, and the stream status.
+//! 1. a filter bar: pod chips (click to hide a pod's lines), level chips with counts, search
+//!    (text or regex, case, filter to matches, "2 of 27"), field filters added by clicking JSON
+//!    keys, the container and since menus;
+//! 2. the volume histogram (errors in red, the rows in view highlighted, click to jump);
+//! 3. the lines; 4. a footer with the stream status, the Follow / Timestamps / Wrap / Previous /
+//!    JSON toggles, pause and export.
 //!
 //! Filtering is incremental: `visible` (level + field filters) and `rendered` (plus "filter to
 //! matches") are seq lists maintained per pushed/evicted line, and the list state is spliced to
@@ -25,11 +27,10 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     FollowMode, FontWeight, HighlightStyle, Hsla, InteractiveText, IntoElement, KeyBinding,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ScrollWheelEvent, SharedString, StyledText, Subscription, Task, Window, actions, canvas, div,
-    list, prelude::*, px, relative,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
+    SharedString, StyledText, Subscription, Task, Window, actions, canvas, div, list, prelude::*,
+    px, relative,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::tz::TimeZone;
@@ -43,9 +44,16 @@ use kubyl_core::{
     ActionRegistry, ActionSpec, ClusterId, Notification, NotificationCenter, ResourceRef, TabView,
     Tone, ViewRequest,
 };
+use kubyl_explorer::log_request::PendingPreviousLogs;
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
-use kubyl_ui::{ActiveColors, Chip, Colors, Icon, IconButton, IconName, fonts, h_flex, u, v_flex};
+use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
+use kubyl_ui::{
+    ActiveColors, Button, Chip, Colors, EmptyState, FilterChip, Icon, IconButton, IconName,
+    LiveIndicator, dropdown_button, fonts, h_flex, sizes, truncate_middle, u, v_flex, view_bar,
+    vsep,
+};
 
+use crate::histogram::Histogram;
 use crate::json::{self, FieldFilter, Token};
 use crate::level::{LogLevel, detect_level, is_continuation};
 use crate::line::{LogLine, color_index, pod_color, short_pod_name};
@@ -126,15 +134,15 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("home", JumpToTop, list),
         KeyBinding::new("g g", JumpToTop, list),
         KeyBinding::new("escape", ClearSelection, list),
-        KeyBinding::new("secondary-c", CopySelection, list),
+        kubyl_core::keys::binding("secondary-c", CopySelection, list, cx),
         KeyBinding::new("shift-a", AskAgentAboutSelection, list),
-        KeyBinding::new("secondary-f", FocusSearch, view),
-        KeyBinding::new("secondary-shift-c", CopyVisible, view),
-        KeyBinding::new("secondary-s", DownloadVisible, view),
-        KeyBinding::new("secondary-shift-s", DownloadFull, view),
-        KeyBinding::new("alt-secondary-x", ToggleRegex, view),
-        KeyBinding::new("alt-secondary-c", ToggleCase, view),
-        KeyBinding::new("secondary-r", Restart, view),
+        kubyl_core::keys::binding("secondary-f", FocusSearch, view, cx),
+        kubyl_core::keys::binding("secondary-shift-c", CopyVisible, view, cx),
+        kubyl_core::keys::binding("secondary-s", DownloadVisible, view, cx),
+        kubyl_core::keys::binding("secondary-shift-s", DownloadFull, view, cx),
+        kubyl_core::keys::binding("alt-secondary-x", ToggleRegex, view, cx),
+        kubyl_core::keys::binding("alt-secondary-c", ToggleCase, view, cx),
+        kubyl_core::keys::binding("secondary-r", Restart, view, cx),
         KeyBinding::new("escape", FocusLines, Some(&search)),
     ]);
     let specs = [
@@ -424,6 +432,14 @@ pub struct LogsView {
     pods: Vec<PodChip>,
     active_levels: [bool; LogLevel::ALL.len()],
     field_filters: Vec<FieldFilter>,
+    /// Pods whose lines are hidden (their chip was clicked off).
+    hidden_pods: HashSet<SharedString>,
+    /// The volume histogram of the lines passing the filters, and what it was built from.
+    histogram: Option<Histogram>,
+    histogram_key: Option<(Option<u64>, Option<u64>, usize)>,
+    histogram_at: Option<Instant>,
+    histogram_scheduled: bool,
+    _histogram_task: Option<Task<()>>,
     /// Per-level line counts over the whole buffer, kept incrementally.
     level_counts: [usize; LogLevel::ALL.len()],
     /// The last detected level per pod and container: stack-trace lines take it over.
@@ -457,12 +473,19 @@ pub struct LogsView {
     phase: Phase,
     last_error: Option<String>,
     reconnecting: HashSet<(SharedString, SharedString)>,
+    /// The last "reconnecting" marker and its container: a repeat right after it counts up
+    /// (`×3`) instead of adding a line.
+    last_reconnect: Option<(u64, (SharedString, SharedString))>,
+    /// How often a marker repeated, by seq (shown as `×N`).
+    marker_repeats: HashMap<u64, usize>,
     rate: RateMeter,
     session_id: Option<SessionId>,
     session_status: Option<(SharedString, Tone)>,
     session_updated: Option<Instant>,
     /// Waits for the cluster to connect (a tab restored at startup).
     connect_subscription: Option<Subscription>,
+    /// A Pod target's own watch (shared with the inspector's): says why it has no logs yet.
+    pod_watch: Option<(StoreHandle, Subscription)>,
     _stream_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -496,7 +519,7 @@ impl LogsView {
             )
         });
         let kind = kind_label(&target.gvr.resource);
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search logs…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let settings = kubyl_settings::Settings::get::<LogsSettings>(cx).clone();
         let mut subscriptions = vec![cx.subscribe_in(
             &search_input,
@@ -554,6 +577,12 @@ impl LogsView {
             pods: Vec::new(),
             active_levels: [true; LogLevel::ALL.len()],
             field_filters: Vec::new(),
+            hidden_pods: HashSet::new(),
+            histogram: None,
+            histogram_key: None,
+            histogram_at: None,
+            histogram_scheduled: false,
+            _histogram_task: None,
             level_counts: [0; LogLevel::ALL.len()],
             last_levels: HashMap::new(),
             visible: VecDeque::new(),
@@ -575,21 +604,98 @@ impl LogsView {
             phase: Phase::Resolving,
             last_error: None,
             reconnecting: HashSet::new(),
+            last_reconnect: None,
+            marker_repeats: HashMap::new(),
             rate: RateMeter::default(),
             session_id: None,
             session_status: None,
             session_updated: None,
             connect_subscription: None,
+            pod_watch: None,
             _stream_task: None,
             _subscriptions: subscriptions,
         };
+        if has_target && this.target.gvr.resource == "pods" {
+            this.watch_pod(cx);
+        }
         if has_target {
+            this.take_previous_request(cx);
             this.start(cx);
         } else {
             this.phase = Phase::Failed("nothing to show".into());
         }
         this.take_pending_search(window, cx);
+        // An open view switches when asked for the previous instance (the crash card).
+        this._subscriptions
+            .push(cx.observe_global::<PendingPreviousLogs>(|this, cx| {
+                if this.take_previous_request(cx) {
+                    this.restart(cx);
+                }
+            }));
         this
+    }
+
+    /// Watches the target pod (one object, by field selector) for its scheduling and
+    /// container states.
+    fn watch_pod(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.target.name.clone() else {
+            return;
+        };
+        let key = StoreKey::new(
+            self.target.cluster.clone(),
+            self.target.gvr.clone(),
+            self.target.namespace.clone(),
+        )
+        .fields(format!("metadata.name={name}"));
+        let handle = ResourceStores::acquire(cx, key);
+        let subscription = cx.observe(handle.entity(), |_, _, cx| cx.notify());
+        self.pod_watch = Some((handle, subscription));
+    }
+
+    /// Why the target pod's containers (the picked one) have no logs yet: `(reason, message)`
+    /// while it isn't scheduled or its containers wait and never ran, and no line arrived.
+    fn not_started(&self, cx: &App) -> Option<(String, String)> {
+        if !self.ring.is_empty() {
+            return None;
+        }
+        let pod = self.target_pod(cx)?;
+        crate::waiting::not_started(&pod, self.container_filter.only.as_deref())
+    }
+
+    /// Whether the target pod's container (the picked one) is in `CrashLoopBackOff` while its
+    /// live stream is followed: the stream is down until the next restart.
+    fn backing_off(&self, cx: &App) -> bool {
+        !self.previous
+            && self.target_pod(cx).is_some_and(|pod| {
+                crate::waiting::backing_off(&pod, self.container_filter.only.as_deref())
+            })
+    }
+
+    /// The target pod, when the view watches one.
+    fn target_pod(&self, cx: &App) -> Option<std::sync::Arc<serde_json::Value>> {
+        let (handle, _) = self.pod_watch.as_ref()?;
+        handle
+            .read(cx)
+            .get(&kubyl_resources::object_key(
+                self.target.namespace.as_deref(),
+                self.target.name.as_deref().unwrap_or_default(),
+            ))
+            .cloned()
+    }
+
+    /// Applies a request for the previous instance ([`crate::open_previous`]); whether it
+    /// changed the options.
+    fn take_previous_request(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(request) = kubyl_explorer::log_request::take_previous_logs(&self.target, cx)
+        else {
+            return false;
+        };
+        let before = (self.previous, self.container_filter.clone());
+        self.previous = true;
+        if let Some(container) = request.container {
+            self.container_filter.only = Some(container);
+        }
+        (self.previous, self.container_filter.clone()) != before
     }
 
     /// Applies a search that [`crate::open_filtered`] left for this view: the query, with only
@@ -644,6 +750,8 @@ impl LogsView {
         self.paused_new_lines = 0;
         self.selection = None;
         self.reconnecting.clear();
+        self.last_reconnect = None;
+        self.marker_repeats.clear();
         self.last_error = None;
         self.rate = RateMeter::default();
         self.pods.clear();
@@ -885,6 +993,7 @@ impl LogsView {
     }
 
     fn apply_events(&mut self, events: Vec<StreamEvent>, cx: &mut Context<Self>) {
+        let backing_off = self.backing_off(cx);
         let mut appended = 0usize;
         let mut force_session = false;
         for event in events {
@@ -941,11 +1050,30 @@ impl LogsView {
                     let key: (SharedString, SharedString) = (pod.into(), container.into());
                     // One marker per outage, not one per retry.
                     if self.reconnecting.insert(key.clone()) {
-                        let reason = error.map(|e| format!(": {e}")).unwrap_or_default();
-                        self.push_marker(
-                            key.0.clone(),
-                            format!("── {}/{} reconnecting{reason} ──", key.0, key.1),
-                        );
+                        let last_seq = self
+                            .ring
+                            .len()
+                            .checked_sub(1)
+                            .and_then(|ix| self.ring.get(ix))
+                            .map(|line| line.seq);
+                        match &self.last_reconnect {
+                            // Nothing since the last outage of this container: count it.
+                            Some((seq, last)) if Some(*seq) == last_seq && *last == key => {
+                                *self.marker_repeats.entry(*seq).or_insert(1) += 1;
+                            }
+                            _ => {
+                                let text = if backing_off {
+                                    format!("── {}/{} restarting (back-off) ──", key.0, key.1)
+                                } else {
+                                    let reason =
+                                        error.map(|e| format!(": {e}")).unwrap_or_default();
+                                    format!("── {}/{} reconnecting{reason} ──", key.0, key.1)
+                                };
+                                self.push_marker(key.0.clone(), text);
+                                let seq = self.ring.get(self.ring.len() - 1).map(|l| l.seq);
+                                self.last_reconnect = seq.map(|seq| (seq, key.clone()));
+                            }
+                        }
                     }
                     force_session = true;
                 }
@@ -997,7 +1125,8 @@ impl LogsView {
             }
         };
         let search_match = self.search.as_ref().is_some_and(|s| s.matches(&raw.text));
-        let passes_fields = self.field_filters.iter().all(|f| f.matches(&raw.text));
+        let passes_fields = !self.hidden_pods.contains(&pod)
+            && self.field_filters.iter().all(|f| f.matches(&raw.text));
         let (timestamp, text) = (raw.timestamp, raw.text);
         let (seq, evicted) = self
             .ring
@@ -1020,6 +1149,7 @@ impl LogsView {
     /// Keeps the derived structures in sync with a line the ring evicted.
     fn after_push(&mut self, evicted: Option<LogLine>) {
         let Some(evicted) = evicted else { return };
+        self.marker_repeats.remove(&evicted.seq);
         if !evicted.marker {
             self.level_counts[level_index(evicted.level)] -= 1;
         }
@@ -1187,6 +1317,7 @@ impl LogsView {
             .filter(|line| {
                 line.marker
                     || (self.active_levels[level_index(line.level)]
+                        && !self.hidden_pods.contains(&line.pod)
                         && self.field_filters.iter().all(|f| f.matches(&line.text)))
             })
             .map(|line| line.seq)
@@ -1202,6 +1333,14 @@ impl LogsView {
 
     fn toggle_level(&mut self, level: LogLevel, cx: &mut Context<Self>) {
         self.active_levels[level_index(level)] ^= true;
+        self.rebuild_visible();
+        cx.notify();
+    }
+
+    fn toggle_pod(&mut self, pod: &SharedString, cx: &mut Context<Self>) {
+        if !self.hidden_pods.remove(pod) {
+            self.hidden_pods.insert(pod.clone());
+        }
         self.rebuild_visible();
         cx.notify();
     }
@@ -1225,6 +1364,7 @@ impl LogsView {
     fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_levels = [true; LogLevel::ALL.len()];
         self.field_filters.clear();
+        self.hidden_pods.clear();
         self.filter_to_matches = false;
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1581,7 +1721,7 @@ impl LogsView {
 
     fn scroll_sideways(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1618,8 +1758,10 @@ impl LogsView {
         if !self.scrolls_horizontally() {
             return None;
         }
+        // Nothing to scroll (no line wider than the column, or an empty list): no bar. The
+        // range keeps 16 px of slack past the longest line.
         let max = self.max_h_scroll(window);
-        if max <= 0.0 {
+        if self.longest == 0 || self.message_width.get() <= 0.0 || max <= 16.0 {
             return None;
         }
         let colors = cx.colors();
@@ -1700,24 +1842,35 @@ impl LogsView {
         let Some(line) = self.ring.get_by_seq(seq) else {
             // Evicted while paused.
             return div()
-                .px(u(12.0))
-                .h(u(20.0))
+                .pl(u(EDGE))
+                .h(u(24.0))
                 .text_color(colors.text_faint)
                 .child("… dropped from the buffer")
                 .into_any_element();
         };
         let current_match = self.cursor.current_line() == Some(seq);
         let selected = self.is_selected(seq);
-        let mono_size = u(12.0);
+        // Selected rows and the current match carry a 2 px accent bar at the left (`.lr.cur`).
+        let bar = selected || current_match;
         let row = h_flex()
             .id(("log-line", seq as usize))
             .w_full()
             .items_start()
-            .gap(u(12.0))
-            .px(u(12.0))
+            .gap(u(8.0))
+            .pr(u(18.0))
+            .map(|this| {
+                if bar {
+                    this.pl(u(EDGE - 2.0))
+                        .border_l_2()
+                        .border_color(colors.accent)
+                } else {
+                    this.pl(u(EDGE))
+                }
+            })
             .font_family(fonts::MONO)
-            .text_size(mono_size)
-            .line_height(u(20.0))
+            .text_size(u(12.0))
+            .line_height(u(24.0))
+            .hover(|s| s.bg(colors.hover))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1725,44 +1878,49 @@ impl LogsView {
                 }),
             );
         if line.marker {
+            let repeats = self.marker_repeats.get(&seq).copied().unwrap_or(1);
             return row
                 .text_color(colors.text_faint)
                 .italic()
-                .when(selected, |this| this.bg(colors.selection))
+                .when(selected, |this| this.bg(colors.accent_soft))
                 .child(line.text.clone())
+                .when(repeats > 1, |this| {
+                    this.child(div().flex_none().child(format!("×{repeats}")))
+                })
                 .into_any_element();
         }
-        let level_color = level_color(line.level, &colors);
         let is_error = matches!(line.level, LogLevel::Error | LogLevel::Fatal);
         let pod_label = self.pod_label(line, &colors);
-        let message = self.render_message(line, current_match, &colors, window, cx);
-        row.when(is_error && !selected, |this| {
-            this.bg(colors.error_row_background)
-        })
-        .when(selected, |this| this.bg(colors.selection))
-        .when(current_match, |this| {
-            this.border_l_2().border_color(colors.yellow)
-        })
-        .when(self.show_timestamps, |this| {
-            this.child(
+        let message = self.render_message(line, current_match, is_error, &colors, window, cx);
+        row.when(is_error && !selected, |this| this.bg(colors.red_soft))
+            .when(selected, |this| this.bg(colors.accent_soft))
+            .when(self.show_timestamps, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .min_w(u(96.0))
+                        .text_color(colors.text_faint)
+                        .child(self.format_time(line)),
+                )
+            })
+            .children(pod_label)
+            .child(
                 div()
                     .flex_none()
-                    .text_color(colors.text_faint)
-                    .child(self.format_time(line)),
+                    .w(u(48.0))
+                    .text_size(u(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(level_color(line.level, &colors))
+                    // `INFO starting` already says it: no second `INFO` (the column stays
+                    // for alignment).
+                    .when(
+                        line.level != LogLevel::Unknown
+                            && !starts_with_level(&line.text, line.level),
+                        |this| this.child(line.level.label()),
+                    ),
             )
-        })
-        .children(pod_label)
-        .child(
-            div()
-                .flex_none()
-                .w(u(44.0))
-                .text_color(level_color)
-                .when(line.level != LogLevel::Unknown, |this| {
-                    this.child(line.level.label())
-                }),
-        )
-        .child(message)
-        .into_any_element()
+            .child(message)
+            .into_any_element()
     }
 
     fn format_time(&self, line: &LogLine) -> String {
@@ -1796,13 +1954,22 @@ impl LogsView {
             )
         };
         Some(
-            div()
+            h_flex()
                 .flex_none()
+                .min_w(u(66.0))
                 .max_w(u(220.0))
-                .truncate()
+                .gap(u(7.0))
                 .text_color(color)
                 .when(gone, |this| this.line_through().opacity(0.6))
-                .child(label)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(u(3.0))
+                        .h(u(9.0))
+                        .rounded(u(2.0))
+                        .bg(color),
+                )
+                .child(div().min_w_0().truncate().child(label))
                 .into_any_element(),
         )
     }
@@ -1811,6 +1978,7 @@ impl LogsView {
         &self,
         line: &LogLine,
         current_match: bool,
+        is_error: bool,
         colors: &Colors,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -1832,24 +2000,45 @@ impl LogsView {
             None => (line.text.clone(), Vec::new(), Vec::new()),
         };
         if let Some(search) = &self.search {
-            let style = HighlightStyle {
-                background_color: Some(if current_match {
-                    colors.yellow.opacity(0.6)
-                } else {
-                    colors.yellow.opacity(0.3)
-                }),
-                color: Some(colors.text),
-                ..Default::default()
+            // `mark` / `mark.cur`: a soft amber tint, the current match solid.
+            let style = if current_match {
+                HighlightStyle {
+                    background_color: Some(colors.yellow),
+                    color: Some(dark_ink(colors)),
+                    ..Default::default()
+                }
+            } else {
+                HighlightStyle {
+                    background_color: Some(colors.yellow.opacity(0.28)),
+                    ..Default::default()
+                }
             };
             let matches = search.ranges(&text).into_iter().map(|r| (r, style));
             highlights = gpui::combine_highlights(highlights, matches).collect();
         }
+        let pretty = !fields.is_empty() && self.json_mode == JsonMode::Pretty;
         let styled = StyledText::new(text).with_highlights(highlights);
         let sideways = self.scrolls_horizontally();
         let base = div()
             .flex_1()
             .min_w_0()
-            .text_color(colors.text)
+            .text_color(if is_error {
+                colors.text
+            } else {
+                colors.text_muted
+            })
+            .when(pretty, |this| {
+                // Expanded JSON sits in a recessed block (`.lr.json .lm`).
+                this.my(u(3.0))
+                    .px(u(10.0))
+                    .py(u(5.0))
+                    .rounded(u(sizes::RADIUS))
+                    .bg(colors.background.opacity(0.55))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .text_size(u(11.5))
+                    .line_height(u(19.0))
+            })
             .map(|this| {
                 if sideways {
                     this.relative().whitespace_nowrap().overflow_hidden()
@@ -1889,54 +2078,67 @@ impl LogsView {
         .into_any_element()
     }
 
-    fn render_source_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The controls above the stream and in the footer: the filter bar's pod chips and menus,
+    /// and the footer's JSON and export menus.
+    fn render_controls(&mut self, cx: &mut Context<Self>) -> Controls {
         let colors = cx.colors().clone();
         let weak = cx.weak_entity();
-        let icon = match self.target.gvr.resource.as_str() {
-            "pods" => IconName::Box,
-            "services" => IconName::Network,
-            _ => IconName::Layers,
-        };
-        let crumb = h_flex()
-            .flex_none()
-            .gap(u(6.0))
-            .child(Icon::new(icon).size(14.0).color(colors.accent))
-            .child(
-                div()
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.text)
-                    .child(format!(
-                        "{}/{}",
-                        self.kind,
-                        self.target.name.clone().unwrap_or_default()
-                    )),
-            );
         let shown = 6;
-        let pod_chips =
-            h_flex()
-                .flex_none()
-                .gap(u(4.0))
-                .children(self.pods.iter().take(shown).map(|pod| {
-                    let color = pod_color(pod.color_index, &colors);
-                    div()
-                        .when(pod.gone, |this| this.opacity(0.5).line_through())
-                        .child(
-                            Chip::new(SharedString::from(short_pod_name(&pod.name).to_string()))
-                                .mono()
-                                .dot(color),
+        let pod_chips: Vec<AnyElement> = self
+            .pods
+            .iter()
+            .take(shown)
+            .enumerate()
+            .map(|(ix, pod)| {
+                let color = pod_color(pod.color_index, &colors);
+                let hidden = self.hidden_pods.contains(&pod.name);
+                let name = pod.name.clone();
+                // Pods are shown unless hidden: a plain chip with the pod's color, dimmed when
+                // hidden or deleted. The wrapper carries the tooltip and the mono font.
+                div()
+                    .id(("log-pod-tip", ix))
+                    .flex_none()
+                    .font_family(fonts::MONO)
+                    .when(pod.gone, |this| this.opacity(0.6))
+                    .when(hidden, |this| this.opacity(0.55))
+                    .child(
+                        FilterChip::new(("log-pod", ix), short_pod_name(&pod.name).to_string())
+                            .dot(if hidden { colors.text_faint } else { color })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_pod(&name, cx)),
+                            ),
+                    )
+                    .tooltip({
+                        let tip: SharedString = format!(
+                            "{}{}\nClick to {} its lines",
+                            pod.name,
+                            if pod.gone { " (deleted)" } else { "" },
+                            if hidden { "show" } else { "hide" }
                         )
-                }));
+                        .into();
+                        move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let more = self.pods.len().saturating_sub(shown);
+        // One pod's logs: its chip would only repeat the tab title and take the bar's room.
+        let (pod_chips, more) = if self.target.gvr.resource == "pods" {
+            (Vec::new(), 0)
+        } else {
+            (pod_chips, more)
+        };
 
         // Container menu.
+        // Long container names end in "…" in the middle: the picker never outgrows the bar.
         let container_label: SharedString = match &self.container_filter.only {
-            Some(only) => only.clone().into(),
+            Some(only) => truncate_middle(only, 18),
             None if self.containers.regular.len() == 1 && !self.container_filter.init => {
-                self.containers.regular[0].clone().into()
+                truncate_middle(&self.containers.regular[0], 18)
             }
-            None => "all containers".into(),
+            None => "All containers".into(),
         };
         let containers = self.containers.clone();
         let filter = self.container_filter.clone();
@@ -1945,31 +2147,49 @@ impl LogsView {
             _ => None,
         };
         let menu_weak = weak.clone();
-        let container_menu = menu_button("log-containers", IconName::Box, container_label, &colors)
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.max_h(px(420.0)).scrollable(true);
-                let item = |label: String, checked: bool, change: ContainerFilter| {
-                    let weak = menu_weak.clone();
-                    PopupMenuItem::new(label)
-                        .checked(checked)
-                        .on_click(move |_, _, cx| {
-                            let change = change.clone();
-                            weak.update(cx, |this, cx| {
-                                this.set_option(|this| this.container_filter = change, cx)
-                            })
-                            .ok();
+        let container_menu = dropdown_button(
+            "log-containers",
+            container_label,
+            Some(IconName::Box),
+            &colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |menu, _, _| {
+            let mut menu = menu.max_h(px(420.0)).scrollable(true);
+            let item = |label: String, checked: bool, change: ContainerFilter| {
+                let weak = menu_weak.clone();
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .on_click(move |_, _, cx| {
+                        let change = change.clone();
+                        weak.update(cx, |this, cx| {
+                            this.set_option(|this| this.container_filter = change, cx)
                         })
-                };
+                        .ok();
+                    })
+            };
+            menu = menu.item(item(
+                "All containers".into(),
+                filter.only.is_none(),
+                ContainerFilter {
+                    only: None,
+                    ..filter.clone()
+                },
+            ));
+            menu = menu.separator();
+            for name in &containers.regular {
                 menu = menu.item(item(
-                    "All containers".into(),
-                    filter.only.is_none(),
+                    name.clone(),
+                    filter.only.as_deref() == Some(name),
                     ContainerFilter {
-                        only: None,
+                        only: Some(name.clone()),
                         ..filter.clone()
                     },
                 ));
-                menu = menu.separator();
-                for name in &containers.regular {
+            }
+            if !containers.init.is_empty() {
+                menu = menu.separator().label("Init containers");
+                for name in &containers.init {
                     menu = menu.item(item(
                         name.clone(),
                         filter.only.as_deref() == Some(name),
@@ -1979,165 +2199,158 @@ impl LogsView {
                         },
                     ));
                 }
-                if !containers.init.is_empty() {
-                    menu = menu.separator().label("Init containers");
-                    for name in &containers.init {
-                        menu = menu.item(item(
-                            name.clone(),
-                            filter.only.as_deref() == Some(name),
-                            ContainerFilter {
-                                only: Some(name.clone()),
-                                ..filter.clone()
-                            },
-                        ));
-                    }
-                }
-                if !containers.ephemeral.is_empty() {
-                    menu = menu.separator().label("Ephemeral containers");
-                    for name in &containers.ephemeral {
-                        menu = menu.item(item(
-                            name.clone(),
-                            filter.only.as_deref() == Some(name),
-                            ContainerFilter {
-                                only: Some(name.clone()),
-                                ..filter.clone()
-                            },
-                        ));
-                    }
-                }
-                if let Some(selector) = selector.clone() {
-                    let weak = menu_weak.clone();
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(format!("Label selector: {selector}…")).on_click(
-                            move |_, window, cx| {
-                                let weak = weak.clone();
-                                kubyl_explorer::dialogs::prompt_text(
-                                    "Stream the pods of a label selector".into(),
-                                    "Label selector",
-                                    selector.clone(),
-                                    move |text, _, cx| {
-                                        weak.update(cx, |this, cx| this.set_selector(text, cx))
-                                            .ok();
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ),
-                    );
-                }
-                menu.separator()
-                    .item(item(
-                        "Include init containers".into(),
-                        filter.init,
+            }
+            if !containers.ephemeral.is_empty() {
+                menu = menu.separator().label("Ephemeral containers");
+                for name in &containers.ephemeral {
+                    menu = menu.item(item(
+                        name.clone(),
+                        filter.only.as_deref() == Some(name),
                         ContainerFilter {
-                            init: !filter.init,
+                            only: Some(name.clone()),
                             ..filter.clone()
                         },
-                    ))
-                    .item(item(
-                        "Include ephemeral containers".into(),
-                        filter.ephemeral,
-                        ContainerFilter {
-                            ephemeral: !filter.ephemeral,
-                            ..filter.clone()
+                    ));
+                }
+            }
+            if let Some(selector) = selector.clone() {
+                let weak = menu_weak.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(format!("Label selector: {selector}…")).on_click(
+                        move |_, window, cx| {
+                            let weak = weak.clone();
+                            kubyl_explorer::dialogs::prompt_text(
+                                "Stream the pods of a label selector".into(),
+                                "Label selector",
+                                selector.clone(),
+                                move |text, _, cx| {
+                                    weak.update(cx, |this, cx| this.set_selector(text, cx)).ok();
+                                },
+                                window,
+                                cx,
+                            );
                         },
-                    ))
-            });
+                    ),
+                );
+            }
+            menu.separator()
+                .item(item(
+                    "Include init containers".into(),
+                    filter.init,
+                    ContainerFilter {
+                        init: !filter.init,
+                        ..filter.clone()
+                    },
+                ))
+                .item(item(
+                    "Include ephemeral containers".into(),
+                    filter.ephemeral,
+                    ContainerFilter {
+                        ephemeral: !filter.ephemeral,
+                        ..filter.clone()
+                    },
+                ))
+        });
 
         // Since menu.
         let since = self.since;
         let since_weak = weak.clone();
-        let since_menu = menu_button("log-since", IconName::Clock, since.label(), &colors)
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for (i, choice) in SinceChoice::MENU.into_iter().enumerate() {
-                    if i == 3 || i == 8 {
-                        menu = menu.separator();
-                    }
-                    let weak = since_weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(choice.menu_label())
-                            .checked(choice == since)
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |this, cx| {
-                                    this.set_option(|this| this.since = choice, cx)
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                let weak = since_weak.clone();
-                let checked = matches!(since, SinceChoice::Time(_));
-                let label = if checked {
-                    format!("{}…", since.label().replacen("since", "Since", 1))
-                } else {
-                    "Since a time…".to_string()
-                };
-                menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                    move |_, window, cx| {
-                        let weak = weak.clone();
-                        let tz = TimeZone::system();
-                        let hour_ago = jiff::Timestamp::now()
-                            .checked_sub(jiff::SignedDuration::from_hours(1))
-                            .unwrap_or_else(|_| jiff::Timestamp::now())
-                            .to_zoned(tz.clone())
-                            .strftime("%Y-%m-%d %H:%M")
-                            .to_string();
-                        kubyl_explorer::dialogs::prompt_text(
-                            "Stream logs since".into(),
-                            "Local time (10:42, 2026-09-25 10:42 or RFC 3339)",
-                            hour_ago,
-                            move |text, _, cx| match parse_since_time(&text, &tz) {
-                                Ok(at) => {
+        let since_menu =
+            dropdown_button("log-since", since.label(), Some(IconName::Clock), &colors)
+                .flex_none()
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for (i, choice) in SinceChoice::MENU.into_iter().enumerate() {
+                        if i == 3 || i == 8 {
+                            menu = menu.separator();
+                        }
+                        let weak = since_weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(choice.menu_label())
+                                .checked(choice == since)
+                                .on_click(move |_, _, cx| {
                                     weak.update(cx, |this, cx| {
-                                        this.set_option(
-                                            |this| this.since = SinceChoice::Time(at),
-                                            cx,
-                                        )
+                                        this.set_option(|this| this.since = choice, cx)
                                     })
                                     .ok();
-                                }
-                                Err(err) => {
-                                    NotificationCenter::push(cx, Notification::error(err));
-                                }
-                            },
-                            window,
-                            cx,
+                                }),
                         );
-                    },
-                ))
-            });
+                    }
+                    let weak = since_weak.clone();
+                    let checked = matches!(since, SinceChoice::Time(_));
+                    let label = if checked {
+                        format!("{}…", since.label().replacen("since", "Since", 1))
+                    } else {
+                        "Since a time…".to_string()
+                    };
+                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                        move |_, window, cx| {
+                            let weak = weak.clone();
+                            let tz = TimeZone::system();
+                            let hour_ago = jiff::Timestamp::now()
+                                .checked_sub(jiff::SignedDuration::from_hours(1))
+                                .unwrap_or_else(|_| jiff::Timestamp::now())
+                                .to_zoned(tz.clone())
+                                .strftime("%Y-%m-%d %H:%M")
+                                .to_string();
+                            kubyl_explorer::dialogs::prompt_text(
+                                "Stream logs since".into(),
+                                "Local time (10:42, 2026-09-25 10:42 or RFC 3339)",
+                                hour_ago,
+                                move |text, _, cx| match parse_since_time(&text, &tz) {
+                                    Ok(at) => {
+                                        weak.update(cx, |this, cx| {
+                                            this.set_option(
+                                                |this| this.since = SinceChoice::Time(at),
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                    }
+                                    Err(err) => {
+                                        NotificationCenter::push(cx, Notification::error(err));
+                                    }
+                                },
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                });
 
         // JSON menu.
         let json_mode = self.json_mode;
         let json_weak = weak.clone();
-        let json_menu = MenuButton::new("log-json")
-            .ghost()
-            .compact()
-            .p_0()
-            .child(toggle_chip("JSON", None, json_mode != JsonMode::Raw))
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for mode in [JsonMode::Raw, JsonMode::Inline, JsonMode::Pretty] {
-                    let weak = json_weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(mode.label())
-                            .checked(mode == json_mode)
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |this, cx| this.set_json_mode(mode, cx))
-                                    .ok();
-                            }),
-                    );
-                }
-                menu
-            });
+        let json_menu = dropdown_button(
+            "log-json",
+            match json_mode {
+                JsonMode::Raw => "JSON",
+                JsonMode::Inline => "JSON: inline",
+                JsonMode::Pretty => "JSON: pretty",
+            },
+            Some(IconName::Code),
+            &colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            for mode in [JsonMode::Raw, JsonMode::Inline, JsonMode::Pretty] {
+                let weak = json_weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(mode.label())
+                        .checked(mode == json_mode)
+                        .on_click(move |_, _, cx| {
+                            weak.update(cx, |this, cx| this.set_json_mode(mode, cx))
+                                .ok();
+                        }),
+                );
+            }
+            menu
+        });
 
         let download_weak = weak.clone();
-        let download = MenuButton::new("log-download")
-            .ghost()
-            .compact()
-            .child(Icon::new(IconName::Download).size(14.0))
+        let download = dropdown_button("log-download", "Export", Some(IconName::Download), &colors)
+            .flex_none()
             .dropdown_menu(move |menu, _, _| {
                 let visible = download_weak.clone();
                 let full = download_weak.clone();
@@ -2155,78 +2368,26 @@ impl LogsView {
                 )
             });
 
-        h_flex()
-            .flex_none()
-            .min_h(u(kubyl_ui::sizes::TOOLBAR))
-            .py(u(6.0))
-            .px(u(12.0))
-            .gap(u(6.0))
-            .items_center()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.panel)
-            .child(crumb)
-            .when(!self.pods.is_empty(), |this| {
-                this.child(pod_chips).when(more > 0, |this| {
-                    this.child(Chip::new(SharedString::from(format!("+{more}"))))
-                })
-            })
-            .child(div().text_color(colors.text_faint).child("|"))
-            .child(container_menu)
-            .child(since_menu)
-            .child(div().flex_1())
-            .child(
-                clickable(
-                    "log-follow",
-                    toggle_chip(
-                        "Follow",
-                        Some(IconName::Play),
-                        self.follow && !self.previous,
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_follow(cx))),
-            )
-            .child(
-                clickable(
-                    "log-timestamps",
-                    toggle_chip("Timestamps", None, self.show_timestamps),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_timestamps(cx))),
-            )
-            .child(
-                clickable(
-                    "log-wrap",
-                    toggle_chip("Wrap", Some(IconName::WrapText), self.wrap),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
-            )
-            .child(
-                clickable("log-previous", toggle_chip("Previous", None, self.previous)).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.set_option(|this| this.previous = !this.previous, cx)
-                    }),
-                ),
-            )
-            .child(json_menu)
-            .child(
-                IconButton::new(
-                    "log-pause",
-                    if self.frozen.is_some() {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    },
-                )
-                .icon_size(14.0)
-                .toggled(self.frozen.is_some())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-            )
-            .child(download)
-            .into_any_element()
+        Controls {
+            pod_chips,
+            more_pods: more,
+            container_menu: container_menu.into_any_element(),
+            since_menu: since_menu.into_any_element(),
+            json_menu: json_menu.into_any_element(),
+            download: download.into_any_element(),
+        }
     }
 
-    fn render_search_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The filter bar (mockup 05): pod chips, level chips, search, field filters, container and
+    /// since menus.
+    fn render_filter_bar(
+        &mut self,
+        pod_chips: Vec<AnyElement>,
+        more_pods: usize,
+        container_menu: AnyElement,
+        since_menu: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.colors().clone();
         let counts = self.level_counts;
         let match_label: Option<SharedString> = match (&self.search, &self.search_error) {
@@ -2237,28 +2398,30 @@ impl LogsView {
             }),
             (None, None) => None,
         };
+        // The search shrinks first; the pickers after it keep their size.
         let search_box = h_flex()
-            .flex_none()
-            .w(u(320.0))
-            .h(u(26.0))
+            .flex_1()
+            .min_w(u(120.0))
+            .h(u(sizes::CONTROL))
             .px(u(8.0))
-            .gap(u(7.0))
-            .rounded(u(5.0))
+            .gap(u(6.0))
+            .rounded(u(sizes::RADIUS))
+            .bg(colors.surface)
             .border_1()
             .border_color(if self.search_error.is_some() {
                 colors.red
             } else {
-                colors.border
+                colors.border_variant
             })
-            .bg(colors.input_background)
-            .text_color(colors.text_dim)
+            .text_color(colors.text_faint)
             .child(Icon::new(IconName::Search).size(12.0))
             .child(
+                // Room for the placeholder: the toggles never squeeze it to "Searc".
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.0))
+                    .min_w(u(48.0))
+                    .text_size(u(12.5))
+                    .text_color(colors.text)
                     .child(Input::new(&self.search_input).appearance(false)),
             )
             .when_some(match_label, |this, label| {
@@ -2266,8 +2429,10 @@ impl LogsView {
                     div()
                         .flex_none()
                         .text_size(u(11.5))
-                        .when(self.search_error.is_some(), |this| {
-                            this.text_color(colors.red)
+                        .text_color(if self.search_error.is_some() {
+                            colors.red
+                        } else {
+                            colors.text_faint
                         })
                         .child(label),
                 )
@@ -2299,148 +2464,543 @@ impl LogsView {
                     })),
             );
 
-        let level_chips = h_flex().flex_none().gap(u(4.0)).children(
-            LogLevel::ALL
-                .iter()
-                .copied()
-                .filter(|level| {
-                    counts[level_index(*level)] > 0
-                        || matches!(
-                            level,
-                            LogLevel::Error | LogLevel::Warn | LogLevel::Info | LogLevel::Debug
-                        )
-                })
-                .map(|level| {
-                    let idx = level_index(level);
-                    let count = counts[idx];
-                    let label = if count > 0 {
-                        format!("{} {}", level.label(), thousands(count as u64))
-                    } else {
-                        level.label().to_string()
-                    };
-                    let color = match level {
-                        LogLevel::Error | LogLevel::Fatal => Some(colors.red),
-                        LogLevel::Warn => Some(colors.yellow),
-                        _ => None,
-                    };
-                    let active = self.active_levels[idx];
-                    clickable(
-                        ("log-level", idx),
-                        div().when(!active, |this| this.opacity(0.55)).child(
-                            Chip::new(SharedString::from(label))
-                                .selected(active)
-                                .when_some(color, |chip, color| chip.text_color(color)),
-                        ),
+        let level_chips: Vec<AnyElement> = LogLevel::ALL
+            .iter()
+            .copied()
+            .filter(|level| {
+                counts[level_index(*level)] > 0
+                    || matches!(
+                        level,
+                        LogLevel::Error | LogLevel::Warn | LogLevel::Info | LogLevel::Debug
                     )
+            })
+            .map(|level| {
+                let idx = level_index(level);
+                let count = counts[idx];
+                let active = self.active_levels[idx];
+                // Errors and warnings tint their chip while it's off and has lines: those lines
+                // are hidden.
+                let alert = match level {
+                    LogLevel::Error | LogLevel::Fatal => Some(colors.red),
+                    LogLevel::Warn => Some(colors.yellow),
+                    _ => None,
+                }
+                .filter(|_| count > 0);
+                // On: filled. Off: outlined and dimmed, unless it hides errors or warnings.
+                FilterChip::new(("log-level", idx), level_name(level))
+                    .dot(level_color(level, &colors))
+                    .count(thousands(count as u64))
+                    .alert(alert)
+                    .selected(active)
+                    .dimmed(!active && alert.is_none())
+                    .tooltip(if active {
+                        "Shown: click to hide these lines"
+                    } else {
+                        "Hidden: click to show these lines"
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_level(level, cx)))
-                }),
-        );
+                    .into_any_element()
+            })
+            .collect();
 
-        let field_chips =
+        let field_chips: Vec<AnyElement> = self
+            .field_filters
+            .iter()
+            .enumerate()
+            .map(|(ix, filter)| {
+                div()
+                    .id(("log-field", ix))
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(Chip::new(filter.label()).mono().removable())
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_field_filter(ix, cx)))
+                    .into_any_element()
+            })
+            .collect();
+
+        // One row: chips │ search (flex) │ field filters, container and since menus.
+        view_bar()
+            .when(!pod_chips.is_empty(), |this| {
+                this.children(pod_chips)
+                    .when(more_pods > 0, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_size(u(12.0))
+                                .text_color(colors.text_faint)
+                                .child(format!("+{more_pods}")),
+                        )
+                    })
+                    .child(vsep(&colors))
+            })
+            .children(level_chips)
+            .child(vsep(&colors))
+            .child(search_box)
+            .children(field_chips)
+            .child(container_menu)
+            .child(since_menu)
+            .into_any_element()
+    }
+
+    /// Recomputes the histogram of the lines passing the filters at most every 250 ms.
+    fn refresh_histogram(&mut self, cx: &mut Context<Self>) {
+        let key = (
+            self.visible.front().copied(),
+            self.visible.back().copied(),
+            self.visible.len(),
+        );
+        if self.histogram_key == Some(key) {
+            return;
+        }
+        let due = self
+            .histogram_at
+            .is_none_or(|at| at.elapsed() >= HISTOGRAM_INTERVAL);
+        if !due {
+            if !self.histogram_scheduled {
+                self.histogram_scheduled = true;
+                self._histogram_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(HISTOGRAM_INTERVAL).await;
+                    this.update(cx, |this, cx| {
+                        this.histogram_scheduled = false;
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
+            return;
+        }
+        self.histogram_key = Some(key);
+        self.histogram_at = Some(Instant::now());
+        let ring = &self.ring;
+        let lines = self
+            .visible
+            .iter()
+            .filter_map(|&seq| ring.get_by_seq(seq))
+            .filter(|line| !line.marker)
+            .map(|line| {
+                (
+                    line.timestamp,
+                    matches!(line.level, LogLevel::Error | LogLevel::Fatal),
+                )
+            });
+        self.histogram = Histogram::build(lines, HISTOGRAM_BARS);
+    }
+
+    /// The first row at or after `ts`.
+    fn row_at_time(&self, ts: jiff::Timestamp) -> usize {
+        let (mut lo, mut hi) = (0, self.row_count());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let before = self
+                .row_seq(mid)
+                .and_then(|seq| self.ring.get_by_seq(seq))
+                .and_then(|line| line.timestamp)
+                .is_none_or(|at| at < ts);
+            if before {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn jump_to_time(&mut self, ts: jiff::Timestamp, cx: &mut Context<Self>) {
+        let ix = self.row_at_time(ts).min(self.row_count().saturating_sub(1));
+        self.list_state.pause_following_tail();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.0),
+        });
+        cx.notify();
+    }
+
+    /// The buckets of the rows in view, to highlight them.
+    fn visible_buckets(&self, histogram: &Histogram) -> Option<Range<usize>> {
+        let count = self.row_count();
+        if count == 0 {
+            return None;
+        }
+        let top = self.list_state.logical_scroll_top().item_ix.min(count - 1);
+        let mut bottom = top;
+        while bottom + 1 < count
+            && bottom < top + 400
+            && self.list_state.item_is_below_viewport(bottom + 1) == Some(false)
+        {
+            bottom += 1;
+        }
+        let time = |ix: usize| {
+            self.row_seq(ix)
+                .and_then(|seq| self.ring.get_by_seq(seq))
+                .and_then(|line| line.timestamp)
+        };
+        let (first, last) = (time(top)?, time(bottom)?);
+        Some(histogram.bucket_of(first)..histogram.bucket_of(last) + 1)
+    }
+
+    /// Volume over time (mockup 05 `.hist`): errors in red on top, the rows in view highlighted,
+    /// a click scrolls there.
+    fn render_histogram(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.refresh_histogram(cx);
+        let histogram = self.histogram.clone()?;
+        let colors = cx.colors().clone();
+        let peak = histogram.peak() as f32;
+        let in_view = self.visible_buckets(&histogram).unwrap_or(0..0);
+        const HEIGHT: f32 = 44.0;
+        let bars = histogram.buckets.iter().enumerate().map(|(ix, bucket)| {
+            let total = bucket.lines as f32 / peak * HEIGHT;
+            let errors = if bucket.errors > 0 {
+                (bucket.errors as f32 / peak * HEIGHT).max(3.0)
+            } else {
+                0.0
+            };
+            let rest = if bucket.lines > 0 {
+                (total - errors).max(2.0)
+            } else {
+                0.0
+            };
+            let highlighted = in_view.contains(&ix);
+            let at = histogram.bucket_start(ix);
+            v_flex()
+                .id(("log-hist", ix))
+                .flex_1()
+                .h_full()
+                .justify_end()
+                .gap(px(1.0))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .when(errors > 0.0, |this| {
+                    this.child(div().h(u(errors)).rounded_t(u(2.0)).bg(colors.red))
+                })
+                .when(rest > 0.0, |this| {
+                    this.child(div().h(u(rest)).rounded_t(u(2.0)).bg(if highlighted {
+                        colors.accent.opacity(0.45)
+                    } else {
+                        colors.border
+                    }))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to_time(at, cx)))
+        });
+        let span = histogram.end.duration_since(histogram.start);
+        let pattern = if span.as_secs() < 300 {
+            "%H:%M:%S"
+        } else {
+            "%H:%M"
+        };
+        let label = |ts: jiff::Timestamp| {
+            ts.to_zoned(self.time_zone.clone())
+                .strftime(pattern)
+                .to_string()
+        };
+        let live = self.follow && !self.previous && matches!(self.phase, Phase::Streaming);
+        let n = histogram.buckets.len();
+        let mut axis: Vec<String> = [0, n / 3, n * 2 / 3]
+            .into_iter()
+            .map(|ix| label(histogram.bucket_start(ix)))
+            .collect();
+        axis.push(if live {
+            "now".into()
+        } else {
+            label(histogram.end)
+        });
+        Some(
+            v_flex()
+                .flex_none()
+                .ml(u(EDGE))
+                .mr(u(14.0))
+                .mb(u(8.0))
+                .pt(u(8.0))
+                .pb(u(4.0))
+                .px(u(10.0))
+                .rounded(u(sizes::RADIUS_CARD))
+                .bg(colors.panel)
+                .border_1()
+                .border_color(colors.border_variant)
+                .child(
+                    h_flex()
+                        .h(u(HEIGHT))
+                        .items_end()
+                        .gap(px(2.0))
+                        .children(bars),
+                )
+                .child(
+                    h_flex()
+                        .mt(u(4.0))
+                        .justify_between()
+                        .text_size(u(10.5))
+                        .text_color(colors.text_faint)
+                        .children(axis.into_iter().map(|text| div().child(text))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The footer (mockup 05 `.follow`): stream state on the left, view toggles, pause and
+    /// export on the right.
+    fn render_footer(
+        &mut self,
+        json_menu: AnyElement,
+        download: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.colors().clone();
+        let (status, tone) = self.status_line(Instant::now());
+        // A container that never started isn't followed: nothing can arrive yet.
+        let waiting = self.not_started(cx);
+        let (status, tone) = match &waiting {
+            Some((reason, _)) => {
+                let rest = status.split_once(" · ").map_or("", |(_, rest)| rest);
+                (format!("waiting: {reason} · {rest}").into(), Tone::Warning)
+            }
+            None => (status, tone),
+        };
+        // A crash-looping container: its stream is down until the next restart; the previous
+        // instance says why it crashed.
+        let backing_off = waiting.is_none() && self.backing_off(cx);
+        let (status, tone): (SharedString, Tone) = if backing_off {
+            let rest = status.split_once(" · ").map_or("", |(_, rest)| rest);
+            (
+                format!("Container is restarting (back-off) · {rest}").into(),
+                Tone::Warning,
+            )
+        } else {
+            (status, tone)
+        };
+        let status_color = kubyl_ui::tone_color(tone, &colors);
+        let following = matches!(self.phase, Phase::Streaming)
+            && self.follow
+            && !self.previous
+            && self.reconnecting.is_empty()
+            && waiting.is_none()
+            && !backing_off;
+        let status = match status.strip_prefix("streaming") {
+            Some(rest) if following => format!("Following live{rest}"),
+            _ => capitalize(&status),
+        };
+        let source = format!(
+            "{} {}",
+            capitalize(&self.kind),
+            self.target.name.clone().unwrap_or_default()
+        );
+        let paused = self.frozen.is_some();
+        let live = following && !paused;
+        // The state keeps its room; after it only the counts (pods, lines, dropped). The rate
+        // and the source go to the tooltip, so the line doesn't end in "0/s · Po…".
+        let (head, detail) = match status.split_once(" · ") {
+            Some((head, rest)) => (
+                head.to_string(),
+                rest.split(" · ")
+                    .filter(|part| !part.ends_with("/s"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ),
+            None => (status.clone(), String::new()),
+        };
+        let full_status: SharedString = format!("{status} · {source}").into();
+        let state = if live && head == "Following live" {
+            LiveIndicator::new(true)
+                .label("Following live")
+                .into_any_element()
+        } else {
             h_flex()
                 .flex_none()
-                .gap(u(4.0))
-                .children(self.field_filters.iter().enumerate().map(|(ix, filter)| {
-                    clickable(
-                        ("log-field", ix),
-                        Chip::new(SharedString::from(filter.label()))
-                            .mono()
-                            .selected(true)
-                            .removable(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_field_filter(ix, cx)))
-                }));
-
-        let (status, tone) = self.status_line(Instant::now());
-        let status_color = kubyl_ui::tone_color(tone, &colors);
+                .gap(u(6.0))
+                .child(kubyl_ui::StatusDot::new(status_color))
+                .child(head)
+                .into_any_element()
+        };
         h_flex()
             .flex_none()
-            .min_h(u(38.0))
-            .py(u(5.0))
-            .px(u(12.0))
-            .gap(u(8.0))
-            .items_center()
-            .flex_wrap()
-            .border_b_1()
+            .h(u(40.0))
+            .pl(u(EDGE))
+            .pr(u(14.0))
+            .gap(u(6.0))
+            .border_t_1()
             .border_color(colors.border_variant)
-            .bg(colors.subheader_background)
-            .child(search_box)
-            .child(level_chips)
-            .child(field_chips)
-            .child(div().flex_1())
-            .when(self.frozen.is_some(), |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_size(u(12.0))
-                        .text_color(colors.yellow)
-                        .child(format!(
-                            "paused · +{} new",
+            .child(
+                // The state never shrinks; the source after it ellipsizes before the buttons
+                // give way.
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(u(6.0))
+                    .whitespace_nowrap()
+                    .text_size(u(11.5))
+                    .text_color(colors.text_dim)
+                    .child(div().flex_none().child(state))
+                    .child(
+                        h_flex()
+                            .id("log-status-detail")
+                            .flex_1()
+                            .min_w_0()
+                            .gap(u(6.0))
+                            .overflow_hidden()
+                            .when(!detail.is_empty(), |this| {
+                                this.child(
+                                    div().flex_none().text_color(colors.text_faint).child("·"),
+                                )
+                                .child(div().min_w_0().truncate().child(detail))
+                            })
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(full_status.clone())
+                                    .build(window, cx)
+                            }),
+                    )
+                    .when(backing_off, |this| {
+                        this.child(
+                            Button::new("log-previous-instance")
+                                .small()
+                                .icon(IconName::History)
+                                .label("Previous logs")
+                                .tooltip("Logs of the instance that crashed")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_option(|this| this.previous = true, cx)
+                                })),
+                        )
+                    })
+                    .when(paused, |this| {
+                        this.child(div().flex_none().text_color(colors.yellow).child(format!(
+                            "· paused, +{} new",
                             thousands(self.paused_new_lines)
-                        )),
-                )
-            })
+                        )))
+                    }),
+            )
             .when(
                 matches!(self.phase, Phase::Stopped | Phase::Failed(_) | Phase::Done),
                 |this| {
                     this.child(
-                        clickable(
-                            "log-restart",
-                            Chip::new("Restart").icon(IconName::RefreshCw),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                        Button::new("log-restart")
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("Restart")
+                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
                     )
                 },
             )
             .child(
-                h_flex()
-                    .flex_none()
-                    .gap(u(6.0))
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child(kubyl_ui::StatusDot::new(status_color))
-                    .child(status),
+                // Follow and Pause in one: on while new lines scroll in.
+                Button::new("log-follow")
+                    .ghost()
+                    .icon(if live {
+                        IconName::Pause
+                    } else {
+                        IconName::Play
+                    })
+                    .label(if paused { "Resume" } else { "Follow" })
+                    .selected(live)
+                    .tooltip(if live {
+                        "Pause (Space)"
+                    } else {
+                        "Follow new lines (F)"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.frozen.is_some() {
+                            this.toggle_pause(cx);
+                            if !this.follow {
+                                this.toggle_follow(cx);
+                            }
+                        } else if this.follow && !this.previous {
+                            this.toggle_pause(cx);
+                        } else {
+                            this.toggle_follow(cx);
+                        }
+                    })),
             )
+            .child(
+                Button::new("log-timestamps")
+                    .ghost()
+                    .icon(IconName::Clock)
+                    .label("Timestamps")
+                    .selected(self.show_timestamps)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_timestamps(cx))),
+            )
+            .child(
+                Button::new("log-wrap")
+                    .ghost()
+                    .icon(IconName::WrapText)
+                    .label("Wrap")
+                    .selected(self.wrap)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
+            )
+            .child(
+                Button::new("log-previous")
+                    .ghost()
+                    .icon(IconName::History)
+                    .label("Previous")
+                    .selected(self.previous)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_option(|this| this.previous = !this.previous, cx)
+                    })),
+            )
+            .child(vsep(&colors))
+            .child(json_menu)
+            .child(download)
             .into_any_element()
     }
 }
 
-/// The toolbar dropdown button look (`.btn`, 24px): icon, label, chevron.
-fn menu_button(
-    id: &'static str,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-) -> MenuButton {
-    MenuButton::new(id).ghost().compact().p_0().child(
-        h_flex()
-            .h(u(24.0))
-            .px(u(8.0))
-            .gap(u(5.0))
-            .rounded(u(5.0))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.button_background)
-            .text_size(u(12.0))
-            .text_color(colors.text)
-            .child(Icon::new(icon).size(12.0))
-            .child(label.into())
-            .child(Icon::new(IconName::ChevronDown).size(11.0)),
-    )
+/// The pieces of [`LogsView::render_controls`].
+struct Controls {
+    pod_chips: Vec<AnyElement>,
+    more_pods: usize,
+    container_menu: AnyElement,
+    since_menu: AnyElement,
+    json_menu: AnyElement,
+    download: AnyElement,
 }
 
-/// A chip that's on or off (`.chip.on`).
-fn toggle_chip(label: &'static str, icon: Option<IconName>, on: bool) -> Chip {
-    let chip = Chip::new(label).selected(on);
-    match icon {
-        Some(icon) => chip.icon(icon),
-        None => chip,
+/// The left edge of the filter bar's chips (`view_bar`), the histogram card, the log text and
+/// the footer: one x.
+const EDGE: f32 = 18.0;
+
+/// Bars in the histogram and how often it's recomputed.
+const HISTOGRAM_BARS: usize = 60;
+const HISTOGRAM_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether `text` begins with its level's word (`INFO starting`, `[warn] disk`, `ERR: x`,
+/// `WARNING …`), so the level column doesn't repeat it.
+fn starts_with_level(text: &str, level: LogLevel) -> bool {
+    let word: String = text
+        .trim_start()
+        .trim_start_matches(['[', '('])
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let label = level.label();
+    word.len() >= 3 && (word == label || label.starts_with(&word) || word.starts_with(label))
+}
+
+/// A level chip's label, in sentence case.
+fn level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "Trace",
+        LogLevel::Debug => "Debug",
+        LogLevel::Info => "Info",
+        LogLevel::Warn => "Warn",
+        LogLevel::Error => "Error",
+        LogLevel::Fatal => "Fatal",
+        LogLevel::Unknown => "Other",
     }
 }
 
-/// Wraps an element in a clickable, pointer-cursor div.
-fn clickable(id: impl Into<gpui::ElementId>, child: impl IntoElement) -> gpui::Stateful<gpui::Div> {
-    div().id(id).flex_none().cursor_pointer().child(child)
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Dark text on bright status fills (the Warn chip, the current search match), in both themes.
+/// Text on a solid status fill: the dark background in Graphite (light status colors), white
+/// in Paper (dark status colors). Both keep 4.5:1.
+fn dark_ink(colors: &Colors) -> Hsla {
+    if colors.background.l < 0.5 {
+        colors.background
+    } else {
+        colors.on_accent
+    }
 }
 
 /// `.*` / `Aa` toggles inside the search box (`.kbd`).
@@ -2476,9 +3036,9 @@ fn kbd_toggle(
 
 fn token_style(token: Token, colors: &Colors) -> HighlightStyle {
     let color = match token {
-        Token::Key => colors.accent,
-        Token::String => colors.green,
-        Token::Number => colors.orange,
+        Token::Key => colors.syntax_key,
+        Token::String => colors.syntax_string,
+        Token::Number => colors.syntax_number,
         Token::Bool | Token::Null => colors.purple,
         Token::Punctuation => colors.text_dim,
     };
@@ -2492,9 +3052,7 @@ fn level_color(level: LogLevel, colors: &Colors) -> Hsla {
     match level {
         LogLevel::Error | LogLevel::Fatal => colors.red,
         LogLevel::Warn => colors.yellow,
-        LogLevel::Info => colors.green,
-        LogLevel::Debug | LogLevel::Trace => colors.text_dim,
-        LogLevel::Unknown => colors.text_faint,
+        LogLevel::Info | LogLevel::Debug | LogLevel::Trace | LogLevel::Unknown => colors.text_faint,
     }
 }
 
@@ -2679,10 +3237,21 @@ impl Render for LogsView {
             0.0
         };
         let h_scrollbar = self.render_h_scrollbar(window, cx);
-        let source_bar = self.render_source_bar(cx);
-        let search_bar = self.render_search_bar(cx);
+        let Controls {
+            pod_chips,
+            more_pods,
+            container_menu,
+            since_menu,
+            json_menu,
+            download,
+        } = self.render_controls(cx);
+        let filter_bar =
+            self.render_filter_bar(pod_chips, more_pods, container_menu, since_menu, cx);
+        let histogram = self.render_histogram(cx);
+        let footer = self.render_footer(json_menu, download, cx);
         let following = self.list_state.is_following_tail();
         let empty = self.row_count() == 0;
+        let not_started = empty.then(|| self.not_started(cx)).flatten();
         let placeholder: Option<SharedString> = empty.then(|| match &self.phase {
             Phase::NotConnected => "The cluster isn't connected.".into(),
             Phase::Resolving => "Connecting…".into(),
@@ -2757,8 +3326,8 @@ impl Render for LogsView {
                 cx.listener(|this, _: &ClearFilters, window, cx| this.clear_filters(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Restart, _, cx| this.restart(cx)))
-            .child(source_bar)
-            .child(search_bar)
+            .child(filter_bar)
+            .children(histogram)
             .child(
                 div()
                     .id("log-lines")
@@ -2768,7 +3337,9 @@ impl Render for LogsView {
                     .flex_1()
                     .min_h_0()
                     .py(u(6.0))
-                    .on_scroll_wheel(cx.listener(Self::scroll_sideways))
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .on_scroll(cx.listener(Self::scroll_sideways))
                     .when(self.h_drag.is_some(), |this| {
                         this.on_mouse_move(cx.listener(Self::drag_h_scrollbar))
                             .on_mouse_up(
@@ -2786,8 +3357,19 @@ impl Render for LogsView {
                                 }),
                             )
                     })
-                    .when_some(placeholder, |this, message| {
-                        this.child(
+                    .map(|this| match (not_started, placeholder) {
+                        // A container that never ran: why, instead of "No log lines yet".
+                        (Some((reason, message)), _) => this.child(
+                            div().absolute().inset_0().child(
+                                EmptyState::new("Container hasn't started")
+                                    .icon(IconName::Clock)
+                                    .hint(match message.trim() {
+                                        "" => reason,
+                                        message => format!("{reason}: {message}"),
+                                    }),
+                            ),
+                        ),
+                        (None, Some(message)) => this.child(
                             div()
                                 .absolute()
                                 .inset_0()
@@ -2796,7 +3378,8 @@ impl Render for LogsView {
                                 .justify_center()
                                 .text_color(colors.text_dim)
                                 .child(message),
-                        )
+                        ),
+                        (None, None) => this,
                     })
                     .child(
                         list(
@@ -2813,18 +3396,19 @@ impl Render for LogsView {
                         |this| {
                             this.child(
                                 div().absolute().bottom(u(12.0)).right(u(16.0)).child(
-                                    clickable(
-                                        "log-jump",
-                                        Chip::new("Jump to newest").icon(IconName::ChevronDown),
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.jump_to_bottom(cx)),
-                                    ),
+                                    Button::new("log-jump")
+                                        .small()
+                                        .icon(IconName::ChevronDown)
+                                        .label("Jump to newest")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.jump_to_bottom(cx)),
+                                        ),
                                 ),
                             )
                         },
                     ),
             )
+            .child(footer)
     }
 }
 
@@ -2839,6 +3423,17 @@ fn thumb_share(visible: f32, max_scroll: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_word_at_the_start_is_not_repeated() {
+        assert!(starts_with_level("INFO starting", LogLevel::Info));
+        assert!(starts_with_level("[warn] disk", LogLevel::Warn));
+        assert!(starts_with_level("WARNING: low", LogLevel::Warn));
+        assert!(starts_with_level("ERR failed", LogLevel::Error));
+        assert!(!starts_with_level("starting INFO", LogLevel::Info));
+        assert!(!starts_with_level("Interesting", LogLevel::Info));
+        assert!(!starts_with_level("{\"level\":\"info\"}", LogLevel::Info));
+    }
 
     #[test]
     fn label_selector_combines_match_labels_and_match_expressions() {

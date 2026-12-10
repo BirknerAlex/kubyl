@@ -1,8 +1,8 @@
 //! App-level actions, key bindings, menus and window creation.
 
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
-    WindowBounds, WindowDecorations, WindowOptions, actions, point, px, size,
+    App, AppContext as _, Bounds, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions, actions, point, px, size,
 };
 use kubyl_core::actions::{OpenSettings, ShowNotifications, ToggleCommandPalette};
 use kubyl_core::{ActionRegistry, ActionSpec};
@@ -40,7 +40,12 @@ pub fn init(cx: &mut App) {
 
     // `secondary` is cmd on macOS and ctrl elsewhere. Actions in the registry are listed by the
     // command palette; the registry also installs their default key binding.
-    cx.bind_keys([KeyBinding::new("secondary-k", ToggleCommandPalette, None)]);
+    cx.bind_keys([kubyl_core::keys::binding(
+        "secondary-k",
+        ToggleCommandPalette,
+        None,
+        cx,
+    )]);
     let workspace = Some("Workspace");
     let pane = Some("Pane");
     let specs = [
@@ -152,9 +157,9 @@ pub fn init(cx: &mut App) {
     }
     // Second bindings for the same actions (the registry keeps one per action).
     cx.bind_keys([
-        KeyBinding::new("secondary-+", ZoomIn, workspace),
-        KeyBinding::new("secondary-shift-]", ActivateNextTab, pane),
-        KeyBinding::new("secondary-shift-[", ActivatePreviousTab, pane),
+        kubyl_core::keys::binding("secondary-+", ZoomIn, workspace, cx),
+        kubyl_core::keys::binding("secondary-shift-]", ActivateNextTab, pane, cx),
+        kubyl_core::keys::binding("secondary-shift-[", ActivatePreviousTab, pane, cx),
     ]);
 
     set_menus(cx);
@@ -250,7 +255,7 @@ pub fn open_window(cx: &mut App) {
             title: Some("Kubyl".into()),
             appears_transparent: true,
             // Vertically centered in the 38px title bar.
-            traffic_light_position: Some(point(px(14.0), px(12.0))),
+            traffic_light_position: Some(point(px(22.0), px(24.0))),
         }),
         // The title bar moves the window itself (see gpui_component::TitleBar).
         app_owns_titlebar_drag: true,
@@ -260,18 +265,24 @@ pub fn open_window(cx: &mut App) {
         icon: crate::platform::window_icon(),
         ..Default::default()
     };
-    let result = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(layout, window, cx));
         cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
     });
-    match result {
-        #[cfg(feature = "screenshot")]
-        Ok(window) => screenshot::schedule(window.into(), cx),
-        #[cfg(not(feature = "screenshot"))]
-        Ok(_) => {}
-        Err(err) => tracing::error!("failed to open window: {err:#}"),
-    }
-    cx.activate(true);
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| {
+            match result {
+                #[cfg(feature = "screenshot")]
+                Ok(window) => screenshot::schedule(window.into(), cx),
+                #[cfg(not(feature = "screenshot"))]
+                Ok(_) => {}
+                Err(err) => tracing::error!("failed to open window: {err:#}"),
+            }
+            cx.activate(true);
+        });
+    })
+    .detach();
 }
 
 /// Dev tool for PR screenshots and visual checks (see the `screenshot` feature).
@@ -282,14 +293,17 @@ mod screenshot {
     use gpui::{AnyWindowHandle, App, Window};
     use kubyl_core::{Notification, NotificationCenter};
 
-    use crate::workspace::{About, SplitRight, ToggleBottomDock, ToggleTheme, ToggleZoom};
+    use crate::workspace::{About, SplitRight, ToggleBottomDock, ToggleZoom};
 
     fn run_step(step: &str, window: &mut Window, cx: &mut App) {
         match step {
             "split" => window.dispatch_action(Box::new(SplitRight), cx),
             "bottom" => window.dispatch_action(Box::new(ToggleBottomDock), cx),
             "zoom" => window.dispatch_action(Box::new(ToggleZoom), cx),
-            "light" => window.dispatch_action(Box::new(ToggleTheme), cx),
+            // Set directly: an action dispatched before anything has focus misses the workspace.
+            "light" => kubyl_settings::Settings::update::<kubyl_ui::AppearanceSettings>(cx, |s| {
+                s.theme = kubyl_ui::ThemeChoice::Light
+            }),
             "about" => window.dispatch_action(Box::new(About), cx),
             "toast" => {
                 NotificationCenter::push(cx, Notification::success("Connected to kind-kubyl-dev"))
@@ -329,11 +343,12 @@ mod screenshot {
                 );
                 window.draw(cx).clear(cx);
                 window.dispatch_event(
-                    gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                         position,
                         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
                         modifiers: Default::default(),
                         touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
                     }),
                     cx,
                 );
@@ -561,6 +576,7 @@ mod screenshot {
         };
         let actions = std::env::var("KUBYL_SCREENSHOT_ACTIONS").unwrap_or_default();
         keep_awake();
+        let os = cx.platform_info().os;
         cx.spawn(async move |cx| {
             let settle = || sleep(Duration::from_millis(1500));
             settle().await;
@@ -569,7 +585,7 @@ mod screenshot {
             for step in actions.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(keys) = step.strip_prefix("keys=") {
                     for key in keys.split_whitespace() {
-                        let Ok(keystroke) = gpui::Keystroke::parse(key) else {
+                        let Ok(keystroke) = gpui::Keystroke::parse_with_os(key, os) else {
                             tracing::error!("bad keystroke {key}");
                             continue;
                         };

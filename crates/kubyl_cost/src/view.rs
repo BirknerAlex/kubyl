@@ -9,7 +9,6 @@ use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
     KeyBinding, Render, SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
 use kubyl_charts::{
@@ -27,8 +26,9 @@ use kubyl_cost_core::window::{Query, Window as CostWindow};
 use kubyl_kube::ConnectionManager;
 use kubyl_settings::State;
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, DataTable, Icon, IconName, KeyHints, SelectionScope,
-    TableDelegate, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Button, Colors, DataTable, EmptyState, Icon, IconName, KeyHints, Segment,
+    Segmented, SelectionScope, TableDelegate, dropdown_button, fonts, h_flex, sizes, u, v_flex,
+    view_bar,
 };
 
 use crate::service::{CostService, Data, Found};
@@ -363,51 +363,36 @@ impl CostView {
             .as_ref()
             .and_then(|s| s.read(cx).cluster(&self.cluster).map(|c| c.loading()))
             .unwrap_or(false);
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
+        view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
+            // The window toolbar shows the title; the view bar picks the window.
+            .child(Segmented::new().children(CostWindow::ALL.map(|window| {
+                Segment::new(
+                    SharedString::from(format!("cost-window-{}", window.param())),
+                    window.param(),
+                )
+                .selected(self.prefs.window == window)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_window(window, cx)))
+            })))
             .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .text_color(colors.text_dim)
-                    .child(Icon::new(IconName::Cloud).color(colors.accent))
-                    .child(
-                        div()
-                            .text_color(colors.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Cost"),
-                    )
-                    .child("·")
+                div()
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
                     .child(format!("last {}", self.prefs.window.label())),
             )
             .child(div().flex_1())
             .children(updated.map(|t| {
                 div()
                     .text_size(u(11.5))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child(t)
             }))
-            .children(CostWindow::ALL.map(|window| {
-                let selected = self.prefs.window == window;
-                div()
-                    .id(SharedString::from(format!(
-                        "cost-window-{}",
-                        window.param()
-                    )))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_window(window, cx)))
-                    .child(Chip::new(window.param()).selected(selected))
-            }))
             .child(
-                div()
-                    .id("cost-idle")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_idle(cx)))
-                    .child(Chip::new("include idle").selected(self.prefs.include_idle)),
+                Button::new("cost-idle")
+                    .label("Include idle")
+                    .selected(self.prefs.include_idle)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_idle(cx))),
             )
             .child(
                 Button::new("cost-refresh")
@@ -417,10 +402,8 @@ impl CostView {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
             )
             .child(
-                MenuButton::new("cost-menu")
-                    .ghost()
-                    .compact()
-                    .child(Icon::new(IconName::SlidersVertical).size(13.0))
+                dropdown_button("cost-menu", "Export", Some(IconName::Download), &colors)
+                    .flex_none()
                     .dropdown_menu(move |menu, _, _| {
                         let weak = weak.clone();
                         menu.item(PopupMenuItem::new("Export CSV…").on_click(move |_, _, cx| {
@@ -438,33 +421,37 @@ impl CostView {
                     value: String,
                     hint: String,
                     color: gpui::Hsla| {
+            // A KPI card like the overview's (`.kpi`).
             v_flex()
                 .id(id)
                 .flex_1()
                 .min_w(u(150.0))
-                .p(u(12.0))
+                .px(u(14.0))
+                .py(u(12.0))
                 .gap(u(2.0))
-                .rounded(u(8.0))
+                .rounded(u(sizes::RADIUS_PANEL))
                 .border_1()
-                .border_color(colors.border)
+                .border_color(colors.border_variant)
                 .bg(colors.panel)
                 .child(
                     div()
-                        .text_size(u(11.0))
-                        .text_color(colors.text_dim)
-                        .child(label.to_uppercase()),
+                        .text_size(u(12.0))
+                        .text_color(colors.text_faint)
+                        .child(label),
                 )
                 .child(
                     div()
-                        .font_family(fonts::MONO)
-                        .text_size(u(20.0))
+                        .mt(u(4.0))
+                        .text_size(u(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(value),
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(u(11.5))
-                        .text_color(colors.text_dim)
+                        .text_color(colors.text_muted)
                         .child(hint),
                 )
         };
@@ -485,9 +472,10 @@ impl CostView {
         };
         h_flex()
             .flex_none()
-            .gap(u(10.0))
-            .px(u(12.0))
-            .py(u(10.0))
+            .gap(u(12.0))
+            .px(u(18.0))
+            .pt(u(12.0))
+            .pb(u(12.0))
             .child(tile(
                 "cost-total",
                 "Total",
@@ -549,43 +537,29 @@ impl CostView {
                 }
             }
         };
+        let command = command.map(|command| {
+            div()
+                .max_w(u(560.0))
+                .p(u(10.0))
+                .rounded(u(sizes::RADIUS_CARD))
+                .bg(colors.surface)
+                .border_1()
+                .border_color(colors.border_variant)
+                .font_family(fonts::MONO)
+                .text_size(u(11.5))
+                .child(command)
+        });
         Some(
             v_flex()
                 .id("cost-empty")
                 .debug_selector(|| "cost-empty".into())
                 .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(u(10.0))
-                .p(u(24.0))
-                .child(Icon::new(IconName::Cloud).size(26.0).color(colors.text_dim))
                 .child(
-                    div()
-                        .text_size(u(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
+                    EmptyState::new(title)
+                        .icon(IconName::Cloud)
+                        .when(!body.is_empty(), |this| this.hint(body))
+                        .when_some(command, |this, command| this.action(command)),
                 )
-                .when(!body.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .max_w(u(560.0))
-                            .text_size(u(12.5))
-                            .text_color(colors.text_dim)
-                            .child(body),
-                    )
-                })
-                .children(command.map(|command| {
-                    div()
-                        .max_w(u(560.0))
-                        .p(u(10.0))
-                        .rounded(u(6.0))
-                        .bg(colors.elevated)
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.5))
-                        .child(command)
-                }))
                 .into_any_element(),
         )
     }
@@ -669,31 +643,49 @@ impl Render for CostView {
                     .child(
                         v_flex()
                             .flex_none()
-                            .mx(u(12.0))
-                            .mb(u(8.0))
-                            .p(u(12.0))
-                            .gap(u(6.0))
-                            .rounded(u(8.0))
+                            .mx(u(18.0))
+                            .mb(u(12.0))
+                            .rounded(u(sizes::RADIUS_PANEL))
                             .border_1()
-                            .border_color(colors.border)
+                            .border_color(colors.border_variant)
                             .bg(colors.panel)
+                            .overflow_hidden()
                             .debug_selector(|| "cost-chart".into())
-                            .child(div().text_size(u(11.0)).text_color(colors.text_dim).child(
-                                format!(
-                                    "COST OVER TIME · PER {}",
-                                    if data.query.window == CostWindow::Day {
-                                        "HOUR"
-                                    } else {
-                                        "DAY"
-                                    }
-                                ),
-                            ))
-                            .child(self.chart.clone()),
+                            .child(
+                                h_flex()
+                                    .h(u(38.0))
+                                    .px(u(14.0))
+                                    .border_b_1()
+                                    .border_color(colors.border_variant)
+                                    .text_size(u(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Cost over time")
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_size(u(11.5))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(colors.text_faint)
+                                            .child(if data.query.window == CostWindow::Day {
+                                                "per hour"
+                                            } else {
+                                                "per day"
+                                            }),
+                                    ),
+                            )
+                            .child(div().px(u(14.0)).py(u(12.0)).child(self.chart.clone())),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
+                            .mx(u(18.0))
+                            .mb(u(16.0))
+                            .rounded(u(sizes::RADIUS_PANEL))
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .bg(colors.panel)
+                            .overflow_hidden()
                             .flex()
                             .debug_selector(|| "cost-table".into())
                             .child(self.table.clone()),

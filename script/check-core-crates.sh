@@ -3,7 +3,7 @@
 # directly or through another crate. Run from the repository root; CI runs it on every push.
 set -euo pipefail
 
-forbidden='^(gpui-pre|gpui-pre-platform|gpui-component|gpui-base|kubyl_ui|kubyl_core) '
+forbidden='^(gpui|gpui_platform|gpui-pre|gpui-pre-platform|gpui-component|gpui-base|kubyl_ui|kubyl_core) '
 status=0
 for manifest in crates/kubyl_base/Cargo.toml crates/kubyl_*_core/Cargo.toml; do
   [ -f "$manifest" ] || continue

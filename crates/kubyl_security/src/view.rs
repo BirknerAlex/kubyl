@@ -6,10 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, Render, SharedString, Subscription, Task, Window, actions, div, prelude::*,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, Render,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
@@ -27,8 +26,10 @@ use kubyl_security_core::kinds::{GROUP, View};
 use kubyl_security_core::model::{Counts, Severity};
 use kubyl_security_core::{install, table};
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, DataTable, DataTableEvent, Icon, IconName, KeyHints,
-    SelectionScope, StatusPill, TableDelegate, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Button, Colors, DataTable, DataTableEvent, EmptyState, FilterChip, Icon,
+    IconName, KeyHints, KvList, Pill, Segment, Segmented, SelectionScope, StatusPill,
+    TableDelegate, dropdown_button, filter_field, fonts, h_flex, kv_text, u, v_flex, view_bar,
+    vsep,
 };
 use serde_json::Value;
 
@@ -591,45 +592,28 @@ impl SecurityView {
 
     // ----- Rendering -----
 
+    /// The view switcher as a segmented control (`.seg`), with a red count of critical
+    /// findings per view.
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.colors().clone();
         let caps = self.caps(cx);
-        h_flex()
-            .flex_none()
-            .h(u(32.0))
-            .px(u(12.0))
-            .gap(u(4.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .children(View::ALL.into_iter().map(|view| {
-                let active = view == self.view;
-                h_flex()
-                    .id(SharedString::from(format!("security-tab-{}", view.id())))
-                    .px(u(10.0))
-                    .h_full()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(u(12.5))
-                    .text_color(if active { colors.text } else { colors.text_dim })
-                    .when(active, |this| this.border_b_2().border_color(colors.accent))
-                    .when(!view.served(&caps) && self.discovered(cx), |this| {
-                        this.text_color(colors.text_faint)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| this.show(view, window, cx)))
-                    .child(view.label())
-                    .children((self.view_criticals[view_index(view)] > 0).then(|| {
-                        div()
-                            .ml(u(6.0))
-                            .px(u(5.0))
-                            .rounded(u(8.0))
-                            .bg(colors.red)
-                            .text_size(u(10.5))
-                            .font_family(fonts::MONO)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.on_accent)
-                            .child(self.view_criticals[view_index(view)].to_string())
-                    }))
-            }))
+        let discovered = self.discovered(cx);
+        Segmented::new().children(View::ALL.into_iter().map(|view| {
+            let criticals = self.view_criticals[view_index(view)];
+            let segment = Segment::new(
+                SharedString::from(format!("security-tab-{}", view.id())),
+                view.label(),
+            )
+            .selected(view == self.view)
+            .when(criticals > 0, |this| {
+                this.count(criticals.to_string())
+                    .count_tone(kubyl_core::Tone::Bad)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.show(view, window, cx)));
+            div()
+                .flex_none()
+                .when(!view.served(&caps) && discovered, |this| this.opacity(0.6))
+                .child(segment)
+        }))
     }
 
     fn render_summary(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -651,45 +635,34 @@ impl SecurityView {
                 ]
                 .map(|severity| {
                     let selected = self.filter.severity == Some(severity);
-                    let color = severity_color(severity, &colors);
-                    h_flex()
-                        .id(SharedString::from(format!(
-                            "security-sev-{}",
-                            severity.label()
-                        )))
-                        .gap(u(5.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.filter.severity = if this.filter.severity == Some(severity) {
-                                None
-                            } else {
-                                Some(severity)
-                            };
-                            this.rebuild(cx);
-                        }))
-                        .child(Chip::new(severity.label()).dot(color).selected(selected))
-                        .child(
-                            div()
-                                .font_family(fonts::MONO)
-                                .text_size(u(12.0))
-                                .text_color(color)
-                                .child(totals.get(severity).to_string()),
-                        )
+                    FilterChip::new(
+                        SharedString::from(format!("security-sev-{}", severity.label())),
+                        severity.label(),
+                    )
+                    .dot(severity_color(severity, &colors))
+                    .count(totals.get(severity))
+                    .selected(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter.severity = if this.filter.severity == Some(severity) {
+                            None
+                        } else {
+                            Some(severity)
+                        };
+                        this.rebuild(cx);
+                    }))
                 }),
             )
             .child(div().flex_1())
             .when(self.filter.severity.is_some(), |this| {
                 this.child(
-                    div()
-                        .id("security-clear")
-                        .text_size(u(12.0))
-                        .text_color(colors.accent)
-                        .cursor_pointer()
+                    Button::new("security-clear")
+                        .ghost()
+                        .small()
+                        .label("Clear")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.filter.severity = None;
                             this.rebuild(cx);
-                        }))
-                        .child("Clear"),
+                        })),
                 )
             })
     }
@@ -712,25 +685,11 @@ impl SecurityView {
         namespaces.sort();
         namespaces.dedup();
         let current = self.filter.namespace.clone();
-        let label = match &current {
-            Some(ns) => format!("Namespace: {ns}"),
-            None => "All namespaces".to_string(),
-        };
-        let namespace_menu = MenuButton::new("security-namespace")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .text_color(if current.is_some() {
-                        colors.chip_selected_text
-                    } else {
-                        colors.text_muted
-                    })
-                    .child(label)
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let label = current
+            .clone()
+            .unwrap_or_else(|| "All namespaces".to_string());
+        let namespace_menu = dropdown_button("security-namespace", label, None, &colors)
+            .flex_none()
             .dropdown_menu({
                 let weak = weak.clone();
                 move |menu, _, _| {
@@ -769,10 +728,8 @@ impl SecurityView {
             });
         let menu = {
             let weak = weak.clone();
-            MenuButton::new("security-menu")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::SlidersVertical).size(13.0))
+            dropdown_button("security-menu", "Export", Some(IconName::Download), &colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let weak = weak.clone();
                     menu.item(PopupMenuItem::new("Export CSV…").on_click(move |_, _, cx| {
@@ -785,54 +742,27 @@ impl SecurityView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let filter = div()
-            .flex_none()
-            .w(u(180.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.0))
-            .child(Icon::new(IconName::Funnel).size(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.filter_input).appearance(false)),
-            );
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
+        let filter = filter_field(focused, &colors).max_w(u(320.0)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&self.filter_input).appearance(false)),
+        );
+        view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
+            .child(self.render_tabs(cx))
             .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .text_color(colors.text_dim)
-                    .child(Icon::new(IconName::Shield).color(colors.accent))
-                    .child(
-                        div()
-                            .text_color(colors.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Security"),
-                    )
-                    .child("·")
+                div()
+                    .flex_none()
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
                     .child(format!("{count} {}", self.view.label().to_lowercase())),
             )
+            .child(vsep(&colors))
+            .child(filter)
             .child(div().flex_1())
             .child(namespace_menu)
-            .child(filter)
             .child(menu)
     }
 
@@ -905,7 +835,7 @@ impl SecurityView {
                 .overflow_y_scroll()
                 .bg(colors.panel)
                 .border_l_1()
-                .border_color(colors.border)
+                .border_color(colors.border_variant)
                 .child(
                     v_flex()
                         .px(u(14.0))
@@ -930,8 +860,11 @@ impl SecurityView {
                                         Severity::Low,
                                     ]
                                     .map(|s| {
-                                        Chip::new(format!("{} {}", counts.get(s), s.label()))
-                                            .dot(severity_color(s, &colors))
+                                        Pill::new(
+                                            format!("{} {}", counts.get(s), s.label()),
+                                            Tone::Neutral,
+                                        )
+                                        .color(severity_color(s, &colors))
                                     }),
                                 )
                                 .child(div().flex_1())
@@ -948,27 +881,18 @@ impl SecurityView {
                                 }),
                         ),
                 )
-                .child(
-                    v_flex()
-                        .px(u(14.0))
-                        .py(u(10.0))
-                        .gap(u(4.0))
-                        .text_size(u(12.0))
-                        .border_b_1()
-                        .border_color(colors.border_variant)
-                        .children(facts.into_iter().map(|(k, v)| {
-                            h_flex()
-                                .gap(u(8.0))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(u(96.0))
-                                        .text_color(colors.text_dim)
-                                        .child(k),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(v))
-                        })),
-                )
+                .when(!facts.is_empty(), |this| {
+                    this.child(
+                        div().px(u(14.0)).pt(u(10.0)).child(
+                            facts
+                                .into_iter()
+                                .enumerate()
+                                .fold(KvList::new(), |list, (i, (k, v))| {
+                                    list.row(k, kv_text(("security-fact", i), v))
+                                }),
+                        ),
+                    )
+                })
                 .child(v_flex().px(u(14.0)).py(u(10.0)).child(body))
                 .into_any_element(),
         )
@@ -982,30 +906,9 @@ impl SecurityView {
             .unwrap_or_default();
         let command = install::command();
         let copy = command.clone();
-        v_flex()
-            .id("security-missing")
-            .debug_selector(|| "security-missing".into())
-            .flex_1()
+        let actions = v_flex()
             .items_center()
-            .justify_center()
             .gap(u(12.0))
-            .p(u(24.0))
-            .child(Icon::new(IconName::Shield).size(28.0).color(colors.text_dim))
-            .child(
-                div()
-                    .text_size(u(14.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Trivy Operator isn't installed in this cluster"),
-            )
-            .child(
-                div()
-                    .max_w(u(520.0))
-                    .text_size(u(12.5))
-                    .text_color(colors.text_dim)
-                    .child(format!(
-                        "The Security Center shows what Trivy Operator finds: vulnerabilities in images, misconfigurations of workloads, exposed secrets and risky Roles. Its report resources ({GROUP}) aren't served here."
-                    )),
-            )
             .child(
                 h_flex()
                     .gap(u(8.0))
@@ -1016,7 +919,9 @@ impl SecurityView {
                                 .primary()
                                 .icon(IconName::Download)
                                 .label(format!("Install into {}…", install::NAMESPACE))
-                                .on_click(cx.listener(|this, _, window, cx| this.install(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.install(window, cx)),
+                                ),
                         )
                     })
                     .child(
@@ -1024,8 +929,13 @@ impl SecurityView {
                             .icon(IconName::Copy)
                             .label("Copy command")
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                                NotificationCenter::push(cx, Notification::info("Copied the install command."));
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy.clone(),
+                                ));
+                                NotificationCenter::push(
+                                    cx,
+                                    Notification::info("Copied the install command."),
+                                );
                             }),
                     ),
             )
@@ -1049,6 +959,18 @@ impl SecurityView {
                     .text_size(u(11.5))
                     .whitespace_normal()
                     .child(command),
+            );
+        v_flex()
+            .id("security-missing")
+            .debug_selector(|| "security-missing".into())
+            .flex_1()
+            .child(
+                EmptyState::new("Trivy Operator isn't installed in this cluster")
+                    .icon(IconName::Shield)
+                    .hint(format!(
+                        "The Security Center shows what Trivy Operator finds: vulnerabilities in images, misconfigurations of workloads, exposed secrets and risky Roles. Its report resources ({GROUP}) aren't served here."
+                    ))
+                    .action(actions),
             )
             .into_any_element()
     }
@@ -1119,7 +1041,7 @@ fn severity_color(severity: Severity, colors: &Colors) -> gpui::Hsla {
         Severity::Critical => colors.red,
         Severity::High => colors.orange,
         Severity::Medium => colors.yellow,
-        Severity::Low => colors.accent,
+        Severity::Low => colors.grey,
         Severity::Unknown => colors.text_dim,
     }
 }
@@ -1406,7 +1328,6 @@ impl Render for SecurityView {
             return base.child(self.render_missing(cx)).into_any_element();
         }
         let toolbar = self.render_toolbar(window, cx);
-        let tabs = self.render_tabs(cx);
         let summary = self.render_summary(cx);
         let problems = self.feed.read(cx).problems(cx);
         let details = self.render_findings(cx);
@@ -1435,7 +1356,6 @@ impl Render for SecurityView {
             ("/".into(), "Filter".into()),
         ];
         base.child(toolbar)
-            .child(tabs)
             .child(summary)
             .children(
                 (!problems.is_empty() && self.rows.borrow().len() > 0)

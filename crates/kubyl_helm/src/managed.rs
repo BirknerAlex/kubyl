@@ -11,7 +11,7 @@ use kubyl_helm_core::release::managed_by;
 use kubyl_resources::{
     ResourceSelection, ResourceStore, ResourceStores, StoreHandle, StoreKey, object_key,
 };
-use kubyl_ui::{ActiveColors, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, IconName, Section, StatusPill, fonts, h_flex, kv_link, u, v_flex};
 use serde_json::Value;
 
 use crate::service::{Helm, HelmLease};
@@ -150,16 +150,15 @@ impl Render for ManagedSection {
                 h_flex()
                     .gap(u(6.0))
                     .child(
-                        widgets::link("helm-managed-link", label, &colors, move |_, window, cx| {
+                        kv_link("helm-managed-link", label, &colors, move |_, window, cx| {
                             crate::release::open(&cluster, &row, None, window, cx)
                         })
                         .font_family(fonts::MONO)
                         .text_size(u(12.0)),
                     )
-                    .child(widgets::pill(
+                    .child(StatusPill::new(
                         status.clone(),
                         crate::releases::status_tone(&status),
-                        &colors,
                     ))
                     .into_any_element()
             }
@@ -169,8 +168,8 @@ impl Render for ManagedSection {
                 .child(label)
                 .into_any_element(),
         };
-        widgets::section("Helm", &colors)
-            .child(
+        widgets::plain_section()
+            .child(Section::new("section-helm", "Helm").child(
                 v_flex()
                     .gap(u(6.0))
                     .child(
@@ -186,7 +185,7 @@ impl Render for ManagedSection {
                         "The next helm upgrade reverts changes made here: change the release's values instead.",
                         &colors,
                     )),
-            )
+            ))
             .into_any_element()
     }
 }

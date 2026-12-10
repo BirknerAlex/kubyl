@@ -11,7 +11,6 @@ use gpui::{
     HighlightStyle, IntoElement, Render, ScrollHandle, SharedString, StyledText, Subscription,
     Window, div, prelude::*, px,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
@@ -496,53 +495,44 @@ impl SettingsView {
                 let weak = cx.weak_entity();
                 let options = options.clone();
                 let nullable = *nullable;
-                MenuButton::new(SharedString::from(format!("choice-{key}")))
-                    .outline()
-                    .compact()
-                    .child(
-                        h_flex()
-                            .gap(u(6.0))
-                            .text_size(u(12.5))
-                            .child(
-                                div()
-                                    .max_w(u(220.0))
-                                    .truncate()
-                                    .child(current.clone().unwrap_or_else(|| "not set".into())),
-                            )
-                            .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        menu = menu.max_h(px(420.0)).scrollable(true);
-                        let pick = |value: Option<String>| {
-                            let weak = weak.clone();
-                            let path = path.clone();
-                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                let value = value.clone().map(Value::String);
-                                weak.update(cx, |this, cx| this.set(path.clone(), value, cx))
-                                    .ok();
-                            }
+                kubyl_ui::dropdown_button(
+                    SharedString::from(format!("choice-{key}")),
+                    current.clone().unwrap_or_else(|| "not set".into()),
+                    None,
+                    &cx.colors().clone(),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.max_h(px(420.0)).scrollable(true);
+                    let pick = |value: Option<String>| {
+                        let weak = weak.clone();
+                        let path = path.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let value = value.clone().map(Value::String);
+                            weak.update(cx, |this, cx| this.set(path.clone(), value, cx))
+                                .ok();
+                        }
+                    };
+                    if nullable {
+                        menu = menu.item(
+                            PopupMenuItem::new("not set")
+                                .checked(current.is_none())
+                                .on_click(pick(None)),
+                        );
+                    }
+                    for option in &options {
+                        let label = match &option.description {
+                            Some(d) => format!("{} — {}", option.value, strip_ticks(d)),
+                            None => option.value.clone(),
                         };
-                        if nullable {
-                            menu = menu.item(
-                                PopupMenuItem::new("not set")
-                                    .checked(current.is_none())
-                                    .on_click(pick(None)),
-                            );
-                        }
-                        for option in &options {
-                            let label = match &option.description {
-                                Some(d) => format!("{} — {}", option.value, strip_ticks(d)),
-                                None => option.value.clone(),
-                            };
-                            menu = menu.item(
-                                PopupMenuItem::new(label)
-                                    .checked(current.as_deref() == Some(option.value.as_str()))
-                                    .on_click(pick(Some(option.value.clone()))),
-                            );
-                        }
-                        menu
-                    })
-                    .into_any_element()
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(current.as_deref() == Some(option.value.as_str()))
+                                .on_click(pick(Some(option.value.clone()))),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element()
             }
             Control::Integer { .. } | Control::Number { .. } => match self.inputs.get(&key) {
                 Some(input) => div()

@@ -7,11 +7,11 @@ use kubyl_core::Gvk;
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::format::parse_quantity;
 use kubyl_resources::vpa::{self, Resources, Vpa};
-use kubyl_ui::{Colors, fonts, h_flex, u, v_flex};
+use kubyl_ui::{Colors, KvList, fonts, h_flex, u, v_flex};
 use serde_json::Value;
 
-use super::parts::{Wrapped, card, empty, kv_row, list, mono_link, text, text_at};
-use super::{DetailsContent, Target, section};
+use super::parts::{Wrapped, card, empty, list, mono_link, text, text_at};
+use super::{DetailsContent, Target, bare_section, section};
 
 impl DetailsContent {
     /// The target's served resource, from discovery (any kind with a pod template works).
@@ -59,7 +59,7 @@ impl DetailsContent {
     ) -> Vec<AnyElement> {
         let parsed = Vpa::parse(object);
         let workload = self.named("target", cx).into_iter().next();
-        let mut facts = v_flex().gap(u(4.0));
+        let mut facts = KvList::new().label_width(86.0);
         match (&parsed.target, self.vpa_target_gvr(target, &parsed, cx)) {
             (Some(t), Some(gvr)) => {
                 let reference = kubyl_core::ResourceRef::object(
@@ -68,9 +68,8 @@ impl DetailsContent {
                     target.namespace.clone(),
                     t.name.clone(),
                 );
-                facts = facts.child(kv_row(
+                facts = facts.row(
                     "Workload",
-                    86.0,
                     h_flex()
                         .gap(u(6.0))
                         .child(text(t.kind.clone(), colors.text_dim).flex_none())
@@ -78,25 +77,15 @@ impl DetailsContent {
                         .when(self.has_named("target") && workload.is_none(), |this| {
                             this.child(text("not found", colors.yellow))
                         }),
-                    colors,
-                ));
+                );
             }
             (Some(t), None) => {
-                facts = facts.child(kv_row(
+                facts = facts.row(
                     "Workload",
-                    86.0,
                     text(format!("{} {}", t.kind, t.name), colors.text),
-                    colors,
-                ));
+                );
             }
-            (None, _) => {
-                facts = facts.child(kv_row(
-                    "Workload",
-                    86.0,
-                    text("none", colors.text_dim),
-                    colors,
-                ))
-            }
+            (None, _) => facts = facts.row("Workload", text("none", colors.text_dim)),
         }
         let mode_note = match parsed.update_mode.as_str() {
             "Off" => " · recommendations only",
@@ -105,13 +94,11 @@ impl DetailsContent {
             "InPlaceOrRecreate" => " · resized in place where possible",
             _ => "",
         };
-        facts = facts.child(kv_row(
+        facts = facts.row(
             "Update mode",
-            86.0,
             text(format!("{}{mode_note}", parsed.update_mode), colors.text),
-            colors,
-        ));
-        let mut out = vec![section("Target", colors).child(facts).into_any_element()];
+        );
+        let mut out = vec![bare_section("Target").child(facts).into_any_element()];
 
         // One card per container of the template (or of the recommendation, without one).
         let requests = workload
@@ -163,9 +150,9 @@ impl DetailsContent {
                 let header = |label: &'static str| {
                     div()
                         .flex_1()
-                        .text_size(u(10.5))
-                        .text_color(colors.text_dim)
-                        .child(label.to_uppercase())
+                        .text_size(u(11.0))
+                        .text_color(colors.text_faint)
+                        .child(label)
                 };
                 let mut grid = v_flex().gap(u(3.0)).child(
                     h_flex()

@@ -2,20 +2,19 @@
 
 use std::rc::Rc;
 
-use gpui::{App, ClickEvent, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
-use kubyl_ui::{ActiveColors, h_flex, u};
+use gpui::{App, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
+use kubyl_ui::{Segment, Segmented};
 
 pub use kubyl_charts_core::time::TimeRange;
 
 type OnChange = Rc<dyn Fn(TimeRange, &mut Window, &mut App)>;
 
-/// The segmented `15m 1h 6h 24h 7d` control.
+/// The segmented `15m 1h 6h 24h 7d` control, drawn with the shared [`Segmented`].
 #[derive(IntoElement)]
 pub struct TimeRangePicker {
     id: SharedString,
     selected: TimeRange,
     disabled: bool,
-    compact: bool,
     on_change: Option<OnChange>,
 }
 
@@ -25,14 +24,12 @@ impl TimeRangePicker {
             id: id.into(),
             selected,
             disabled: false,
-            compact: false,
             on_change: None,
         }
     }
 
-    /// Smaller, for section headers in the details dock.
-    pub fn compact(mut self) -> Self {
-        self.compact = true;
+    /// Kept for callers: the shared segmented control has one size everywhere.
+    pub fn compact(self) -> Self {
         self
     }
 
@@ -49,43 +46,28 @@ impl TimeRangePicker {
 }
 
 impl RenderOnce for TimeRangePicker {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.colors().clone();
-        h_flex()
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let disabled = self.disabled;
+        div()
             .flex_none()
-            .border_1()
-            .border_color(colors.border)
-            .rounded(u(5.0))
-            .overflow_hidden()
-            .text_size(u(if self.compact { 11.0 } else { 12.0 }))
-            .children(TimeRange::ALL.into_iter().map(|range| {
-                let selected = range == self.selected && !self.disabled;
-                let on_change = self.on_change.clone();
-                div()
-                    .id(SharedString::from(format!("{}-{}", self.id, range.label())))
-                    .px(u(if self.compact { 5.0 } else { 9.0 }))
-                    .py(u(if self.compact { 1.0 } else { 3.0 }))
-                    .map(|this| {
-                        if selected {
-                            this.bg(colors.chip_selected_background)
-                                .text_color(colors.chip_selected_text)
-                        } else if self.disabled {
-                            this.text_color(colors.text_faint)
-                        } else {
-                            this.text_color(colors.text_dim)
-                                .hover(|this| this.bg(colors.hover))
-                                .cursor_pointer()
-                        }
-                    })
-                    .when(!self.disabled, |this| {
-                        this.on_click(move |_: &ClickEvent, window, cx| {
+            .when(disabled, |this| this.opacity(0.5))
+            .child(
+                Segmented::new().children(TimeRange::ALL.into_iter().map(|range| {
+                    let on_change = self.on_change.clone();
+                    Segment::new(
+                        SharedString::from(format!("{}-{}", self.id, range.label())),
+                        range.label(),
+                    )
+                    .selected(range == self.selected && !disabled)
+                    .when(!disabled, |this| {
+                        this.on_click(move |_, window, cx| {
                             if let Some(on_change) = &on_change {
                                 on_change(range, window, cx);
                             }
                         })
                     })
-                    .child(range.label())
-            }))
+                })),
+            )
     }
 }
 

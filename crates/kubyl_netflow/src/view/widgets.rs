@@ -1,13 +1,10 @@
 //! Small pieces of the Network Flows view (board 18).
 
-use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString, Window,
-    div, prelude::*,
-};
+use gpui::{AnyElement, App, Hsla, IntoElement, div, prelude::*};
 use jiff::Timestamp;
 use kubyl_core::{ClusterId, ResourceRef};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{Colors, Icon, IconName, Selectable, fonts, h_flex, u, v_flex};
+use kubyl_ui::{Colors, Icon, IconName, h_flex, u};
 
 use crate::model::{PolicyRef, PolicySummary, Verdict};
 
@@ -45,40 +42,30 @@ pub fn verdict_color(verdict: Verdict, colors: &Colors) -> Hsla {
     }
 }
 
-/// `● dropped`.
-pub fn verdict_pill(verdict: Verdict, colors: &Colors) -> AnyElement {
-    let color = verdict_color(verdict, colors);
-    h_flex()
-        .gap(u(6.0))
-        .text_color(color)
-        .child(div().flex_none().size(u(7.0)).rounded_full().bg(color))
-        .child(verdict.label())
-        .into_any_element()
-}
-
-/// The Policy column: a shield for named denials, red for blocked flows.
+/// The Policy column: tertiary text after a fixed 14 pt icon slot (a shield for named
+/// denials, empty otherwise), so every row's text starts at the same x. Red stays on the
+/// verdict.
 pub fn policy_cell(summary: &PolicySummary, colors: &Colors) -> AnyElement {
-    let text = summary.text();
-    match summary {
-        PolicySummary::DeniedBy(_) => h_flex()
-            .min_w_0()
-            .gap(u(5.0))
-            .text_color(colors.red)
-            .child(Icon::new(IconName::Shield).size(11.0).color(colors.red))
-            .child(div().min_w_0().truncate().child(text))
-            .into_any_element(),
-        PolicySummary::Isolated(_) | PolicySummary::Reason(_) => div()
-            .min_w_0()
-            .truncate()
-            .text_color(colors.red)
-            .child(text)
-            .into_any_element(),
-        PolicySummary::AllowedBy(_) => div().min_w_0().truncate().child(text).into_any_element(),
-        PolicySummary::None => div()
-            .text_color(colors.text_faint)
-            .child("—")
-            .into_any_element(),
-    }
+    let slot = div().flex_none().w(u(14.0)).flex().items_center();
+    let (slot, text) = match summary {
+        PolicySummary::DeniedBy(_) => (
+            slot.child(
+                Icon::new(IconName::Shield)
+                    .size(11.0)
+                    .color(colors.text_faint),
+            ),
+            summary.text(),
+        ),
+        PolicySummary::None => (slot, "—".to_string()),
+        _ => (slot, summary.text()),
+    };
+    h_flex()
+        .min_w_0()
+        .gap(u(4.0))
+        .text_color(colors.text_faint)
+        .child(slot)
+        .child(div().min_w_0().truncate().child(text))
+        .into_any_element()
 }
 
 /// `14:02:31.482` (local), with the date when it isn't today.
@@ -86,6 +73,16 @@ pub fn clock(time: Timestamp, today: jiff::civil::Date) -> String {
     let local = time.to_zoned(jiff::tz::TimeZone::system());
     if local.date() == today {
         local.strftime("%H:%M:%S%.3f").to_string()
+    } else {
+        local.strftime("%m-%d %H:%M:%S").to_string()
+    }
+}
+
+/// `14:02:31` (local), with the date when it isn't today: a folded row's second.
+pub fn clock_seconds(time: Timestamp, today: jiff::civil::Date) -> String {
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    if local.date() == today {
+        local.strftime("%H:%M:%S").to_string()
     } else {
         local.strftime("%m-%d %H:%M:%S").to_string()
     }
@@ -162,139 +159,6 @@ pub fn count(value: usize) -> String {
 /// `1 flow`, `3 flows`.
 pub fn plural(value: usize, one: &str, many: &str) -> String {
     format!("{} {}", count(value), if value == 1 { one } else { many })
-}
-
-/// A details section: `TITLE` and its content.
-pub fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The id scopes the selectable text inside to this section.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    v_flex()
-        .id(id)
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
-}
-
-/// Key/value rows with a fixed key column.
-pub fn kv(rows: Vec<(SharedString, AnyElement)>, key_width: f32, colors: &Colors) -> AnyElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().map(|(key, value)| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(key_width))
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            SharedString::from(format!("{key}-key")),
-                            key.clone(),
-                        )),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(value))
-        }))
-        .into_any_element()
-}
-
-/// Monospace text that can be selected and copied.
-pub fn mono(text: impl Into<SharedString>, colors: &Colors) -> gpui::Div {
-    let text = text.into();
-    div()
-        .min_w_0()
-        .truncate()
-        .font_family(fonts::MONO)
-        .text_size(u(11.5))
-        .text_color(colors.text)
-        .child(Selectable::new(text.clone(), text))
-}
-
-/// A small bordered button (`This connection`).
-pub fn button(
-    id: impl Into<ElementId>,
-    icon: Option<IconName>,
-    label: impl Into<SharedString>,
-    primary: bool,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, fg, border) = if primary {
-        (colors.accent, colors.on_accent, colors.accent)
-    } else {
-        (colors.button_background, colors.text, colors.border)
-    };
-    let hover = colors.hover;
-    h_flex()
-        .id(id.into())
-        .flex_none()
-        .h(u(24.0))
-        .px(u(9.0))
-        .gap(u(6.0))
-        .rounded(u(5.0))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_color(fg)
-        .text_size(u(12.0))
-        .cursor_pointer()
-        .when(!primary, |this| this.hover(move |s| s.bg(hover)))
-        .when_some(icon, |this, icon| {
-            this.child(Icon::new(icon).size(12.0).color(fg))
-        })
-        .child(label.into())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-}
-
-/// A text link.
-pub fn link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .min_w_0()
-        .truncate()
-        .text_color(colors.accent)
-        .cursor_pointer()
-        .hover(|s| s.underline())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-        .child(label.into())
-}
-
-pub fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(u(24.0))
-        .text_color(colors.text_dim)
-        .text_size(u(12.5))
-        .child(message.into())
-        .into_any_element()
 }
 
 #[cfg(test)]

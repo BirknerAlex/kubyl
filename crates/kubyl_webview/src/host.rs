@@ -17,7 +17,7 @@ use std::rc::{Rc, Weak};
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, Window, point, px, size,
+    InspectorElementId, LayoutId, Pixels, Size, Style, Window, point, px, size,
 };
 use gpui_component::WindowExt as _;
 
@@ -204,14 +204,6 @@ pub struct WebContent {
 impl WebContent {
     pub fn new(embedded: Rc<Embedded>) -> Self {
         Self { embedded }
-    }
-}
-
-impl IntoElement for WebContent {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

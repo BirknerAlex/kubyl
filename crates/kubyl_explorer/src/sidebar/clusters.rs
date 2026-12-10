@@ -1,8 +1,10 @@
-//! The Clusters section: one root per context, with the kinds the cluster serves grouped like
-//! the mockup (Workloads, Network…, Custom Resources by API group).
+//! The Clusters section: the active cluster's navigation, with the kinds it serves grouped like
+//! the mockup (Insights, Workloads, Network…, Custom Resources by API group). The cluster is
+//! picked in the scope card above the sidebar or the cluster picker (`SwitchCluster`).
 //!
-//! Collapsed roots don't connect. Kinds the user may not `list` are hidden, and so are empty
-//! groups. Counts come from metadata-only watches of the kinds in expanded groups.
+//! Clusters active in an earlier session connect on start. Kinds the user may not `list` are
+//! hidden, and so are empty groups. Counts come from metadata-only watches of the kinds in
+//! expanded groups.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,22 +13,17 @@ use gpui::{
     KeyBinding, Render, SharedString, Subscription, WeakEntity, Window, actions, div, prelude::*,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::ContextMenuExt as _;
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ActiveContext, ClusterId, Gvr, ResourceRef, ViewKind, ViewRegistry, ViewRequest};
 use kubyl_kube::access::AccessQuery;
 use kubyl_kube::{ConnectionEvent, ConnectionManager, ConnectionState};
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
 use kubyl_settings::{Settings, State};
-use kubyl_ui::{
-    ActiveColors, Colors, Icon, IconName, ProdBadge, SectionHeader, StatusDot, TreeRow, fonts,
-    h_flex, u, v_flex,
-};
+use kubyl_ui::{ActiveColors, Colors, Icon, IconName, TreeRow, problem_badge, u, v_flex};
 
 use crate::catalog::{self, CUSTOM, RowBadge, TreeKind, ViewEntry, ViewRow};
-use crate::groups::SidebarGroups;
 use crate::rbac::{RBAC_RETRY, RbacRequests};
-use crate::settings::{ClusterOrder, ExplorerSettings, TreeState};
+use crate::settings::{ExplorerSettings, TreeState};
 
 actions!(
     explorer_tree,
@@ -63,13 +60,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
 /// A row of the cluster tree.
 #[derive(Clone, Debug)]
 enum Item {
-    /// A user-created folder that groups cluster roots (`New Group` in the section header).
-    UserGroup {
-        id: String,
-        name: SharedString,
-        expanded: bool,
-    },
-    Root(ClusterId),
+    /// A plain section title in the navigation (`Cluster`).
+    Heading(SharedString),
     Status {
         cluster: ClusterId,
         text: SharedString,
@@ -109,8 +101,7 @@ enum Item {
 impl Item {
     fn id(&self) -> String {
         match self {
-            Item::UserGroup { id, .. } => format!("user-group|{id}"),
-            Item::Root(c) => format!("root|{c}"),
+            Item::Heading(label) => format!("heading|{label}"),
             Item::Status { cluster, .. } => format!("status|{cluster}"),
             Item::Group { cluster, id, .. } => format!("group|{cluster}|{id}"),
             Item::Kind { cluster, kind, .. } => match kind.via {
@@ -122,56 +113,6 @@ impl Item {
             Item::Row { cluster, row, .. } => format!("row|{cluster}|{}", row.id),
         }
     }
-
-    /// `None` for a `UserGroup` header, which isn't itself scoped to a cluster.
-    fn cluster(&self) -> Option<&ClusterId> {
-        match self {
-            Item::UserGroup { .. } => None,
-            Item::Root(c) => Some(c),
-            Item::Status { cluster, .. }
-            | Item::Group { cluster, .. }
-            | Item::Kind { cluster, .. }
-            | Item::View { cluster, .. }
-            | Item::Row { cluster, .. } => Some(cluster),
-        }
-    }
-}
-
-/// Payload while a cluster root is dragged onto a sidebar folder.
-#[derive(Clone)]
-struct DraggedCluster {
-    cluster: ClusterId,
-    label: SharedString,
-}
-
-/// Payload while a sidebar folder is dragged to reorder the folders.
-#[derive(Clone)]
-struct DraggedGroup {
-    id: String,
-    name: SharedString,
-}
-
-struct ClusterDragPreview {
-    label: SharedString,
-    icon: IconName,
-}
-
-impl Render for ClusterDragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors();
-        h_flex()
-            .px(u(8.0))
-            .py(u(3.0))
-            .gap(u(6.0))
-            .rounded(u(4.0))
-            .bg(colors.elevated)
-            .border_1()
-            .border_color(colors.accent)
-            .text_size(u(12.0))
-            .text_color(colors.text)
-            .child(Icon::new(self.icon).size(12.0).color(colors.accent))
-            .child(self.label.clone())
-    }
 }
 
 /// Open sections per window, so the Explorer header's search button reaches them.
@@ -180,65 +121,66 @@ pub(crate) struct Sections(pub Vec<(AnyWindowHandle, WeakEntity<ClustersSection>
 
 impl gpui::Global for Sections {}
 
+/// Per whole-object store and namespace: the store generation and whether objects fail.
+type ProblemCache = HashMap<(StoreKey, Option<String>), (u64, usize)>;
+
 pub struct ClustersSection {
     state: TreeState,
     selected: Option<String>,
     filter: Option<Entity<InputState>>,
     counts: HashMap<StoreKey, StoreHandle>,
+    /// How many of a kind's loaded objects are failing, per whole-object store and
+    /// namespace, cached by the store's generation.
+    problems: std::cell::RefCell<ProblemCache>,
     rbac_requested: RbacRequests,
     /// Expanded roots already connected at startup (a later manual disconnect sticks).
     started: HashSet<ClusterId>,
     focus: FocusHandle,
-    /// The clusters outside the folders, in the order last shown (what moving one reorders).
-    visible_ungrouped: Vec<String>,
-    /// Every cluster shown (in folders or not), for ordering the members of a folder.
-    visible_roots: HashSet<String>,
+    /// The cluster and namespace the counts use: the title bar's, except that a tab of one
+    /// object (its YAML, its logs) doesn't move it to the object's namespace.
+    scope: Option<(ClusterId, Option<String>)>,
     _count_observers: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// Marks where a dragged row lands: under the target when it comes from above it in the same
-/// list (it takes the target's place), over it otherwise.
-fn drop_border(
-    style: gpui::StyleRefinement,
-    from_above: bool,
-    color: gpui::Hsla,
-) -> gpui::StyleRefinement {
-    if from_above {
-        style.border_b_2().border_color(color)
-    } else {
-        style.border_t_2().border_color(color)
-    }
-}
-
-/// Whether `dragged` is listed above `target` in `list`.
-fn is_above(list: &[String], dragged: &str, target: &str) -> bool {
-    let at = |id: &str| list.iter().position(|m| m == id);
-    matches!((at(dragged), at(target)), (Some(d), Some(t)) if d < t)
+/// Whether the active tab shows one object (its YAML, its logs, its details): such a tab
+/// doesn't re-scope the sidebar's counts to the object's namespace.
+fn shows_one_object(request: Option<&ViewRequest>) -> bool {
+    request
+        .and_then(|r| r.target.as_ref())
+        .is_some_and(|t| t.name.is_some())
 }
 
 impl ClustersSection {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![
             cx.observe_global::<ActiveContext>(|this, cx| {
+                // The counts follow the active tab's scope, unless that tab shows one object
+                // (its namespace isn't the one the user works in).
+                if !ActiveContext::follows_tab(cx)
+                    || !shows_one_object(kubyl_core::ActiveView::get(cx))
+                {
+                    this.adopt_scope(cx);
+                }
                 this.sync_active_cluster(cx);
                 this.schedule_count_sync(cx);
                 cx.notify();
             }),
             Settings::observe::<ExplorerSettings>(cx, |_, _| {}),
+            cx.observe_global::<kubyl_core::ActiveView>(|this, cx| {
+                this.follow_active_view(cx);
+                if !shows_one_object(kubyl_core::ActiveView::get(cx)) && this.adopt_scope(cx) {
+                    this.schedule_count_sync(cx);
+                }
+                cx.notify();
+            }),
             // Groups other crates contribute (their badges change).
             cx.observe_global::<catalog::TreeGroups>(|this, cx| {
                 this.schedule_count_sync(cx);
                 cx.notify();
             }),
-            // Rows and root markers other crates add.
+            // Rows other crates add.
             cx.observe_global::<catalog::ViewRows>(|_, cx| cx.notify()),
-            // User-created folders (created, renamed, membership dragged in or out): expanding
-            // or collapsing one changes which resource rows are visible.
-            cx.observe(&SidebarGroups::global(cx), |this, _, cx| {
-                this.schedule_count_sync(cx);
-                cx.notify();
-            }),
         ];
         if let Some(manager) = ConnectionManager::try_global(cx) {
             subscriptions.push(
@@ -276,11 +218,11 @@ impl ClustersSection {
             selected: None,
             filter: None,
             counts: HashMap::new(),
+            problems: Default::default(),
             rbac_requested: RbacRequests::default(),
             started: HashSet::new(),
             focus: cx.focus_handle(),
-            visible_ungrouped: Vec::new(),
-            visible_roots: HashSet::new(),
+            scope: Self::shown_scope(cx),
             _count_observers: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -364,7 +306,12 @@ impl ClustersSection {
     }
 
     /// The namespace kinds of `cluster` are counted and checked in.
-    fn scope_namespace(cluster: &ClusterId, cx: &App) -> Option<String> {
+    fn scope_namespace(&self, cluster: &ClusterId, cx: &App) -> Option<String> {
+        if let Some((scoped, namespace)) = &self.scope
+            && scoped == cluster
+        {
+            return namespace.clone();
+        }
         let active = ActiveContext::global(cx);
         if active.cluster.as_ref().map(|c| &c.id) == Some(cluster) {
             return active.namespace.as_ref().map(|n| n.to_string());
@@ -372,16 +319,33 @@ impl ClustersSection {
         None
     }
 
+    /// The title bar's cluster and namespace.
+    fn shown_scope(cx: &App) -> Option<(ClusterId, Option<String>)> {
+        let active = ActiveContext::global(cx);
+        let cluster = active.cluster.as_ref()?.id.clone();
+        Some((cluster, active.namespace.as_ref().map(|n| n.to_string())))
+    }
+
+    /// Takes the title bar's scope for the counts; whether it changed.
+    fn adopt_scope(&mut self, cx: &App) -> bool {
+        let scope = Self::shown_scope(cx);
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        true
+    }
+
     /// The namespace `kind` is counted and checked in. Kinds of a contributed group (Argo CD
     /// Applications) live with their controller, not in the namespace the user works in, so
     /// they are counted across all namespaces, like their list view.
-    fn kind_namespace(cluster: &ClusterId, kind: &TreeKind, cx: &App) -> Option<String> {
-        scoped_namespace(kind, Self::scope_namespace(cluster, cx))
+    fn kind_namespace(&self, cluster: &ClusterId, kind: &TreeKind, cx: &App) -> Option<String> {
+        scoped_namespace(kind, self.scope_namespace(cluster, cx))
     }
 
     /// Whether the user may list `kind` (unknown counts as yes; asks the server once).
     fn allowed(&mut self, cluster: &ClusterId, kind: &TreeKind, cx: &mut Context<Self>) -> bool {
-        let namespace = Self::kind_namespace(cluster, kind, cx);
+        let namespace = self.kind_namespace(cluster, kind, cx);
         let query = AccessQuery::new("list", &kind.gvr, namespace.as_deref());
         let Some(manager) = ConnectionManager::try_global(cx) else {
             return true;
@@ -414,77 +378,63 @@ impl ClustersSection {
         }
     }
 
-    /// The flattened, visible tree.
+    /// The cluster the navigation shows: the active one.
+    fn nav_cluster(cx: &App) -> Option<ClusterId> {
+        ActiveContext::global(cx)
+            .cluster
+            .as_ref()
+            .map(|badge| badge.id.clone())
+            .or_else(|| {
+                ConnectionManager::try_global(cx)?
+                    .read(cx)
+                    .active()
+                    .cloned()
+            })
+    }
+
+    /// The flattened, visible tree (what keyboard navigation walks): the active cluster's
+    /// resource tree, flat at the top level: Insights (Overview, Events…), then the groups as
+    /// section titles (mockup 01).
     fn items(&mut self, cx: &mut Context<Self>) -> Vec<Item> {
         if ConnectionManager::try_global(cx).is_none() {
             return Vec::new();
         }
+        let Some(cluster) = Self::nav_cluster(cx) else {
+            return Vec::new();
+        };
+        // The first time a cluster shows, Workloads is open.
+        let prefix = format!("{cluster}|");
+        if !self.state.groups.iter().any(|g| g.starts_with(&prefix)) {
+            self.state
+                .groups
+                .insert(Self::group_key(&cluster, "workloads"));
+        }
         let settings = Settings::get::<ExplorerSettings>(cx).clone();
         let query = self.filter_query(cx);
-        let contexts = Self::roots(&settings, self.state.connected_only, cx);
-        let sidebar_groups = SidebarGroups::global(cx);
-        let (folders, grouped): (Vec<crate::settings::SidebarGroup>, HashSet<String>) = {
-            let g = sidebar_groups.read(cx);
-            let folders = g.groups().to_vec();
-            let grouped = folders
-                .iter()
-                .flat_map(|f| f.members.iter().cloned())
-                .collect();
-            (folders, grouped)
-        };
         let mut items = Vec::new();
-        for folder in &folders {
-            let expanded = !sidebar_groups.read(cx).is_collapsed(&folder.id) || query.is_some();
-            items.push(Item::UserGroup {
-                id: folder.id.clone(),
-                name: folder.name.clone().into(),
-                expanded,
-            });
-            if !expanded {
-                continue;
-            }
-            for member in &folder.members {
-                let cluster = ClusterId::new(member.clone());
-                if !contexts.contains(&cluster) {
-                    continue;
-                }
-                self.push_cluster(&mut items, &cluster, 1, &settings, &query, cx);
-            }
-        }
-        self.visible_roots = contexts.iter().map(|c| c.to_string()).collect();
-        let mut ungrouped: Vec<ClusterId> = contexts
-            .into_iter()
-            .filter(|c| !grouped.contains(c.as_str()))
-            .collect();
-        crate::groups::sort_by_order(sidebar_groups.read(cx).root_order(), &mut ungrouped, |c| {
-            c.as_str()
-        });
-        self.visible_ungrouped = ungrouped.iter().map(|c| c.to_string()).collect();
-        for cluster in ungrouped {
-            self.push_cluster(&mut items, &cluster, 0, &settings, &query, cx);
+        self.push_tree(&mut items, &cluster, &settings, &query, cx);
+        if items
+            .first()
+            .is_some_and(|item| !matches!(item, Item::Group { .. } | Item::Status { .. }))
+        {
+            items.insert(0, Item::Heading("Insights".into()));
         }
         items
     }
 
-    /// Appends `cluster`'s root and (while expanded) its resource tree to `items`, indented
-    /// `depth_offset` extra levels (1 while nested in a user-created folder).
-    fn push_cluster(
+    /// Appends `cluster`'s resource tree to `items`; its top-level rows have depth 0.
+    fn push_tree(
         &mut self,
         items: &mut Vec<Item>,
         cluster: &ClusterId,
-        depth_offset: usize,
         settings: &ExplorerSettings,
         query: &Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let d = |n: usize| n + depth_offset;
+        let d = |n: usize| n - 1;
         let Some(manager) = ConnectionManager::try_global(cx) else {
             return;
         };
-        items.push(Item::Root(cluster.clone()));
-        if !self.is_expanded_root(cluster) {
-            return;
-        }
         let (state, discovery, caps) = {
             let m = manager.read(cx);
             (m.state(cluster), m.discovery(cluster), m.caps(cluster))
@@ -701,29 +651,6 @@ impl ClustersSection {
         }
     }
 
-    /// The cluster roots in the configured order; with "connected only", the connected and
-    /// connecting ones plus the active cluster.
-    fn roots(settings: &ExplorerSettings, connected_only: bool, cx: &App) -> Vec<ClusterId> {
-        let Some(manager) = ConnectionManager::try_global(cx) else {
-            return Vec::new();
-        };
-        let manager = manager.read(cx);
-        let roots = manager
-            .contexts()
-            .map(|c| {
-                let state = manager.state(&c.id);
-                let live = state.is_connected() || state == ConnectionState::Connecting;
-                (c.id.clone(), manager.display_name(&c.id).to_string(), live)
-            })
-            .collect();
-        order_roots(
-            roots,
-            settings.cluster_order,
-            connected_only,
-            manager.active(),
-        )
-    }
-
     fn schedule_count_sync(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             this.update(cx, |this, cx| this.sync_counts(cx)).ok();
@@ -731,8 +658,8 @@ impl ClustersSection {
         .detach();
     }
 
-    fn count_key(cluster: &ClusterId, kind: &TreeKind, cx: &App) -> StoreKey {
-        let namespace = Self::kind_namespace(cluster, kind, cx);
+    fn count_key(&self, cluster: &ClusterId, kind: &TreeKind, cx: &App) -> StoreKey {
+        let namespace = self.kind_namespace(cluster, kind, cx);
         StoreKey::new(cluster.clone(), kind.gvr.clone(), namespace).metadata()
     }
 
@@ -747,7 +674,7 @@ impl ClustersSection {
         let wanted: HashSet<StoreKey> = items
             .iter()
             .filter_map(|item| match item {
-                Item::Kind { cluster, kind, .. } => Some(Self::count_key(cluster, kind, cx)),
+                Item::Kind { cluster, kind, .. } => Some(self.count_key(cluster, kind, cx)),
                 _ => None,
             })
             .collect();
@@ -772,7 +699,7 @@ impl ClustersSection {
     fn count(&self, cluster: &ClusterId, kind: &TreeKind, cx: &App) -> Option<String> {
         let store = self
             .counts
-            .get(&Self::count_key(cluster, kind, cx))?
+            .get(&self.count_key(cluster, kind, cx))?
             .read(cx);
         store
             .status()
@@ -781,30 +708,53 @@ impl ClustersSection {
             .filter(|_| store.status().is_ready())
     }
 
-    // ----- Interaction -----
-
-    fn toggle_root(&mut self, cluster: &ClusterId, cx: &mut Context<Self>) {
-        let key = cluster.to_string();
-        if !self.state.roots.remove(&key) {
-            self.state.roots.insert(key);
-            // First expansion opens Workloads, like the mockup.
-            let workloads = Self::group_key(cluster, "workloads");
-            if !self
-                .state
-                .groups
-                .iter()
-                .any(|g| g.starts_with(&format!("{cluster}|")))
-            {
-                self.state.groups.insert(workloads);
-            }
-            if let Some(manager) = ConnectionManager::try_global(cx) {
-                manager.update(cx, |m, cx| m.ensure_connected(cluster, cx));
-            }
+    /// How many objects of `kind` (in the counted namespace) are failing (pods failing,
+    /// Deployments short of ready…), from a whole-object store some view already watches; the
+    /// sidebar starts no watch of its own for it. Events don't count (their row is yellow).
+    fn failing_count(&self, cluster: &ClusterId, kind: &TreeKind, cx: &App) -> usize {
+        if kind.kind == "Event" {
+            return 0;
         }
-        self.save(cx);
-        self.schedule_count_sync(cx);
-        cx.notify();
+        let namespace = self.kind_namespace(cluster, kind, cx);
+        let exact = StoreKey::new(cluster.clone(), kind.gvr.clone(), namespace.clone());
+        let all = StoreKey::new(cluster.clone(), kind.gvr.clone(), None);
+        let Some((key, store)) = ResourceStores::peek(cx, &exact)
+            .map(|store| (exact, store))
+            .or_else(|| ResourceStores::peek(cx, &all).map(|store| (all, store)))
+        else {
+            return 0;
+        };
+        let store = store.read(cx);
+        if !store.status().is_ready() {
+            return 0;
+        }
+        let cache_key = (key, namespace.clone());
+        let generation = store.generation();
+        if let Some((cached, failing)) = self.problems.borrow().get(&cache_key)
+            && *cached == generation
+        {
+            return *failing;
+        }
+        let group = kind.gvr.group.as_str();
+        let failing = store
+            .objects()
+            .values()
+            .filter(|object| {
+                namespace.as_deref().is_none_or(|ns| {
+                    object
+                        .pointer("/metadata/namespace")
+                        .and_then(|v| v.as_str())
+                        == Some(ns)
+                }) && kubyl_resources::columns::is_failing(group, &kind.kind, object)
+            })
+            .count();
+        self.problems
+            .borrow_mut()
+            .insert(cache_key, (generation, failing));
+        failing
     }
+
+    // ----- Interaction -----
 
     fn toggle_group(&mut self, cluster: &ClusterId, id: &str, cx: &mut Context<Self>) {
         let key = Self::group_key(cluster, id);
@@ -816,14 +766,9 @@ impl ClustersSection {
         cx.notify();
     }
 
-    fn toggle_user_group(&self, id: &str, cx: &mut App) {
-        let id = id.to_string();
-        SidebarGroups::global(cx).update(cx, |g, cx| g.toggle_collapsed(&id, cx));
-    }
-
-    /// Expands and highlights the cluster that just became active (title bar switcher, command
-    /// palette…), unless the sidebar's own click already put it there: a switch made outside the
-    /// sidebar shouldn't leave a stale cluster looking selected in the tree.
+    /// Remembers the cluster that just became active (scope card, cluster picker, command
+    /// palette…) so it connects again on the next start, and drops a highlight left from the
+    /// previous cluster, unless the sidebar's own click already put it there.
     fn sync_active_cluster(&mut self, cx: &mut Context<Self>) {
         let Some(cluster) = ActiveContext::global(cx)
             .cluster
@@ -832,23 +777,7 @@ impl ClustersSection {
         else {
             return;
         };
-        // A cluster inside a collapsed folder must be expanded into view even when it was
-        // already selected (the folder may have been collapsed again since).
-        let groups = SidebarGroups::global(cx);
-        let folder_id = groups
-            .read(cx)
-            .group_of(cluster.as_str())
-            .map(|g| g.id.clone());
-        let expanded_folder = match &folder_id {
-            Some(folder_id) if groups.read(cx).is_collapsed(folder_id) => {
-                groups.update(cx, |g, cx| g.toggle_collapsed(folder_id, cx));
-                true
-            }
-            _ => false,
-        };
-        if !expanded_folder
-            && self.selected.as_deref().and_then(|s| s.split('|').nth(1)) == Some(cluster.as_str())
-        {
+        if self.selected.as_deref().and_then(|s| s.split('|').nth(1)) == Some(cluster.as_str()) {
             return;
         }
         if !self.is_expanded_root(&cluster) {
@@ -856,7 +785,7 @@ impl ClustersSection {
             self.save(cx);
         }
         self.connect_expanded(cx);
-        self.selected = Some(Item::Root(cluster).id());
+        self.selected = None;
     }
 
     /// Makes `cluster` the title-bar cluster unless it already is.
@@ -870,11 +799,36 @@ impl ClustersSection {
         }
     }
 
+    /// Highlights the row of the active tab's view: a kind's list or a view like Overview.
+    fn follow_active_view(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = kubyl_core::ActiveView::get(cx).cloned() else {
+            return;
+        };
+        let target = request.target.as_ref();
+        let matches = |item: &Item| match item {
+            Item::Kind { cluster, kind, .. } => {
+                kind.via.is_none()
+                    && request.kind == ViewKind::Table
+                    && target.is_some_and(|t| {
+                        &t.cluster == cluster && t.gvr == kind.gvr && t.name.is_none()
+                    })
+            }
+            Item::View { cluster, entry, .. } => {
+                entry.kind == request.kind && target.is_none_or(|t| &t.cluster == cluster)
+            }
+            _ => false,
+        };
+        let selected = self.items(cx).into_iter().find(matches).map(|i| i.id());
+        // Views without a sidebar row (YAML, logs) keep the last highlight.
+        if selected.is_some() {
+            self.selected = selected;
+        }
+    }
+
     fn activate_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(item.id());
         match item {
-            Item::UserGroup { id, .. } => self.toggle_user_group(id, cx),
-            Item::Root(cluster) => self.toggle_root(cluster, cx),
+            Item::Heading(_) => {}
             Item::Group { cluster, id, .. } => self.toggle_group(cluster, id, cx),
             Item::Status { cluster, .. } => {
                 if let Some(manager) = ConnectionManager::try_global(cx) {
@@ -924,7 +878,8 @@ impl ClustersSection {
                 Self::activate_cluster(cluster, cx);
                 // The cluster's Overview is cluster-wide; a namespace makes it the namespace
                 // variant (opened from a favorite).
-                let namespace = Self::scope_namespace(cluster, cx)
+                let namespace = self
+                    .scope_namespace(cluster, cx)
                     .filter(|_| entry.kind != ViewKind::Overview && !*contributed);
                 window.dispatch_action(
                     Box::new(OpenView(ViewRequest::for_resource(
@@ -965,26 +920,12 @@ impl ClustersSection {
             return;
         };
         match &item {
-            Item::UserGroup { id, expanded, .. } if *expanded != expand => {
-                self.toggle_user_group(id, cx)
-            }
-            Item::UserGroup { .. } => {}
-            Item::Root(cluster) if self.is_expanded_root(cluster) != expand => {
-                self.toggle_root(cluster, cx)
-            }
             Item::Group {
                 cluster,
                 id,
                 expanded,
                 ..
             } if *expanded != expand => self.toggle_group(cluster, id, cx),
-            // Collapse on a leaf goes to its root.
-            _ if !expand => {
-                if let Some(cluster) = item.cluster() {
-                    self.selected = Some(Item::Root(cluster.clone()).id());
-                    cx.notify();
-                }
-            }
             _ => {}
         }
     }
@@ -1006,7 +947,6 @@ impl ClustersSection {
                 input
             }
         };
-        self.state.collapsed_sections.remove("clusters");
         let focus = input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
@@ -1024,70 +964,14 @@ impl ClustersSection {
         let selected = self.selected.as_deref() == Some(item.id().as_str());
         let id = SharedString::from(item.id());
         let row = match item {
-            Item::UserGroup { name, expanded, .. } => TreeRow::new(id, name.clone())
-                .expanded(Some(*expanded))
-                .icon(IconName::Folder)
-                .icon_color(colors.text_dim)
-                .selected(selected),
-            Item::Root(cluster) => {
-                let manager = ConnectionManager::global(cx);
-                let (name, color, state, production) = {
-                    let m = manager.read(cx);
-                    (
-                        m.display_name(cluster),
-                        m.color(cluster, cx),
-                        m.state(cluster),
-                        m.context_settings(cluster).production,
-                    )
-                };
-                let depth = SidebarGroups::global(cx)
-                    .read(cx)
-                    .group_of(cluster.as_str())
-                    .is_some() as usize;
-                let mut row = TreeRow::new(id, name)
-                    .root(true)
-                    .depth(depth)
-                    .expanded(Some(self.is_expanded_root(cluster)))
-                    .icon(IconName::ShipWheel)
-                    .icon_color(color)
-                    .selected(selected);
-                if production {
-                    row = row.end_child(ProdBadge);
-                }
-                for (ix, marker) in catalog::root_markers(cluster, cx).into_iter().enumerate() {
-                    let tooltip = marker.tooltip.clone();
-                    row = row.end_child(
-                        div()
-                            .id(SharedString::from(format!("marker-{cluster}-{ix}")))
-                            .flex()
-                            .child(
-                                Icon::new(marker.icon)
-                                    .size(12.0)
-                                    .color(kubyl_ui::tone_color(marker.tone, &colors)),
-                            )
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(tooltip.clone())
-                                    .build(window, cx)
-                            }),
-                    );
-                }
-                let tip = cluster.clone();
-                row.end_child(status_slot(cluster, &state, &colors))
-                    .tooltip(move |window, cx| {
-                        let tip = tip.clone();
-                        gpui_component::tooltip::Tooltip::element(move |_, cx| {
-                            cluster_tooltip(&tip, cx)
-                        })
-                        .build(window, cx)
-                    })
-            }
+            Item::Heading(label) => TreeRow::new(id, label.clone()).heading(true),
             Item::Status {
                 text,
                 sign_in,
                 depth,
                 ..
             } => TreeRow::new(id, text.clone())
-                .depth(*depth)
+                .depth(depth.saturating_sub(1))
                 .muted_label(true)
                 .icon(if *sign_in {
                     IconName::Key
@@ -1107,8 +991,10 @@ impl ClustersSection {
                 badge,
                 ..
             } => {
+                // Top-level groups are the navigation's section titles.
                 let row = TreeRow::new(id, label.clone())
-                    .depth(*depth)
+                    .heading(*depth == 0)
+                    .depth(depth.saturating_sub(1))
                     .expanded(Some(*expanded))
                     .selected(selected);
                 match badge {
@@ -1127,13 +1013,18 @@ impl ClustersSection {
                 depth,
             } => {
                 let mut row = TreeRow::new(id, kind.label.clone())
-                    .depth(*depth)
+                    .depth(depth.saturating_sub(1))
                     .icon(kind.icon)
                     .selected(selected);
                 if kind.gvr.resource == "events" && kind.gvr.group.is_empty() && !selected {
                     row = row.icon_color(colors.yellow);
                 }
                 if let Some(count) = self.count(cluster, kind, cx) {
+                    // The total stays quiet; failing objects get a red badge before it.
+                    let failing = self.failing_count(cluster, kind, cx);
+                    if failing > 0 {
+                        row = row.end_child(problem_badge(failing, &colors));
+                    }
                     row = row.count(count);
                 }
                 row
@@ -1145,7 +1036,7 @@ impl ClustersSection {
                 ..
             } => {
                 let row = TreeRow::new(id, entry.label)
-                    .depth(*depth)
+                    .depth(depth.saturating_sub(1))
                     .icon(entry.icon)
                     .selected(selected);
                 match catalog::view_count(entry.id, cluster, cx) {
@@ -1159,19 +1050,24 @@ impl ClustersSection {
                 depth,
             } => {
                 let tree_row = TreeRow::new(id, row.label)
-                    .depth(*depth)
+                    .depth(depth.saturating_sub(1))
                     .icon(row.icon)
                     .selected(selected);
                 match row.badge.as_ref().and_then(|badge| badge(cluster, cx)) {
+                    // `.badge`: a soft tint with the tone as text, readable in both themes.
                     Some(RowBadge::Count { text, tone }) => tree_row.end_child(
                         div()
+                            .min_w(u(18.0))
+                            .h(u(17.0))
                             .px(u(5.0))
-                            .rounded(u(8.0))
-                            .bg(kubyl_ui::tone_color(tone, &colors))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(soft_tone(tone, &colors))
                             .text_size(u(10.5))
-                            .font_family(fonts::MONO)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors.on_accent)
+                            .text_color(kubyl_ui::tone_color(tone, &colors))
                             .child(text),
                     ),
                     Some(RowBadge::Check) => tree_row
@@ -1181,497 +1077,23 @@ impl ClustersSection {
             }
         };
         let item_for_click = item.clone();
-        enum Wrap {
-            Root(ClusterId),
-            UserGroup(String, SharedString),
-            None,
-        }
-        let wrap = match item {
-            Item::Root(cluster) => Wrap::Root(cluster.clone()),
-            Item::UserGroup { id, name, .. } => Wrap::UserGroup(id.clone(), name.clone()),
-            _ => Wrap::None,
-        };
-        let row = row.on_click(cx.listener(move |this, _, window, cx| {
+        row.on_click(cx.listener(move |this, _, window, cx| {
             this.focus.focus(window, cx);
             this.activate_item(&item_for_click, window, cx);
-        }));
-        match wrap {
-            Wrap::UserGroup(group_id, name) => {
-                let accent = colors.accent;
-                let drop_id = group_id.clone();
-                let drop_group_id = group_id.clone();
-                let over_id = group_id.clone();
-                let drag = DraggedGroup {
-                    id: group_id.clone(),
-                    name: name.clone(),
-                };
-                div()
-                    .id(SharedString::from(format!("user-group-{group_id}")))
-                    .child(row)
-                    .on_drag(drag, |drag, _, _, cx| {
-                        cx.new(|_| ClusterDragPreview {
-                            label: drag.name.clone(),
-                            icon: IconName::Folder,
-                        })
-                    })
-                    // Dropped on the header, a cluster is appended to the folder.
-                    .drag_over::<DraggedCluster>(move |style, _, _, _| {
-                        style.bg(accent.opacity(0.15))
-                    })
-                    .drag_over::<DraggedGroup>(move |style, drag, _, cx| {
-                        let groups = SidebarGroups::global(cx);
-                        let ids: Vec<String> = groups
-                            .read(cx)
-                            .groups()
-                            .iter()
-                            .map(|g| g.id.clone())
-                            .collect();
-                        drop_border(style, is_above(&ids, &drag.id, &over_id), accent)
-                    })
-                    .on_drop(cx.listener(move |_, drag: &DraggedCluster, _, cx| {
-                        let cluster = drag.cluster.clone();
-                        SidebarGroups::global(cx).update(cx, |g, cx| {
-                            g.add_member(&drop_id, cluster.as_str(), None, cx)
-                        });
-                    }))
-                    .on_drop(cx.listener(move |_, drag: &DraggedGroup, _, cx| {
-                        SidebarGroups::global(cx)
-                            .update(cx, |g, cx| g.move_group_onto(&drag.id, &drop_group_id, cx));
-                    }))
-                    .context_menu(move |menu, _, cx| {
-                        let rename_id = group_id.clone();
-                        let rename_name = name.to_string();
-                        let delete_id = group_id.clone();
-                        let up_id = group_id.clone();
-                        let down_id = group_id.clone();
-                        let (can_up, can_down) = {
-                            let groups = SidebarGroups::global(cx);
-                            let groups = groups.read(cx);
-                            (
-                                groups.can_move_group(&group_id, -1),
-                                groups.can_move_group(&group_id, 1),
-                            )
-                        };
-                        menu.item(
-                            gpui_component::menu::PopupMenuItem::new("Move Up")
-                                .disabled(!can_up)
-                                .on_click(move |_, _, cx| {
-                                    SidebarGroups::global(cx)
-                                        .update(cx, |g, cx| g.move_group(&up_id, -1, cx));
-                                }),
-                        )
-                        .item(
-                            gpui_component::menu::PopupMenuItem::new("Move Down")
-                                .disabled(!can_down)
-                                .on_click(move |_, _, cx| {
-                                    SidebarGroups::global(cx)
-                                        .update(cx, |g, cx| g.move_group(&down_id, 1, cx));
-                                }),
-                        )
-                        .separator()
-                        .item(
-                            gpui_component::menu::PopupMenuItem::new("Rename…").on_click(
-                                move |_, window, cx| {
-                                    let rename_id = rename_id.clone();
-                                    crate::dialogs::prompt_text(
-                                        "Rename group".into(),
-                                        "Name",
-                                        rename_name.clone(),
-                                        move |text, _, cx| {
-                                            let text = text.trim();
-                                            if !text.is_empty() {
-                                                SidebarGroups::global(cx).update(cx, |g, cx| {
-                                                    g.rename(&rename_id, text.to_string(), cx)
-                                                });
-                                            }
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ),
-                        )
-                        .item(
-                            gpui_component::menu::PopupMenuItem::new("Delete Group").on_click(
-                                move |_, _, cx| {
-                                    SidebarGroups::global(cx)
-                                        .update(cx, |g, cx| g.delete(&delete_id, cx));
-                                },
-                            ),
-                        )
-                    })
-                    .into_any_element()
-            }
-            Wrap::Root(cluster) => {
-                let drag_cluster = cluster.clone();
-                let drag_label: SharedString = ConnectionManager::global(cx)
-                    .read(cx)
-                    .display_name(&cluster);
-                // The list this cluster is in (its folder, or the ones outside folders): a drop
-                // on it reorders that list.
-                let siblings: Vec<String> = {
-                    let groups = SidebarGroups::global(cx);
-                    match groups.read(cx).group_of(cluster.as_str()) {
-                        Some(folder) => folder
-                            .members
-                            .iter()
-                            .filter(|m| self.visible_roots.contains(*m))
-                            .cloned()
-                            .collect(),
-                        None => self.visible_ungrouped.clone(),
-                    }
-                };
-                let in_folder = SidebarGroups::global(cx)
-                    .read(cx)
-                    .group_of(cluster.as_str())
-                    .is_some();
-                let accent = colors.accent;
-                let drop_target = cluster.clone();
-                let drop_siblings = siblings.clone();
-                let over_target = cluster.clone();
-                let over_siblings = siblings.clone();
-                div()
-                    .id(SharedString::from(format!("menu-{cluster}")))
-                    .child(row)
-                    .drag_over::<DraggedCluster>(move |style, drag, _, _| {
-                        let above =
-                            is_above(&over_siblings, drag.cluster.as_str(), over_target.as_str());
-                        drop_border(style, above, accent)
-                    })
-                    .on_drop(cx.listener(move |_, drag: &DraggedCluster, _, cx| {
-                        SidebarGroups::global(cx).update(cx, |g, cx| {
-                            if in_folder {
-                                g.move_member_onto(drag.cluster.as_str(), drop_target.as_str(), cx)
-                            } else {
-                                g.move_root_onto(
-                                    &drop_siblings,
-                                    drag.cluster.as_str(),
-                                    drop_target.as_str(),
-                                    cx,
-                                )
-                            }
-                        });
-                    }))
-                    .on_drag(
-                        DraggedCluster {
-                            cluster: drag_cluster,
-                            label: drag_label,
-                        },
-                        |drag, _, _, cx| {
-                            cx.new(|_| ClusterDragPreview {
-                                label: drag.label.clone(),
-                                icon: IconName::ShipWheel,
-                            })
-                        },
-                    )
-                    .context_menu(move |menu, _, cx| {
-                        let connected = ConnectionManager::try_global(cx)
-                            .is_some_and(|m| m.read(cx).state(&cluster).is_connected());
-                        // A group can show its contexts separately; a context of such a group can
-                        // go back to one entry.
-                        // "Show as One Cluster" only while grouping is on (with it off, the click
-                        // would have no effect).
-                        let grouping_on =
-                            kubyl_settings::Settings::get::<kubyl_kube::settings::KubeSettings>(cx)
-                                .group_contexts;
-                        let grouping = ConnectionManager::try_global(cx).and_then(|m| {
-                            let entry = m.read(cx).context(&cluster)?;
-                            let group = entry.group.clone()?;
-                            (entry.is_group() || grouping_on).then_some((group, entry.is_group()))
-                        });
-                        let menu_siblings = siblings.clone();
-                        let reset_order = !in_folder
-                            && !SidebarGroups::global(cx).read(cx).root_order().is_empty();
-                        let switch = cluster.clone();
-                        let toggle = cluster.clone();
-                        let favorite = cluster.clone();
-                        menu.item(
-                            gpui_component::menu::PopupMenuItem::new("Switch to Cluster").on_click(
-                                move |_, _, cx| {
-                                    ConnectionManager::global(cx)
-                                        .update(cx, |m, cx| m.activate(&switch, cx));
-                                },
-                            ),
-                        )
-                        .item(
-                            gpui_component::menu::PopupMenuItem::new(if connected {
-                                "Disconnect"
-                            } else {
-                                "Connect"
-                            })
-                            .on_click(move |_, _, cx| {
-                                ConnectionManager::global(cx).update(cx, |m, cx| {
-                                    if connected {
-                                        m.disconnect(&toggle, cx)
-                                    } else {
-                                        m.connect_interactive(&toggle, cx)
-                                    }
-                                });
-                            }),
-                        )
-                        .item(
-                            gpui_component::menu::PopupMenuItem::new(
-                                "Add Default Namespace to Favorites",
-                            )
-                            .on_click(move |_, _, cx| {
-                                let namespace = ConnectionManager::global(cx)
-                                    .read(cx)
-                                    .cluster(&favorite)
-                                    .and_then(|c| c.default_namespace().map(String::from))
-                                    .unwrap_or_else(|| "default".into());
-                                crate::actions::add_favorite(&favorite, &namespace, cx);
-                            }),
-                        )
-                        .when_some(grouping, |menu, (group, grouped)| {
-                            menu.item(
-                                gpui_component::menu::PopupMenuItem::new(if grouped {
-                                    "Show Contexts Separately"
-                                } else {
-                                    "Show as One Cluster"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    ConnectionManager::global(cx).update(cx, |m, cx| {
-                                        m.set_group_separate(&group, grouped, cx)
-                                    });
-                                }),
-                            )
-                        })
-                        .separator()
-                        .map(|mut menu| {
-                            let groups = SidebarGroups::global(cx);
-                            let current = groups
-                                .read(cx)
-                                .group_of(cluster.as_str())
-                                .map(|g| g.id.clone());
-                            let folders = groups.read(cx).groups().to_vec();
-                            {
-                                let position = menu_siblings
-                                    .iter()
-                                    .position(|m| m.as_str() == cluster.as_str());
-                                let can_up = position.is_some_and(|p| p > 0);
-                                let can_down =
-                                    position.is_some_and(|p| p + 1 < menu_siblings.len());
-                                let in_folder = current.is_some();
-                                let move_by = |offset: isize| {
-                                    let cluster = cluster.clone();
-                                    let siblings = menu_siblings.clone();
-                                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                                        SidebarGroups::global(cx).update(cx, |g, cx| {
-                                            if in_folder {
-                                                g.move_member(
-                                                    cluster.as_str(),
-                                                    offset,
-                                                    &siblings,
-                                                    cx,
-                                                )
-                                            } else {
-                                                g.move_root(&siblings, cluster.as_str(), offset, cx)
-                                            }
-                                        });
-                                    }
-                                };
-                                menu = menu
-                                    .item(
-                                        gpui_component::menu::PopupMenuItem::new("Move Up")
-                                            .disabled(!can_up)
-                                            .on_click(move_by(-1)),
-                                    )
-                                    .item(
-                                        gpui_component::menu::PopupMenuItem::new("Move Down")
-                                            .disabled(!can_down)
-                                            .on_click(move_by(1)),
-                                    );
-                            }
-                            for folder in folders {
-                                if Some(&folder.id) == current.as_ref() {
-                                    continue;
-                                }
-                                let target = folder.id.clone();
-                                let target_cluster = cluster.clone();
-                                menu = menu.item(
-                                    gpui_component::menu::PopupMenuItem::new(format!(
-                                        "Move to \"{}\"",
-                                        folder.name
-                                    ))
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            SidebarGroups::global(cx).update(cx, |g, cx| {
-                                                g.add_member(
-                                                    &target,
-                                                    target_cluster.as_str(),
-                                                    None,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            if current.is_some() {
-                                let target_cluster = cluster.clone();
-                                menu = menu.item(
-                                    gpui_component::menu::PopupMenuItem::new("Remove from Group")
-                                        .on_click(move |_, _, cx| {
-                                            SidebarGroups::global(cx).update(cx, |g, cx| {
-                                                g.remove_member(target_cluster.as_str(), cx)
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        })
-                        .when(reset_order, |menu| {
-                            menu.item(
-                                gpui_component::menu::PopupMenuItem::new("Reset Cluster Order")
-                                    .on_click(|_, _, cx| {
-                                        SidebarGroups::global(cx)
-                                            .update(cx, |g, cx| g.reset_root_order(cx));
-                                    }),
-                            )
-                        })
-                        .separator()
-                        .menu(
-                            "Clusters & Kubeconfigs…",
-                            Box::new(kubyl_kube::ui::OpenClusters),
-                        )
-                    })
-                    .into_any_element()
-            }
-            Wrap::None => row.into_any_element(),
-        }
+        }))
+        .into_any_element()
     }
 }
 
-impl ClustersSection {
-    /// `+` in the section header: creates a new drag-and-drop folder (e.g. "Prod", "Staging").
-    fn new_group_button(&self, colors: &Colors) -> impl IntoElement {
-        let hover = colors.hover;
-        h_flex()
-            .id("new-group")
-            .size(u(16.0))
-            .items_center()
-            .justify_center()
-            .rounded(u(3.0))
-            .text_color(colors.text_faint)
-            .hover(move |s| s.bg(hover))
-            .child(Icon::new(IconName::Plus).size(11.0))
-            .tooltip(|window, cx| {
-                gpui_component::tooltip::Tooltip::new("New group").build(window, cx)
-            })
-            .on_click(|_, window, cx| {
-                cx.stop_propagation();
-                crate::dialogs::prompt_text(
-                    "New group".into(),
-                    "Name (e.g. Prod, Staging)",
-                    String::new(),
-                    |name, _, cx| {
-                        let name = name.trim().to_string();
-                        if !name.is_empty() {
-                            SidebarGroups::global(cx).update(cx, |g, cx| {
-                                g.create(name, cx);
-                            });
-                        }
-                    },
-                    window,
-                    cx,
-                );
-            })
+/// The soft tint behind a badge of `tone`.
+fn soft_tone(tone: kubyl_core::Tone, colors: &Colors) -> gpui::Hsla {
+    use kubyl_core::Tone;
+    match tone {
+        Tone::Good => colors.green_soft,
+        Tone::Warning => colors.yellow_soft,
+        Tone::Bad => colors.red_soft,
+        _ => colors.grey_soft,
     }
-
-    /// `● 4 of 9` in the section header: shows only connected clusters while on.
-    fn connected_toggle(&self, colors: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
-        let (connected, total) = ConnectionManager::try_global(cx)
-            .map(|m| {
-                let m = m.read(cx);
-                let total = m.contexts().count();
-                let connected = m
-                    .contexts()
-                    .filter(|c| m.state(&c.id).is_connected())
-                    .count();
-                (connected, total)
-            })
-            .unwrap_or_default();
-        let on = self.state.connected_only;
-        let hover = colors.hover;
-        h_flex()
-            .id("connected-only")
-            .gap(u(4.0))
-            .px(u(4.0))
-            .rounded(u(3.0))
-            .font_weight(gpui::FontWeight::NORMAL)
-            .text_color(if on { colors.accent } else { colors.text_faint })
-            .when(on, |this| this.bg(colors.selection))
-            .hover(move |s| s.bg(hover))
-            .child(StatusDot::new(colors.green))
-            .child(format!("{connected} of {total}"))
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(if on {
-                    "Showing connected clusters only · click to show all"
-                } else {
-                    "Show connected clusters only"
-                })
-                .build(window, cx)
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.state.connected_only = !this.state.connected_only;
-                this.save(cx);
-                this.schedule_count_sync(cx);
-                cx.notify();
-            }))
-    }
-}
-
-/// Sorts cluster roots `(id, display name, connected or connecting)` and, with `connected_only`,
-/// keeps the live ones and the active cluster.
-fn order_roots(
-    mut roots: Vec<(ClusterId, String, bool)>,
-    order: ClusterOrder,
-    connected_only: bool,
-    active: Option<&ClusterId>,
-) -> Vec<ClusterId> {
-    roots.retain(|(id, _, live)| !connected_only || *live || Some(id) == active);
-    let key = |name: &str| name.to_lowercase();
-    match order {
-        ClusterOrder::Name => roots.sort_by_key(|a| key(&a.1)),
-        ClusterOrder::ConnectedFirst => {
-            roots.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| key(&a.1).cmp(&key(&b.1))))
-        }
-    }
-    roots.into_iter().map(|(id, _, _)| id).collect()
-}
-
-/// The connection state at the right end of a cluster row: a green dot when connected, a
-/// pulsing dim dot while connecting, the yellow key when a sign-in is needed, a red dot when
-/// unreachable or forbidden, nothing when not connected. The error is in the tooltip.
-pub(crate) fn status_slot(
-    cluster: &ClusterId,
-    state: &ConnectionState,
-    colors: &Colors,
-) -> impl IntoElement {
-    let inner = match state {
-        ConnectionState::Connected { .. } => Some(StatusDot::new(colors.green).into_any_element()),
-        ConnectionState::Connecting => Some(
-            StatusDot::new(colors.text_dim)
-                .pulsing(SharedString::from(format!("connecting-{cluster}")))
-                .into_any_element(),
-        ),
-        ConnectionState::AuthRequired { .. } => Some(
-            Icon::new(IconName::Key)
-                .size(12.0)
-                .color(colors.yellow)
-                .into_any_element(),
-        ),
-        ConnectionState::Unreachable { .. } | ConnectionState::Forbidden(_) => {
-            Some(StatusDot::new(colors.red).into_any_element())
-        }
-        ConnectionState::Disconnected => None,
-    };
-    h_flex()
-        .flex_none()
-        .w(u(12.0))
-        .justify_center()
-        .children(inner)
 }
 
 /// One line about a cluster's connection, for tooltips: `Connected · 38 ms · v1.33.1`, the
@@ -1707,90 +1129,6 @@ pub(crate) fn state_line(state: &ConnectionState) -> String {
     }
 }
 
-/// The tooltip of a cluster row: its name, the connection state and where it comes from.
-fn cluster_tooltip(cluster: &ClusterId, cx: &App) -> gpui::AnyElement {
-    let colors = cx.colors().clone();
-    let Some(manager) = ConnectionManager::try_global(cx) else {
-        return div().into_any_element();
-    };
-    let manager = manager.read(cx);
-    let state = manager.state(cluster);
-    let dot = match &state {
-        ConnectionState::Connected { .. } => Some(colors.green),
-        ConnectionState::Connecting | ConnectionState::Disconnected => Some(colors.text_faint),
-        ConnectionState::AuthRequired { .. } => Some(colors.yellow),
-        _ => Some(colors.red),
-    };
-    let info = manager.context(cluster);
-    let source = info
-        .map(|c| kubyl_kube::settings::display_path(&c.file))
-        .unwrap_or_default();
-    let mono = |text: String, color| {
-        div()
-            .font_family(fonts::MONO)
-            .text_size(u(11.0))
-            .text_color(color)
-            .child(text)
-    };
-    let mut tip = v_flex()
-        .py(u(4.0))
-        .gap(u(3.0))
-        .max_w(u(460.0))
-        .text_size(u(12.0))
-        .child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(manager.display_name(cluster)),
-        )
-        .child(
-            h_flex()
-                .gap(u(6.0))
-                .text_color(colors.text_muted)
-                .children(dot.map(StatusDot::new))
-                .child(div().min_w_0().child(state_line(&state))),
-        );
-    let Some(info) = info.filter(|i| i.is_group()) else {
-        return tip.child(mono(source, colors.text_dim)).into_any_element();
-    };
-    // A group: who it signs in as, and the contexts it stands for.
-    tip = tip
-        .child(div().text_color(colors.text_dim).child(format!(
-            "User {} on {}",
-            info.user.clone().unwrap_or_default(),
-            info.server.clone().unwrap_or_default()
-        )))
-        .child(div().pt(u(3.0)).text_color(colors.text_dim).child(format!(
-            "{} contexts in {source}, shown as one cluster:",
-            info.members.len()
-        )));
-    const SHOWN: usize = 6;
-    for member in info.members.iter().take(SHOWN) {
-        tip = tip.child(
-            h_flex()
-                .gap(u(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(mono(member.context.clone(), colors.text_muted)),
-                )
-                .child(mono(
-                    member.namespace.clone().unwrap_or_else(|| "default".into()),
-                    colors.text_dim,
-                )),
-        );
-    }
-    if info.members.len() > SHOWN {
-        tip = tip.child(
-            div()
-                .text_color(colors.text_dim)
-                .child(format!("and {} more", info.members.len() - SHOWN)),
-        );
-    }
-    tip.into_any_element()
-}
-
 impl Focusable for ClustersSection {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1800,24 +1138,21 @@ impl Focusable for ClustersSection {
 impl Render for ClustersSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let collapsed = self.state.collapsed_sections.contains("clusters");
-        let items = if collapsed {
-            Vec::new()
-        } else {
-            self.items(cx)
-        };
-        let rows: Vec<gpui::AnyElement> = items
-            .iter()
-            .map(|item| self.render_item(item, cx))
-            .collect();
-        let empty = !collapsed
-            && items.is_empty()
-            && ConnectionManager::try_global(cx).is_some_and(|m| !m.read(cx).is_loading());
+        let nav = self.items(cx);
+        let loaded = ConnectionManager::try_global(cx).is_some_and(|m| !m.read(cx).is_loading());
+        let no_contexts = loaded
+            && nav.is_empty()
+            && ConnectionManager::try_global(cx)
+                .is_some_and(|m| m.read(cx).contexts().count() == 0);
+        let no_active = loaded && nav.is_empty() && !no_contexts;
+        let nav_rows: Vec<gpui::AnyElement> =
+            nav.iter().map(|item| self.render_item(item, cx)).collect();
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .pb(u(8.0))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 if this
                     .filter
@@ -1839,32 +1174,18 @@ impl Render for ClustersSection {
             .on_action(
                 cx.listener(|this, _: &ClearFilter, window, cx| this.clear_filter(window, cx)),
             )
-            .child(div().h(u(6.0)))
-            .child(
-                SectionHeader::new("clusters", "Clusters")
-                    .collapsed(collapsed)
-                    .end_child(self.new_group_button(&colors))
-                    .end_child(self.connected_toggle(&colors, cx))
-                    .on_toggle(cx.listener(|this, _, _, cx| {
-                        if !this.state.collapsed_sections.remove("clusters") {
-                            this.state.collapsed_sections.insert("clusters".into());
-                        }
-                        this.save(cx);
-                        cx.notify();
-                    })),
-            )
             .when_some(self.filter.clone(), |this, input| {
                 this.child(
                     div()
                         .key_context("ExplorerFilter")
                         .mx(u(8.0))
-                        .mb(u(4.0))
-                        .h(u(24.0))
-                        .px(u(6.0))
+                        .mt(u(4.0))
+                        .h(u(26.0))
+                        .px(u(8.0))
                         .flex()
                         .items_center()
-                        .rounded(u(4.0))
-                        .bg(colors.input_background)
+                        .rounded(u(kubyl_ui::sizes::RADIUS))
+                        .bg(colors.surface)
                         .border_1()
                         .border_color(colors.accent)
                         .text_size(u(12.0))
@@ -1875,22 +1196,30 @@ impl Render for ClustersSection {
                         ),
                 )
             })
-            .children(rows)
-            .when(empty, |this| {
-                this.child(
-                    div()
-                        .px(u(12.0))
-                        .pt(u(6.0))
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .font_family(fonts::UI)
-                        .child(if self.state.connected_only {
-                            "No connected clusters. Turn off \"connected only\" in the header."
-                        } else {
-                            "No kubeconfig contexts. Add one with + above."
-                        }),
-                )
-            })
+            // The active cluster's navigation fills the section.
+            .child(
+                div()
+                    .id("cluster-nav")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb(u(16.0))
+                    .children(nav_rows)
+                    .when(no_active || no_contexts, |this| {
+                        this.child(
+                            div()
+                                .px(u(16.0))
+                                .pt(u(10.0))
+                                .text_size(u(12.0))
+                                .text_color(colors.text_faint)
+                                .child(if no_contexts {
+                                    "No kubeconfig contexts. Add one with + above."
+                                } else {
+                                    "Pick a cluster in the card above."
+                                }),
+                        )
+                    }),
+            )
     }
 }
 
@@ -1909,54 +1238,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn roots() -> Vec<(ClusterId, String, bool)> {
-        vec![
-            (ClusterId::new("s"), "staging".into(), false),
-            (ClusterId::new("k"), "Kind-dev".into(), true),
-            (ClusterId::new("p"), "prod".into(), true),
-            (ClusterId::new("a"), "aks-lab".into(), false),
-        ]
-    }
-
-    fn names(ids: Vec<ClusterId>) -> Vec<String> {
-        ids.into_iter().map(|id| id.to_string()).collect()
-    }
-
-    #[test]
-    fn roots_sort_by_name_or_connected_first() {
-        assert_eq!(
-            names(order_roots(roots(), ClusterOrder::Name, false, None)),
-            ["a", "k", "p", "s"]
-        );
-        assert_eq!(
-            names(order_roots(
-                roots(),
-                ClusterOrder::ConnectedFirst,
-                false,
-                None
-            )),
-            ["k", "p", "a", "s"]
-        );
-    }
-
-    #[test]
-    fn connected_only_keeps_the_active_cluster() {
-        let active = ClusterId::new("s");
-        assert_eq!(
-            names(order_roots(
-                roots(),
-                ClusterOrder::Name,
-                true,
-                Some(&active)
-            )),
-            ["k", "p", "s"]
-        );
-        assert_eq!(
-            names(order_roots(roots(), ClusterOrder::Name, true, None)),
-            ["k", "p"]
-        );
-    }
 
     #[test]
     fn state_lines_explain_the_dot() {

@@ -1,17 +1,15 @@
 //! Small UI pieces shared by the Argo CD views (boards 12–15): Argo CD's status colors mapped
-//! to theme tokens, pills and chips, switches and checkboxes, sections and table cells.
+//! to theme tokens, checkboxes and table cells. Everything else comes from
+//! `kubyl_ui`.
 
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString, Window,
     div, prelude::*,
 };
 use kubyl_core::{Align, ColumnDef, ColumnWidth, Tone};
-use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconName, Selectable, StatusDot, fonts, h_flex, sizes, u,
-    v_flex,
-};
+use kubyl_ui::{ActiveColors, Chip, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
 
-use crate::model::{Activity, Health, OperationPhase, SyncStatus};
+use crate::model::{Health, OperationPhase, SyncStatus};
 use crate::state::ApiState;
 
 /// Argo CD's sync colors as theme tokens: Synced green, OutOfSync yellow, Unknown grey.
@@ -27,9 +25,10 @@ pub fn sync_color(status: SyncStatus, colors: &Colors) -> Hsla {
 pub fn health_color(health: Health, colors: &Colors) -> Hsla {
     match health {
         Health::Healthy => colors.green,
-        Health::Progressing => colors.accent,
+        // Accent is never a status color: in-between states are amber, idle ones grey.
+        Health::Progressing => colors.yellow,
         Health::Degraded => colors.red,
-        Health::Suspended => colors.purple,
+        Health::Suspended => colors.grey,
         Health::Missing => colors.yellow,
         Health::Unknown => colors.text_dim,
     }
@@ -47,48 +46,11 @@ pub fn sync_tone(status: SyncStatus) -> Tone {
 pub fn health_tone(health: Health) -> Tone {
     match health {
         Health::Healthy => Tone::Good,
-        Health::Progressing => Tone::Info,
+        Health::Progressing => Tone::Warning,
         Health::Degraded => Tone::Bad,
         Health::Missing => Tone::Warning,
         Health::Suspended | Health::Unknown => Tone::Muted,
     }
-}
-
-/// A dot and a colored label.
-pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
-    h_flex()
-        .gap(u(6.0))
-        .min_w_0()
-        .child(StatusDot::new(color))
-        .child(div().truncate().text_color(color).child(label.into()))
-}
-
-pub fn sync_pill(status: SyncStatus, colors: &Colors) -> impl IntoElement {
-    pill(status.label(), sync_color(status, colors))
-}
-
-pub fn health_pill(health: Health, colors: &Colors) -> impl IntoElement {
-    pill(health.label(), health_color(health, colors))
-}
-
-/// The running operation as a chip (`Syncing 12/40`).
-pub fn activity_chip(activity: &Activity, colors: &Colors) -> impl IntoElement {
-    h_flex()
-        .flex_none()
-        .h(u(19.0))
-        .px(u(6.0))
-        .gap(u(5.0))
-        .rounded(u(4.0))
-        .bg(colors.chip_selected_background)
-        .text_color(colors.chip_selected_text)
-        .text_size(u(11.5))
-        .whitespace_nowrap()
-        .child(
-            Icon::new(IconName::RefreshCw)
-                .size(10.0)
-                .color(colors.accent),
-        )
-        .child(activity.label())
 }
 
 /// The last operation's result as an icon.
@@ -98,7 +60,7 @@ pub fn result_icon(phase: OperationPhase, colors: &Colors) -> Icon {
         OperationPhase::Failed | OperationPhase::Error => {
             Icon::new(IconName::CircleX).color(colors.red)
         }
-        _ => Icon::new(IconName::RefreshCw).color(colors.accent),
+        _ => Icon::new(IconName::RefreshCw).color(colors.yellow),
     }
 }
 
@@ -113,153 +75,6 @@ pub fn mode_chip(state: &ApiState) -> Chip {
         ApiState::Failed(_) => Chip::new("Kubernetes mode · API failed").icon(IconName::ShipWheel),
         ApiState::Off => Chip::new("Kubernetes mode").icon(IconName::ShipWheel),
     }
-}
-
-/// A details section: an upper-case title and its content.
-pub fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The id scopes the selectable text inside to this section.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    v_flex()
-        .id(id)
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
-}
-
-/// Key/value rows (`.kv`).
-pub fn kv(rows: Vec<(&'static str, AnyElement)>, colors: &Colors) -> impl IntoElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().map(|(key, value)| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(84.0))
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            SharedString::from(format!("{key}-key")),
-                            key,
-                        )),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(value))
-        }))
-}
-
-/// Text for a value cell.
-pub fn text(value: impl Into<SharedString>) -> AnyElement {
-    div().truncate().child(value.into()).into_any_element()
-}
-
-pub fn mono(value: impl Into<SharedString>) -> AnyElement {
-    div()
-        .truncate()
-        .font_family(fonts::MONO)
-        .text_size(u(11.5))
-        .child(value.into())
-        .into_any_element()
-}
-
-/// Text for a kv value that can be selected and copied.
-pub fn kv_text(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-/// Monospace text for a kv value that can be selected and copied.
-pub fn kv_mono(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .font_family(fonts::MONO)
-        .text_size(u(11.5))
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-/// A link-colored clickable text.
-pub fn link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .truncate()
-        .text_color(colors.accent)
-        .cursor_pointer()
-        .hover(|s| s.underline())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-        .child(label.into())
-}
-
-/// A link that opens `url` in the browser.
-pub fn url_link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    url: String,
-    colors: &Colors,
-) -> impl IntoElement {
-    link(id, label, colors, move |_, _, cx| cx.open_url(&url))
-}
-
-/// A switch (`auto-sync`, `prune`, `self-heal`).
-pub fn toggle(
-    id: impl Into<ElementId>,
-    on: bool,
-    enabled: bool,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let track = if on { colors.accent } else { colors.border };
-    div()
-        .id(id.into())
-        .flex_none()
-        .relative()
-        .w(u(26.0))
-        .h(u(15.0))
-        .rounded(u(8.0))
-        .bg(track)
-        .when(!enabled, |this| this.opacity(0.45))
-        .when(enabled, |this| {
-            this.cursor_pointer().on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                on_click(event, window, cx)
-            })
-        })
-        .child(
-            div()
-                .absolute()
-                .top(u(2.0))
-                .when(on, |this| this.right(u(2.0)))
-                .when(!on, |this| this.left(u(2.0)))
-                .size(u(11.0))
-                .rounded_full()
-                .bg(gpui::white()),
-        )
 }
 
 /// A checkbox with a label and an optional explanation.
@@ -308,13 +123,13 @@ pub fn check_box(checked: bool, colors: &Colors) -> impl IntoElement {
         .flex_none()
         .mt(u(1.0))
         .size(u(14.0))
-        .rounded(u(3.0))
+        .rounded(u(4.0))
         .flex()
         .items_center()
         .justify_center()
         .map(|this| {
             if checked {
-                this.bg(colors.accent).child(
+                this.bg(colors.accent_strong).child(
                     Icon::new(IconName::Check)
                         .size(11.0)
                         .color(colors.on_accent),
@@ -323,6 +138,16 @@ pub fn check_box(checked: bool, colors: &Colors) -> impl IntoElement {
                 this.border_1().border_color(colors.text_faint)
             }
         })
+}
+
+/// Plain monospace text for a table cell.
+pub fn mono(value: impl Into<SharedString>) -> AnyElement {
+    div()
+        .truncate()
+        .font_family(fonts::MONO)
+        .text_size(u(11.5))
+        .child(value.into())
+        .into_any_element()
 }
 
 /// A cell sized by its column (like the explorer's tables).
@@ -340,27 +165,79 @@ pub fn column_cell(def: &ColumnDef) -> gpui::Div {
     }
 }
 
+/// The width of column `id` in a row `list_width` wide (the flex columns share what the fixed
+/// ones leave, by weight), minus the cell's padding. `None` before the first layout.
+pub fn column_width(columns: &[ColumnDef], id: &str, list_width: f32) -> Option<f32> {
+    if list_width <= 0.0 {
+        return None;
+    }
+    let def = columns.iter().find(|c| c.id.as_ref() == id)?;
+    let width = match def.width {
+        ColumnWidth::Fixed(width) => width,
+        ColumnWidth::Flex { weight, min } => {
+            let (fixed, weights) =
+                columns
+                    .iter()
+                    .fold((0.0, 0.0), |(fixed, weights), c| match c.width {
+                        ColumnWidth::Fixed(w) => (fixed + w, weights),
+                        ColumnWidth::Flex { weight, .. } => (fixed, weights + weight),
+                    });
+            // The row's horizontal padding is 16 px a side.
+            let free = (list_width - 32.0 - fixed).max(0.0);
+            (free * weight / weights.max(f32::EPSILON)).max(min)
+        }
+    };
+    Some((width - 8.0).max(0.0))
+}
+
+/// How many characters about `char_px` wide fit `width`.
+pub fn chars_in(width: f32, char_px: f32) -> usize {
+    (width / char_px).floor().max(0.0) as usize
+}
+
+/// Text that is clipped without an ellipsis: callers shorten it with `truncate_middle`, so a
+/// second (end) ellipsis never joins the middle one.
+pub trait Clipped: Styled + Sized {
+    fn clipped(mut self) -> Self {
+        self.text_style().text_overflow = None;
+        self.overflow_hidden().whitespace_nowrap()
+    }
+}
+
+impl<T: Styled> Clipped for T {}
+
+/// `● Live` for a list's store, or what it waits for.
+pub fn live_indicator(status: Option<&kubyl_resources::StoreStatus>) -> kubyl_ui::LiveIndicator {
+    use kubyl_resources::StoreStatus;
+    match status {
+        Some(StoreStatus::Ready) => kubyl_ui::LiveIndicator::new(true),
+        Some(StoreStatus::Paused) => kubyl_ui::LiveIndicator::new(false),
+        Some(StoreStatus::Error(_)) => kubyl_ui::LiveIndicator::new(false).label("Retrying"),
+        _ => kubyl_ui::LiveIndicator::new(false).label("Loading"),
+    }
+}
+
 /// A table header for `columns`.
 pub fn header(columns: &[ColumnDef], colors: &Colors) -> impl IntoElement {
     h_flex()
         .flex_none()
         .h(u(sizes::TABLE_HEADER))
-        .px(u(12.0))
-        .bg(colors.subheader_background)
+        .px(u(16.0))
         .border_b_1()
         .border_color(colors.border_variant)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
         .whitespace_nowrap()
         .overflow_hidden()
         .children(
             columns
                 .iter()
-                .map(|def| column_cell(def).child(def.title.to_uppercase())),
+                .map(|def| column_cell(def).child(def.title.clone())),
         )
 }
 
-/// A table row (selected: accent outline, like the explorer).
+/// A table row (selected: accent-soft background and a 2 px accent bar, like the explorer).
 pub fn row(
     id: impl Into<ElementId>,
     selected: bool,
@@ -376,7 +253,7 @@ pub fn row(
         // A fixed-height row in a scrolling list must not shrink to fit: with more rows than
         // the viewport holds, flexbox would squeeze them and `overflow_hidden` clip their text.
         .flex_none()
-        .px(u(12.0))
+        .px(u(16.0))
         .border_b_1()
         .border_color(colors.row_border)
         .whitespace_nowrap()
@@ -385,31 +262,19 @@ pub fn row(
         .text_color(colors.text)
         .map(|this| {
             if selected {
-                this.bg(colors.selection).child(
+                this.bg(colors.accent_soft).child(
                     div()
                         .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(colors.accent),
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(u(2.0))
+                        .bg(colors.accent),
                 )
             } else {
                 this.hover(move |s| s.bg(hover))
             }
         })
-}
-
-/// An empty-state message filling its container.
-pub fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(u(24.0))
-        .text_color(colors.text_dim)
-        .text_size(u(12.5))
-        .child(message.into())
-        .into_any_element()
 }
 
 /// `12m`, `3d` since an RFC 3339 time.
@@ -431,48 +296,11 @@ pub fn age_of(time: Option<jiff::Timestamp>) -> String {
     .unwrap_or_default()
 }
 
-/// The theme's background for a warning box.
-pub fn warning_box(colors: &Colors) -> gpui::Div {
-    h_flex()
-        .items_start()
-        .gap(u(10.0))
-        .p(u(10.0))
-        .rounded(u(7.0))
-        .bg(colors.yellow.opacity(0.1))
-        .border_1()
-        .border_color(colors.yellow.opacity(0.35))
-}
-
 /// Sort helper: a column id and direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sort {
     pub column: SharedString,
     pub ascending: bool,
-}
-
-/// A section's title row with a count (`OUT OF SYNC · 2 OF 6 RESOURCES`).
-pub fn title_line(text: impl Into<SharedString>, colors: &Colors) -> impl IntoElement {
-    div()
-        .text_size(u(11.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text_dim)
-        .child(text.into().to_uppercase())
-}
-
-/// Shortens a long string in the middle (`kube-prome…-operator`).
-pub fn middle_ellipsis(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max || max < 5 {
-        return text.to_string();
-    }
-    let keep = max - 1;
-    let head = keep / 2 + keep % 2;
-    let tail = keep / 2;
-    format!(
-        "{}…{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
-    )
 }
 
 /// Colors for the current theme.
@@ -485,19 +313,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ellipsis() {
-        assert_eq!(middle_ellipsis("short", 10), "short");
-        assert_eq!(
-            middle_ellipsis("kube-prometheus-stack-operator", 12),
-            "kube-p…rator"
-        );
-    }
-
-    #[test]
     fn rows_keep_their_height_in_a_long_list() {
         // The Diff tab lists every out-of-sync resource: 64 rows of 40 px overflow the tab, and
         // rows that may shrink get squeezed to half their height with their text clipped.
-        let mut row = row("row", false, 40.0, &Colors::one_dark());
+        let mut row = row("row", false, 40.0, &Colors::graphite());
         assert_eq!(row.style().flex_shrink, Some(0.0));
     }
 }

@@ -16,7 +16,8 @@ pub fn tone_color(tone: Tone, colors: &Colors) -> Hsla {
         Tone::Good => colors.green,
         Tone::Warning => colors.yellow,
         Tone::Bad => colors.red,
-        Tone::Info => colors.accent,
+        // The accent is never a status color: in-progress states stay grey.
+        Tone::Info => colors.grey,
         Tone::Muted => colors.text_dim,
     }
 }
@@ -64,6 +65,7 @@ impl RenderOnce for StatusDot {
 pub struct StatusPill {
     label: SharedString,
     tone: Tone,
+    color: Option<Hsla>,
     selectable: Option<ElementId>,
 }
 
@@ -72,8 +74,15 @@ impl StatusPill {
         Self {
             label: label.into(),
             tone,
+            color: None,
             selectable: None,
         }
+    }
+
+    /// A color outside the status tones (network verdicts, pod identity).
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
     }
 
     /// The label joins the window's text selection under `id` (unique among its siblings).
@@ -85,7 +94,15 @@ impl StatusPill {
 
 impl RenderOnce for StatusPill {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let color = tone_color(self.tone, cx.colors());
+        let colors = cx.colors();
+        let color = self.color.unwrap_or_else(|| tone_color(self.tone, colors));
+        // `.st`: good states keep a quiet label, finished ones fade, problems take the color.
+        let text = match self.tone {
+            _ if color == colors.green => colors.text_muted,
+            Tone::Good if self.color.is_none() => colors.text_muted,
+            Tone::Muted => colors.text_dim,
+            _ => color,
+        };
         h_flex()
             .gap(u(6.0))
             .min_w_0()
@@ -93,7 +110,10 @@ impl RenderOnce for StatusPill {
             .child(
                 div()
                     .truncate()
-                    .text_color(color)
+                    .text_color(text)
+                    .when(self.tone == Tone::Bad, |this| {
+                        this.font_weight(gpui::FontWeight::MEDIUM)
+                    })
                     .map(|this| match self.selectable {
                         Some(id) => this.child(Selectable::new(id, self.label)),
                         None => this.child(self.label),

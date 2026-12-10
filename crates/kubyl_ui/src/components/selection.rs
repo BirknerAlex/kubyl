@@ -140,14 +140,6 @@ fn state_size(window: &Window, cx: &mut App) -> usize {
 /// one, runs are ordered by position instead.
 pub struct SelectionFrame;
 
-impl IntoElement for SelectionFrame {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SelectionFrame {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -240,14 +232,6 @@ impl SelectionScope {
             id: id.into(),
             child: child.into_any_element(),
         }
-    }
-}
-
-impl IntoElement for SelectionScope {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -492,14 +476,6 @@ impl SelectableLabel {
         if !highlights.is_empty() {
             self.styled_text = StyledText::new(self.text.clone()).with_highlights(highlights);
         }
-        self
-    }
-}
-
-impl IntoElement for SelectableLabel {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
         self
     }
 }
@@ -1143,7 +1119,9 @@ mod tests {
         assert!(layout.position_for_index(layout.len()).is_some());
     }
 
-    // A truncated value in a scroll container taller than its viewport.
+    // A truncated value in a scroll container taller than its viewport, with more values below
+    // the fold like a detail pane. gpui-base only scrolls a drag toward text a clip cuts off
+    // (`auto_scroll_viewport`): a container with nothing selectable out of view stays put.
     struct Scrolling(gpui::ScrollHandle, f32);
 
     impl Render for Scrolling {
@@ -1164,7 +1142,11 @@ mod tests {
                             .child(div().h(px(self.1)).w(px(300.)).truncate().child(
                                 SelectableLabel::new("v", "docker.io/grafana/alloy v1.16.1"),
                             ))
-                            .child(div().h(px(400.))),
+                            .child(div().h(px(200.)))
+                            .child(div().h(px(18.)).w(px(300.)).truncate().child(
+                                SelectableLabel::new("below", "kube-system/coredns-7db6d8ff4d"),
+                            ))
+                            .child(div().h(px(200.))),
                     )),
             )
         }

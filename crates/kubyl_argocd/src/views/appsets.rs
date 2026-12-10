@@ -9,11 +9,15 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
     uniform_list,
 };
+use kubyl_core::Tone;
 use kubyl_core::{
     ClusterId, ColumnDef, ColumnWidth, Gvr, ResourceRef, TabView, ViewKind, ViewRequest,
 };
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey, StoreStatus};
-use kubyl_ui::{ActiveColors, Chip, Icon, IconName, KeyHints, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Chip, EmptyState, FilterChip, Icon, IconName, KeyHints, KvList, Section,
+    StatusPill, fonts, h_flex, kv_link, kv_text, sizes, u, v_flex,
+};
 
 use crate::actions;
 use crate::model::{Application, ApplicationSet, GROUP, generator_summary};
@@ -49,6 +53,10 @@ fn columns() -> Vec<ColumnDef> {
     ]
 }
 
+fn has_problem(row: &Row) -> bool {
+    row.set.status.conditions.iter().any(|c| c.is_problem())
+}
+
 struct Row {
     set: ApplicationSet,
     uid: String,
@@ -62,7 +70,10 @@ pub struct AppSetsView {
     gvr: Option<Gvr>,
     sets: Option<StoreHandle>,
     apps: Option<StoreHandle>,
+    /// Every set; `rows` are the ones shown (all, or those with problems).
+    all: Vec<Arc<Row>>,
     rows: Vec<Arc<Row>>,
+    problems_only: bool,
     selected: Option<String>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -86,7 +97,9 @@ impl AppSetsView {
             gvr: None,
             sets: None,
             apps: None,
+            all: Vec::new(),
             rows: Vec::new(),
+            problems_only: false,
             selected: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -166,11 +179,25 @@ impl AppSetsView {
             })
             .unwrap_or_default();
         rows.sort_by(|a, b| a.set.metadata.name.cmp(&b.set.metadata.name));
-        self.rows = rows;
+        self.all = rows;
+        self.rows = self
+            .all
+            .iter()
+            .filter(|r| !self.problems_only || has_problem(r))
+            .cloned()
+            .collect();
+        if self.selected_index().is_none() {
+            self.selected = None;
+        }
         if self.selected.is_none() {
             self.selected = self.rows.first().map(|r| r.uid.clone());
         }
         cx.notify();
+    }
+
+    fn show_problems(&mut self, problems_only: bool, cx: &mut Context<Self>) {
+        self.problems_only = problems_only;
+        self.refresh(cx);
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -202,9 +229,9 @@ impl AppSetsView {
                     .collect();
                 let status = match problems.first() {
                     Some(problem) => {
-                        widgets::pill(problem.kind.clone(), colors.red).into_any_element()
+                        StatusPill::new(problem.kind.clone(), Tone::Bad).into_any_element()
                     }
-                    None => widgets::pill("OK", colors.green).into_any_element(),
+                    None => StatusPill::new("OK", Tone::Good).into_any_element(),
                 };
                 let degraded = row
                     .apps
@@ -247,19 +274,24 @@ impl AppSetsView {
                 ];
                 let uid = row.uid.clone();
                 Some(
-                    widgets::row(("argo-set", index), selected == Some(index), 32.0, &colors)
-                        .children(
-                            columns
-                                .iter()
-                                .zip(cells)
-                                .map(|(def, cell)| widgets::column_cell(def).child(cell)),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.focus.focus(window, cx);
-                            this.selected = Some(uid.clone());
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+                    widgets::row(
+                        ("argo-set", index),
+                        selected == Some(index),
+                        sizes::TABLE_ROW,
+                        &colors,
+                    )
+                    .children(
+                        columns
+                            .iter()
+                            .zip(cells)
+                            .map(|(def, cell)| widgets::column_cell(def).child(cell)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.selected = Some(uid.clone());
+                        cx.notify();
+                    }))
+                    .into_any_element(),
                 )
             })
             .collect()
@@ -272,10 +304,10 @@ impl AppSetsView {
             .and_then(|i| self.rows.get(i))
             .cloned()
         else {
-            return widgets::empty("Select an ApplicationSet.", &colors);
+            return EmptyState::new("Select an ApplicationSet.").into_any_element();
         };
         let set = &row.set;
-        let mut generators = widgets::section("Generators", &colors);
+        let mut generators = Section::new("argo-set-generators", "Generators");
         for generator in &set.spec.generators {
             generators = generators.child(
                 h_flex()
@@ -289,34 +321,39 @@ impl AppSetsView {
                     .child(div().flex_1().min_w_0().child(generator_summary(generator))),
             );
         }
-        let mut facts: Vec<(&'static str, AnyElement)> = vec![
-            ("Policy", widgets::kv_text(set.policy_summary())),
-            (
+        let facts = KvList::new()
+            .label_width(78.0)
+            .row("Policy", kv_text("policy", set.policy_summary()))
+            .row(
                 "Templating",
-                widgets::kv_text(if set.spec.go_template {
-                    "Go templates"
-                } else {
-                    "fasttemplate"
-                }),
-            ),
-        ];
-        if set.rolling_sync() {
-            facts.push(("Strategy", widgets::kv_text("RollingSync (progressive)")));
-        }
-        let policy = widgets::section("Sync policy", &colors).child(widgets::kv(facts, &colors));
-        let mut conditions = widgets::section("Conditions", &colors);
+                kv_text(
+                    "templating",
+                    if set.spec.go_template {
+                        "Go templates"
+                    } else {
+                        "fasttemplate"
+                    },
+                ),
+            )
+            .row_opt(
+                "Strategy",
+                set.rolling_sync()
+                    .then(|| kv_text("strategy", "RollingSync (progressive)")),
+            );
+        let policy = Section::new("argo-set-policy", "Sync policy").child(facts);
+        let mut conditions = Section::new("argo-set-conditions", "Conditions");
         for condition in &set.status.conditions {
-            let color = if condition.is_problem() {
-                colors.red
+            let tone = if condition.is_problem() {
+                Tone::Bad
             } else {
-                colors.green
+                Tone::Good
             };
             conditions = conditions.child(
                 v_flex()
                     .text_size(u(12.0))
-                    .child(h_flex().gap(u(6.0)).child(widgets::pill(
+                    .child(h_flex().gap(u(6.0)).child(StatusPill::new(
                         format!("{} {}", condition.kind, condition.status),
-                        color,
+                        tone,
                     )))
                     .when(!condition.message.is_empty(), |this| {
                         this.child(
@@ -328,7 +365,7 @@ impl AppSetsView {
                     }),
             );
         }
-        let mut apps = widgets::section(format!("Applications · {}", row.apps.len()), &colors);
+        let mut apps = Section::new("argo-set-apps", "Applications").count(row.apps.len());
         let gvr = state::resource(&self.cluster, "applications", cx).map(|(g, _)| g);
         for (index, app) in row.apps.iter().enumerate() {
             let target = gvr.clone().map(|gvr| {
@@ -344,7 +381,7 @@ impl AppSetsView {
                     .gap(u(8.0))
                     .text_size(u(12.0))
                     .child(match target {
-                        Some(target) => widgets::link(
+                        Some(target) => kv_link(
                             ("argo-set-app", index),
                             app.name().to_string(),
                             &colors,
@@ -356,15 +393,21 @@ impl AppSetsView {
                         None => widgets::mono(app.name().to_string()),
                     })
                     .child(div().flex_1())
-                    .child(widgets::sync_pill(app.sync(), &colors))
-                    .child(widgets::health_pill(app.health(), &colors)),
+                    .child(StatusPill::new(
+                        app.sync().label(),
+                        widgets::sync_tone(app.sync()),
+                    ))
+                    .child(StatusPill::new(
+                        app.health().label(),
+                        widgets::health_tone(app.health()),
+                    )),
             );
         }
         if row.apps.is_empty() {
             apps = apps.child(
                 div()
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child("No Applications generated."),
             );
         }
@@ -387,10 +430,17 @@ impl AppSetsView {
                         set.metadata.namespace.clone().unwrap_or_default(),
                     )),
             )
-            .child(generators)
-            .child(policy)
-            .child(conditions)
-            .child(apps)
+            .child(
+                v_flex()
+                    .px(u(12.0))
+                    .pt(u(10.0))
+                    .pb(u(4.0))
+                    .gap(u(14.0))
+                    .child(generators)
+                    .child(policy)
+                    .child(conditions)
+                    .child(apps),
+            )
             .into_any_element()
     }
 }
@@ -426,35 +476,34 @@ impl Render for AppSetsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let status = self.sets.as_ref().map(|s| s.read(cx).status().clone());
-        let problems = self
-            .rows
-            .iter()
-            .filter(|r| r.set.status.conditions.iter().any(|c| c.is_problem()))
-            .count();
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(6.0))
+        let problems = self.all.iter().filter(|r| has_problem(r)).count();
+        // The view bar: chips with their counts, then Live (no free-text counts).
+        let toolbar = kubyl_ui::view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_color(colors.text_dim)
-            .child(Icon::new(IconName::GitFork).color(colors.accent))
+            .child(
+                FilterChip::new("argo-sets-all", "All")
+                    .count(self.all.len())
+                    .selected(!self.problems_only)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_problems(false, cx))),
+            )
+            .when(problems > 0 || self.problems_only, |this| {
+                let alert = (problems > 0).then_some(colors.red);
+                this.child(
+                    FilterChip::new("argo-sets-problems", "With problems")
+                        .count(problems)
+                        .dot(colors.red)
+                        .alert(alert)
+                        .selected(self.problems_only)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_problems(true, cx))),
+                )
+            })
+            .child(div().flex_1())
             .child(
                 div()
-                    .text_color(colors.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("ApplicationSets"),
-            )
-            .child("·")
-            .child(self.rows.len().to_string())
-            .when(problems > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.red)
-                        .child(format!("· {problems} with problems")),
-                )
-            });
+                    .flex_none()
+                    .child(widgets::live_indicator(status.as_ref())),
+            );
         let body = if self.rows.is_empty() {
             let message = match status {
                 None => "This cluster doesn't serve ApplicationSets.".to_string(),
@@ -462,9 +511,12 @@ impl Render for AppSetsView {
                     "You may not list ApplicationSets here.".to_string()
                 }
                 Some(s) if !s.is_settled() => "Loading…".to_string(),
+                _ if self.problems_only && !self.all.is_empty() => {
+                    "No ApplicationSets with problems.".to_string()
+                }
                 _ => "No ApplicationSets.".to_string(),
             };
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "argo-sets-rows",

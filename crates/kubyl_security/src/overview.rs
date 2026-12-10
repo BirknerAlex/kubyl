@@ -9,7 +9,7 @@ use kubyl_core::{ClusterId, OverviewSection};
 use kubyl_kube::ConnectionManager;
 use kubyl_security_core::kinds::View;
 use kubyl_security_core::model::{Counts, Severity};
-use kubyl_ui::{ActiveColors, Icon, IconName, StatusDot, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Icon, IconName, StatusDot, h_flex, sizes, u, v_flex};
 
 use crate::service::SecurityService;
 
@@ -108,7 +108,7 @@ impl Render for SecurityCard {
                         (Severity::Critical, colors.red),
                         (Severity::High, colors.orange),
                         (Severity::Medium, colors.yellow),
-                        (Severity::Low, colors.accent),
+                        (Severity::Low, colors.grey),
                     ]
                     .map(|(severity, color)| {
                         let n = counts.get(severity);
@@ -120,20 +120,29 @@ impl Render for SecurityCard {
                     }),
                 )
         };
+        // A panel like the overview's own (`.panel` with a `.ph` header).
         v_flex()
             .debug_selector(|| "overview-security".into())
-            .p(u(14.0))
-            .gap(u(10.0))
-            .rounded(u(8.0))
+            .rounded(u(sizes::RADIUS_PANEL))
             .border_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .bg(colors.panel)
+            .overflow_hidden()
             .child(
                 h_flex()
+                    .h(u(38.0))
+                    .px(u(14.0))
                     .gap(u(8.0))
-                    .child(Icon::new(IconName::Shield).size(14.0).color(colors.accent))
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        Icon::new(IconName::Shield)
+                            .size(13.0)
+                            .color(colors.text_faint),
+                    )
                     .child(
                         div()
+                            .text_size(u(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(match &self.namespace {
                                 Some(ns) => format!("Security in {ns}"),
@@ -146,8 +155,9 @@ impl Render for SecurityCard {
                             .id("overview-security-open")
                             .debug_selector(|| "overview-security-open".into())
                             .cursor_pointer()
-                            .text_size(u(12.0))
+                            .text_size(u(11.5))
                             .text_color(colors.accent)
+                            .hover(|this| this.underline())
                             .child("Open Security")
                             .on_click(move |_, window, cx| {
                                 crate::open(&open, View::Images, window, cx)
@@ -155,18 +165,24 @@ impl Render for SecurityCard {
                     ),
             )
             .child(
-                h_flex()
-                    .gap(u(18.0))
-                    .child(pill(Severity::Critical, colors.red))
-                    .child(pill(Severity::High, colors.orange))
-                    .child(pill(Severity::Medium, colors.yellow))
-                    .child(pill(Severity::Low, colors.accent)),
-            )
-            .child(
                 v_flex()
-                    .child(line(View::Images, summary.images))
-                    .child(line(View::Resources, summary.resources))
-                    .child(line(View::Roles, summary.roles)),
+                    .px(u(14.0))
+                    .py(u(12.0))
+                    .gap(u(10.0))
+                    .child(
+                        h_flex()
+                            .gap(u(18.0))
+                            .child(pill(Severity::Critical, colors.red))
+                            .child(pill(Severity::High, colors.orange))
+                            .child(pill(Severity::Medium, colors.yellow))
+                            .child(pill(Severity::Low, colors.grey)),
+                    )
+                    .child(
+                        v_flex()
+                            .child(line(View::Images, summary.images))
+                            .child(line(View::Resources, summary.resources))
+                            .child(line(View::Roles, summary.roles)),
+                    ),
             )
     }
 }

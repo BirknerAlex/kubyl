@@ -2,17 +2,23 @@
 //! to their pods), the sanitized L7 data and the backend's own fields, for debugging and trust.
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, FontWeight, IntoElement, SharedString, Window, div,
-    prelude::*,
+    AnyElement, App, ClipboardItem, Context, IntoElement, SharedString, Window, div, prelude::*,
 };
+use kubyl_core::Tone;
 use kubyl_core::actions::OpenView;
 use kubyl_core::{Gvr, Notification, NotificationCenter, ResourceRef, ViewKind, ViewRequest};
-use kubyl_ui::{ActiveColors, Chip, Colors, Icon, IconName, Selectable, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Chip, Colors, Icon, IconName, KvList, Pill, Section, Selectable, card,
+    fonts, h_flex, kv_link, kv_mono, u, v_flex,
+};
 
 use super::{NetworkFlowsView, SelectedPart, widgets};
 use crate::model::{Direction, Endpoint, EndpointKind, Flow, L7, PolicyRef, PolicySummary};
 use crate::provider::BackendKind;
 use crate::service::FlowState;
+
+/// The details pane's width (unscaled px).
+pub(super) const WIDTH: f32 = 352.0;
 
 pub(super) fn render(
     view: &NetworkFlowsView,
@@ -39,14 +45,20 @@ pub(super) fn render(
     };
     let head = h_flex()
         .flex_none()
-        .h(u(34.0))
-        .px(u(12.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Flow"))
+        .px(u(16.0))
+        .pt(u(12.0))
+        .gap(u(6.0))
+        .text_size(u(11.0))
+        .text_color(colors.text_faint)
+        .child(Icon::new(IconName::Waypoints).size(12.0))
+        .child(div().flex_1().child("Flow"))
         .child(close);
 
-    let mut chips = vec![widgets::verdict_pill(flow.verdict, &colors)];
+    let mut chips = vec![
+        Pill::new(flow.verdict.label(), Tone::Neutral)
+            .color(widgets::verdict_color(flow.verdict, &colors))
+            .into_any_element(),
+    ];
     chips.push(Chip::new(flow.protocol_label_short()).into_any_element());
     if flow.direction != crate::model::Direction::Unknown {
         chips.push(
@@ -63,40 +75,37 @@ pub(super) fn render(
     }
     let connection = {
         let weak = weak.clone();
-        widgets::button(
-            "flow-filter-connection",
-            Some(IconName::Funnel),
-            "This connection",
-            false,
-            &colors,
-            move |_, _, cx| {
+        Button::new("flow-filter-connection")
+            .small()
+            .icon(IconName::Funnel)
+            .label("This connection")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 weak.update(cx, |this, cx| {
                     this.filter_to_selected(SelectedPart::Connection, cx)
                 })
                 .ok();
-            },
-        )
+            })
     };
     let copy = (kind == Some(BackendKind::Hubble)).then(|| {
         let command = hubble_command(flow);
-        widgets::button(
-            "flow-copy-hubble",
-            Some(IconName::Copy),
-            "Copy as hubble observe",
-            false,
-            &colors,
-            move |_, _, cx| {
+        Button::new("flow-copy-hubble")
+            .small()
+            .icon(IconName::Copy)
+            .label("Copy as hubble observe")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
                 NotificationCenter::push(
                     cx,
                     Notification::success("Copied the hubble observe command."),
                 );
-            },
-        )
+            })
     });
     let top = v_flex()
-        .px(u(14.0))
-        .py(u(12.0))
+        .px(u(16.0))
+        .pt(u(6.0))
+        .pb(u(12.0))
         .gap(u(6.0))
         .border_b_1()
         .border_color(colors.border_variant)
@@ -115,7 +124,7 @@ pub(super) fn render(
                 .children(copy),
         );
 
-    let mut sections: Vec<AnyElement> = vec![top.into_any_element()];
+    let mut sections: Vec<AnyElement> = Vec::new();
     if let Some(policy) = policy_section(view, flow, &colors, cx) {
         sections.push(policy);
     }
@@ -138,28 +147,28 @@ pub(super) fn render(
     if let Some(l7) = &flow.l7 {
         sections.push(l7_section(l7, &colors));
     }
-    let mut counters: Vec<(SharedString, AnyElement)> = Vec::new();
+    let mut counters = KvList::new().label_width(84.0);
     if let Some(bytes) = flow.bytes {
-        counters.push((
-            "Bytes".into(),
-            widgets::mono(widgets::bytes(bytes), &colors).into_any_element(),
-        ));
+        counters = counters.row(
+            "Bytes",
+            kv_mono("value", widgets::bytes(bytes)).into_any_element(),
+        );
     }
     if let Some(packets) = flow.packets {
-        counters.push((
-            "Packets".into(),
-            widgets::mono(widgets::count(packets as usize), &colors).into_any_element(),
-        ));
+        counters = counters.row(
+            "Packets",
+            kv_mono("value", widgets::count(packets as usize)).into_any_element(),
+        );
     }
     if let Some(flags) = &flow.tcp_flags {
-        counters.push((
-            "TCP flags".into(),
-            widgets::mono(flags.to_string(), &colors).into_any_element(),
-        ));
+        counters = counters.row(
+            "TCP flags",
+            kv_mono("value", flags.to_string()).into_any_element(),
+        );
     }
     if let Some(start) = flow.start {
-        counters.push((
-            "Interval".into(),
+        counters = counters.row(
+            "Interval",
             div()
                 .text_color(colors.text_muted)
                 .child(Selectable::new(
@@ -171,12 +180,12 @@ pub(super) fn render(
                     ),
                 ))
                 .into_any_element(),
-        ));
+        );
     }
     if !counters.is_empty() {
         sections.push(
-            widgets::section("Counters", &colors)
-                .child(widgets::kv(counters, 84.0, &colors))
+            Section::new("section-counters", "Counters")
+                .child(counters)
                 .into_any_element(),
         );
     }
@@ -188,10 +197,11 @@ pub(super) fn render(
             None => "Backend fields",
         };
         sections.push(
-            widgets::section(title, &colors)
-                .border_b_0()
+            Section::new("section-raw", title)
                 .child(
-                    v_flex()
+                    card(&colors)
+                        .px(u(11.0))
+                        .py(u(9.0))
                         .gap(u(4.0))
                         .font_family(fonts::MONO)
                         .text_size(u(11.0))
@@ -221,11 +231,11 @@ pub(super) fn render(
     }
     v_flex()
         .flex_none()
-        .w(u(352.0))
+        .w(u(WIDTH))
         .h_full()
         .bg(colors.panel)
         .border_l_1()
-        .border_color(colors.border)
+        .border_color(colors.border_variant)
         .child(head)
         .child(kubyl_ui::SelectionScope::new(
             ("flow-details", cx.entity_id().as_u64()),
@@ -234,7 +244,15 @@ pub(super) fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .children(sections),
+                .child(top)
+                .child(
+                    v_flex()
+                        .px(u(12.0))
+                        .pt(u(12.0))
+                        .pb(u(14.0))
+                        .gap(u(14.0))
+                        .children(sections),
+                ),
         ))
         .into_any_element()
 }
@@ -294,7 +312,7 @@ fn policy_section(
             _ => None,
         };
         title = title.child(match widgets::policy_target(&view.cluster, policy, cx) {
-            Some(target) => widgets::link("flow-policy", label, colors, move |_, window, cx| {
+            Some(target) => kv_link("flow-policy", label, colors, move |_, window, cx| {
                 window.dispatch_action(
                     Box::new(OpenView(ViewRequest::for_resource(
                         ViewKind::Details,
@@ -311,9 +329,15 @@ fn policy_section(
         }
     }
     Some(
-        widgets::section("Policy", colors)
+        Section::new("section-policy", "Policy")
             .child(
                 h_flex()
+                    .bg(colors.surface)
+                    .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .px(u(11.0))
+                    .py(u(10.0))
                     .items_start()
                     .gap(u(8.0))
                     .text_size(u(12.5))
@@ -346,7 +370,7 @@ fn endpoint_section(
     colors: &Colors,
     cx: &mut Context<NetworkFlowsView>,
 ) -> AnyElement {
-    let mut rows: Vec<(SharedString, AnyElement)> = Vec::new();
+    let mut rows = KvList::new().label_width(70.0);
     let openable = endpoint.kind == EndpointKind::Pod
         && endpoint.pod.as_deref().is_some_and(|p| !p.ends_with('*'));
     let head: AnyElement = match (&endpoint.namespace, &endpoint.pod) {
@@ -361,7 +385,7 @@ fn endpoint_section(
                 .gap(u(7.0))
                 .child(Icon::new(IconName::Box).size(13.0).color(colors.accent))
                 .child(
-                    widgets::link(
+                    kv_link(
                         SharedString::from(format!("flow-{id}-pod")),
                         format!("{ns}/{pod}"),
                         colors,
@@ -380,11 +404,11 @@ fn endpoint_section(
                 )
                 .into_any_element()
         }
-        _ => super::table::endpoint_cell(endpoint, false, colors),
+        _ => super::table::endpoint_cell(endpoint, false, 40, colors),
     };
     if let Some(workload) = &endpoint.workload {
-        rows.push((
-            "Workload".into(),
+        rows = rows.row(
+            "Workload",
             div()
                 .child(format!(
                     "{} {}",
@@ -392,15 +416,15 @@ fn endpoint_section(
                     workload.name.trim_end_matches("-*")
                 ))
                 .into_any_element(),
-        ));
+        );
     }
     if endpoint.namespace.is_none() && endpoint.kind != EndpointKind::Pod {
-        rows.push((
-            "Kind".into(),
+        rows = rows.row(
+            "Kind",
             div()
                 .child(Selectable::new("value", endpoint.kind.label()))
                 .into_any_element(),
-        ));
+        );
     }
     if let Some(ip) = endpoint.ip {
         let address = match endpoint.port {
@@ -408,42 +432,39 @@ fn endpoint_section(
             Some(port) => format!("{ip}:{port}"),
             None => ip.to_string(),
         };
-        rows.push((
-            "Address".into(),
-            widgets::mono(address, colors).into_any_element(),
-        ));
+        rows = rows.row("Address", kv_mono("value", address).into_any_element());
     } else if let Some(port) = endpoint.port {
-        rows.push((
-            "Port".into(),
-            widgets::mono(port.to_string(), colors).into_any_element(),
-        ));
+        rows = rows.row(
+            "Port",
+            kv_mono("value", port.to_string()).into_any_element(),
+        );
     }
     if let Some(service) = &endpoint.service {
-        rows.push((
-            "Service".into(),
-            widgets::mono(service.to_string(), colors).into_any_element(),
-        ));
+        rows = rows.row(
+            "Service",
+            kv_mono("value", service.to_string()).into_any_element(),
+        );
     }
     if let Some(node) = &endpoint.node {
-        rows.push((
-            "Node".into(),
-            widgets::mono(node.to_string(), colors).into_any_element(),
-        ));
+        rows = rows.row(
+            "Node",
+            kv_mono("value", node.to_string()).into_any_element(),
+        );
     }
     if !endpoint.names.is_empty() {
-        rows.push((
-            "Names".into(),
-            widgets::mono(
+        rows = rows.row(
+            "Names",
+            kv_mono(
+                "value",
                 endpoint
                     .names
                     .iter()
                     .map(|n| n.as_ref())
                     .collect::<Vec<_>>()
                     .join(", "),
-                colors,
             )
             .into_any_element(),
-        ));
+        );
     }
     let filter = {
         let weak = cx.entity().downgrade();
@@ -462,19 +483,18 @@ fn endpoint_section(
                 .ok();
         })
     };
-    widgets::section(title, colors)
+    Section::new(id, title)
         .child(
             h_flex()
+                .px(u(4.0))
                 .gap(u(6.0))
                 .child(div().flex_1().min_w_0().child(head))
                 .child(filter),
         )
-        .when(!rows.is_empty(), |this| {
-            this.child(widgets::kv(rows, 70.0, colors))
-        })
+        .when(!rows.is_empty(), |this| this.child(rows))
         .when(!endpoint.labels.is_empty(), |this| {
             this.child(
-                h_flex().flex_wrap().gap(u(4.0)).children(
+                h_flex().px(u(4.0)).flex_wrap().gap(u(4.0)).children(
                     endpoint
                         .labels
                         .iter()
@@ -487,7 +507,7 @@ fn endpoint_section(
 }
 
 fn l7_section(l7: &L7, colors: &Colors) -> AnyElement {
-    let mut rows: Vec<(SharedString, AnyElement)> = Vec::new();
+    let mut rows = KvList::new().label_width(84.0);
     let title = match l7 {
         L7::Http {
             method,
@@ -498,37 +518,37 @@ fn l7_section(l7: &L7, colors: &Colors) -> AnyElement {
             response,
             headers,
         } => {
-            rows.push((
-                "Request".into(),
-                widgets::mono(format!("{method} {url}"), colors).into_any_element(),
-            ));
+            rows = rows.row(
+                "Request",
+                kv_mono("value", format!("{method} {url}")).into_any_element(),
+            );
             if let Some(code) = code {
-                rows.push((
-                    "Status".into(),
-                    widgets::mono(code.to_string(), colors).into_any_element(),
-                ));
+                rows = rows.row(
+                    "Status",
+                    kv_mono("value", code.to_string()).into_any_element(),
+                );
             }
             if let Some(protocol) = protocol {
-                rows.push((
-                    "Protocol".into(),
+                rows = rows.row(
+                    "Protocol",
                     div()
                         .child(Selectable::new("value", protocol.to_string()))
                         .into_any_element(),
-                ));
+                );
             }
             if let Some(latency) = latency_ms {
-                rows.push((
-                    "Latency".into(),
+                rows = rows.row(
+                    "Latency",
                     div()
                         .child(Selectable::new("value", format!("{latency:.2} ms")))
                         .into_any_element(),
-                ));
+                );
             }
             for (name, value) in headers.iter().take(12) {
-                rows.push((
-                    name.clone().into(),
-                    widgets::mono(value.clone(), colors).into_any_element(),
-                ));
+                rows = rows.row(
+                    name.clone(),
+                    kv_mono("value", value.clone()).into_any_element(),
+                );
             }
             if *response {
                 "HTTP response"
@@ -542,23 +562,20 @@ fn l7_section(l7: &L7, colors: &Colors) -> AnyElement {
             answers,
             response,
         } => {
-            rows.push((
-                "Query".into(),
-                widgets::mono(query.clone(), colors).into_any_element(),
-            ));
+            rows = rows.row("Query", kv_mono("value", query.clone()).into_any_element());
             if let Some(rcode) = rcode {
-                rows.push((
-                    "Answer".into(),
+                rows = rows.row(
+                    "Answer",
                     div()
                         .child(Selectable::new("value", rcode.to_string()))
                         .into_any_element(),
-                ));
+                );
             }
             if !answers.is_empty() {
-                rows.push((
-                    "Addresses".into(),
-                    widgets::mono(answers.join(", "), colors).into_any_element(),
-                ));
+                rows = rows.row(
+                    "Addresses",
+                    kv_mono("value", answers.join(", ")).into_any_element(),
+                );
             }
             if *response {
                 "DNS response"
@@ -567,17 +584,18 @@ fn l7_section(l7: &L7, colors: &Colors) -> AnyElement {
             }
         }
         L7::Other { protocol, summary } => {
-            rows.push((
-                protocol.to_string().into(),
-                widgets::mono(summary.clone(), colors).into_any_element(),
-            ));
+            rows = rows.row(
+                protocol.to_string(),
+                kv_mono("value", summary.clone()).into_any_element(),
+            );
             "Application layer"
         }
     };
-    widgets::section(title, colors)
-        .child(widgets::kv(rows, 84.0, colors))
+    Section::new("section-l7", title)
+        .child(rows)
         .child(
             div()
+                .px(u(4.0))
                 .text_size(u(11.0))
                 .text_color(colors.text_faint)
                 .child("Query values and credentials are hidden (netflow.keep_query_values)."),

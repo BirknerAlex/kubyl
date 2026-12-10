@@ -10,7 +10,6 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, IntoElement, SharedString,
     Subscription, UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_charts::data::{align, grid};
@@ -18,7 +17,10 @@ use kubyl_charts::{
     ChartData, ChartKind, LineChart, Series, TimeRange, TimeRangePicker, series_color,
 };
 use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, Chip, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Chip, Colors, EmptyState, IconName, Segment, Segmented, dropdown_button,
+    fonts, h_flex, sizes, u, v_flex, view_bar,
+};
 
 use super::{PrometheusView, widgets};
 use crate::complete::{Completion, Kind, Request, complete_values, complete_with};
@@ -494,16 +496,8 @@ impl PrometheusView {
         let weak = cx.weak_entity();
         let history = self.query_tab.history.clone();
         let history_menu = (!history.is_empty()).then(|| {
-            MenuButton::new("query-history")
-                .outline()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .text_size(u(12.0))
-                        .child(Icon::new(IconName::History).size(12.0))
-                        .child("History"),
-                )
+            dropdown_button("query-history", "History", Some(IconName::History), &colors)
+                .flex_none()
                 .dropdown_menu(move |mut menu, _, _| {
                     menu = menu.max_h(gpui::px(420.0)).scrollable(true);
                     for expression in &history {
@@ -534,7 +528,7 @@ impl PrometheusView {
                     .px(u(10.0))
                     .flex()
                     .items_center()
-                    .rounded(u(5.0))
+                    .rounded(u(sizes::RADIUS))
                     .bg(colors.input_background)
                     .border_1()
                     .border_color(if focused {
@@ -551,25 +545,24 @@ impl PrometheusView {
                         ),
                     ),
             )
-            .child(widgets::button(
-                "query-execute",
-                Some(IconName::Play),
-                if self.query_tab.running {
-                    "Running…"
-                } else {
-                    "Execute"
-                },
-                true,
-                &colors,
-                cx.listener(|this, _: &ClickEvent, window, cx| this.run_query(window, cx)),
-            ))
+            .child(
+                Button::new("query-execute")
+                    .primary()
+                    .icon(IconName::Play)
+                    .label(if self.query_tab.running {
+                        "Running…"
+                    } else {
+                        "Execute"
+                    })
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.run_query(window, cx)),
+                    ),
+            )
             .children(history_menu);
         let mode_chip =
             |id: &'static str, label: &'static str, value: Mode, cx: &mut Context<Self>| {
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .child(Chip::new(label).selected(mode == value))
+                Segment::new(id, label)
+                    .selected(mode == value)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.query_tab.mode != value {
                             this.query_tab.mode = value;
@@ -592,9 +585,16 @@ impl PrometheusView {
                 )),
                 Err(_) => None,
             });
-        let options_row = widgets::toolbar(&colors)
-            .child(mode_chip("query-table", "Table", Mode::Table, cx))
-            .child(mode_chip("query-graph", "Graph", Mode::Graph, cx))
+        let options_row = view_bar()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .text_size(u(12.0))
+            .text_color(colors.text_muted)
+            .child(
+                Segmented::new()
+                    .child(mode_chip("query-table", "Table", Mode::Table, cx))
+                    .child(mode_chip("query-graph", "Graph", Mode::Graph, cx)),
+            )
             .when(mode == Mode::Graph, |this| {
                 this.child(
                     TimeRangePicker::new("query-range", self.query_tab.range).on_change({
@@ -757,7 +757,9 @@ impl PrometheusView {
                 .p(u(14.0))
                 .child(widgets::code(error.clone(), &colors).text_color(colors.red))
                 .into_any_element(),
-            (Ok(result), _) if result.is_empty() => widgets::empty("Empty query result.", &colors),
+            (Ok(result), _) if result.is_empty() => {
+                EmptyState::new("Empty query result.").into_any_element()
+            }
             (Ok(_), Mode::Graph) => {
                 let hidden = outcome.hidden_series;
                 v_flex()
@@ -871,7 +873,7 @@ mod tests {
 
     #[test]
     fn graph_series_are_aligned_to_the_window() {
-        let colors = Colors::one_dark();
+        let colors = Colors::graphite();
         let series = vec![RangeSeries {
             labels: labels(&[("__name__", "x")]),
             points: vec![(0.0, 1.0), (30.0, 3.0)],
@@ -887,7 +889,7 @@ mod tests {
 
     #[test]
     fn graphs_cap_the_series() {
-        let colors = Colors::one_dark();
+        let colors = Colors::graphite();
         let series: Vec<RangeSeries> = (0..MAX_SERIES + 5)
             .map(|i| RangeSeries {
                 labels: labels(&[("i", &i.to_string())]),

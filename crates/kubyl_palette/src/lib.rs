@@ -23,8 +23,8 @@ mod recent;
 
 /// What an object refers to; also used by the YAML editor's related-objects list.
 use gpui::{
-    Action, App, AppContext as _, Global, KeyBinding, KeyContext, Keymap, ParentElement as _,
-    Styled as _, WeakEntity, Window, actions,
+    Action, App, AppContext as _, Global, KeyBinding, KeyContext, Keymap, OperatingSystem,
+    ParentElement as _, Styled as _, WeakEntity, Window, actions,
 };
 use gpui_component::WindowExt as _;
 use kubyl_core::actions::ToggleCommandPalette;
@@ -144,7 +144,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-n", SelectNext, input),
         KeyBinding::new("ctrl-p", SelectPrevious, input),
         KeyBinding::new("enter", Confirm, input),
-        KeyBinding::new("secondary-enter", ConfirmInSplit, input),
+        kubyl_core::keys::binding("secondary-enter", ConfirmInSplit, input, cx),
         KeyBinding::new("tab", ToggleAllNamespaces, input),
         KeyBinding::new("escape", Dismiss, input),
         KeyBinding::new("backspace", ClearMode, Some(&empty)),
@@ -173,14 +173,22 @@ pub fn init(cx: &mut App) {
         with_window(cx, |window, cx| open(Mode::References, "", window, cx))
     });
     cx.on_action(|_: &ShowAllNamespaces, cx| {
-        let active = ActiveContext::global(cx).clone();
-        ActiveContext::set(
-            cx,
-            ActiveContext {
-                namespace: None,
-                ..active
-            },
-        );
+        let Some(cluster) = ActiveContext::global(cx)
+            .cluster
+            .as_ref()
+            .map(|c| c.id.clone())
+        else {
+            return;
+        };
+        with_window(cx, move |window, cx| {
+            window.dispatch_action(
+                Box::new(kubyl_core::actions::ScopeActiveTab {
+                    cluster,
+                    namespaces: Some(Vec::new()),
+                }),
+                cx,
+            )
+        });
     });
     cx.on_action(|_: &AddNamespaceToFavorites, cx| {
         let active = ActiveContext::global(cx).clone();
@@ -256,10 +264,13 @@ pub fn open(mode: Mode, query: &str, window: &mut Window, cx: &mut App) {
     let dialog_view = view.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
-            .w(gpui::px(600.))
-            .margin_top(gpui::px(60.))
+            .w(gpui::px(860.))
+            .margin_top(gpui::px(34.))
             .p_0()
-            .bg(colors.panel)
+            .bg(colors.elevated)
+            .border_color(colors.border)
+            .rounded(gpui::px(14.))
+            .overflow_hidden()
             .close_button(false)
             .child(dialog_view.clone())
     });
@@ -268,11 +279,11 @@ pub fn open(mode: Mode, query: &str, window: &mut Window, cx: &mut App) {
 }
 
 /// The keystrokes of `binding` in GPUI syntax (`secondary-k` is written as the platform key).
-pub fn keystrokes_text(binding: &KeyBinding) -> String {
+pub fn keystrokes_text(binding: &KeyBinding, os: OperatingSystem) -> String {
     binding
         .keystrokes()
         .iter()
-        .map(|k| k.inner().unparse())
+        .map(|k| k.unparse(os))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -284,6 +295,7 @@ pub(crate) fn keys_for(
     keymap: &Keymap,
     action: &dyn Action,
     contexts: &[KeyContext],
+    os: OperatingSystem,
 ) -> Option<String> {
     keymap
         .bindings_for_action(action)
@@ -296,7 +308,7 @@ pub(crate) fn keys_for(
             Some(((depth, ix), b))
         })
         .max_by_key(|(rank, _)| *rank)
-        .map(|(_, b)| keystrokes_text(b))
+        .map(|(_, b)| keystrokes_text(b, os))
 }
 
 #[cfg(test)]
@@ -312,14 +324,15 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([
                 KeyBinding::new("l", Logs, Some("ResourceList")),
-                KeyBinding::new("secondary-l", Logs, Some("Workspace")),
+                kubyl_core::keys::binding("secondary-l", Logs, Some("Workspace"), cx),
             ]);
+            let os = cx.platform_info().os;
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
             let list = KeyContext::parse("ResourceList").unwrap();
             let workspace = KeyContext::parse("Workspace").unwrap();
             assert_eq!(
-                keys_for(&keymap, &Logs, std::slice::from_ref(&workspace)).as_deref(),
+                keys_for(&keymap, &Logs, std::slice::from_ref(&workspace), os).as_deref(),
                 Some(if cfg!(target_os = "macos") {
                     "cmd-l"
                 } else {
@@ -327,10 +340,10 @@ mod tests {
                 })
             );
             assert_eq!(
-                keys_for(&keymap, &Logs, &[workspace, list]).as_deref(),
+                keys_for(&keymap, &Logs, &[workspace, list], os).as_deref(),
                 Some("l")
             );
-            assert_eq!(keys_for(&keymap, &Logs, &[]), None);
+            assert_eq!(keys_for(&keymap, &Logs, &[], os), None);
         });
     }
 

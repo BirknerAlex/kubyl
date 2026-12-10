@@ -13,7 +13,6 @@ use gpui::{
     IntoElement, Render, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle,
     Window, div, prelude::*, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::{
@@ -26,7 +25,9 @@ use kubyl_flux_core::rows::{self, Filters, Row};
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::{ResourceSelection, ResourceStores, Selected, StoreHandle, StoreStatus};
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconName, KeyHints, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Colors, EmptyState, FilterChip, Icon, IconName, KeyHints, LiveIndicator,
+    StatusPill, dropdown_button, filter_field, fonts, h_flex, sizes, truncate_middle, u, v_flex,
+    view_bar, vsep,
 };
 
 use crate::actions::{self, LIST_CONTEXT};
@@ -257,7 +258,7 @@ impl ListView {
             keys.retain(|k| *k != key);
             keys.insert(0, key);
             self.selected = keys;
-        } else if modifiers.secondary() {
+        } else if modifiers.secondary(cx) {
             if let Some(at) = self.selected.iter().position(|k| *k == key) {
                 self.selected.remove(at);
             } else {
@@ -421,75 +422,17 @@ impl ListView {
 
     // ----- Rendering -----
 
-    fn render_toolbar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    /// The scope end of the view bar: kind and namespace menus, then Live (all `flex_none`).
+    fn render_scope(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
-        let total = self.all.len();
-        let shown = self.rows.len();
-        let failing = self.all.iter().filter(|r| r.state.is_problem()).count();
-        let suspended = self
-            .all
-            .iter()
-            .filter(|r| r.state == State::Suspended)
-            .count();
-        let count = if shown == total {
-            total.to_string()
-        } else {
-            format!("{shown} of {total}")
-        };
-        let crumb = h_flex()
-            .flex_none()
-            .gap(u(6.0))
-            .text_color(colors.text_dim)
-            .child(Icon::new(widgets::category_icon(self.category)).color(colors.accent))
-            .child(
-                div()
-                    .text_color(colors.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.category.label()),
-            )
-            .child("·")
-            .child(count)
-            .when(failing > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.red)
-                        .child(format!("· {failing} failing")),
-                )
-            })
-            .when(suspended > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.purple)
-                        .child(format!("· {suspended} suspended")),
-                )
-            });
-
         let weak = cx.entity().downgrade();
         let namespaces = rows::namespaces(&self.all);
         let current_ns = self.filters.namespace.clone();
         let ns_label = match &current_ns {
-            Some(ns) => format!("Namespace: {ns}"),
+            Some(ns) => ns.clone(),
             None => "All namespaces".to_string(),
         };
-        let namespace_menu = MenuButton::new("flux-namespace")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .text_color(if current_ns.is_some() {
-                        colors.chip_selected_text
-                    } else {
-                        colors.text_muted
-                    })
-                    .child(ns_label)
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let namespace_menu = dropdown_button("flux-namespace", ns_label, None, &colors)
             .dropdown_menu({
                 let weak = weak.clone();
                 move |menu, _, _| {
@@ -530,174 +473,133 @@ impl ListView {
         let kind_menu = (kinds.len() > 1).then(|| {
             let current = self.filters.kinds.clone();
             let label = match current.iter().next() {
-                Some(kind) if current.len() == 1 => format!("Kind: {}", kind.kind()),
+                Some(kind) if current.len() == 1 => kind.label().to_string(),
                 _ => "All kinds".to_string(),
             };
-            MenuButton::new("flux-kind")
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(12.0))
-                        .text_color(if current.is_empty() {
-                            colors.text_muted
-                        } else {
-                            colors.chip_selected_text
-                        })
-                        .child(label)
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu({
-                    let weak = weak.clone();
-                    move |menu, _, _| {
-                        let all = weak.clone();
-                        let mut menu = menu.item(
-                            PopupMenuItem::new("All kinds")
-                                .checked(current.is_empty())
+            dropdown_button("flux-kind", label, None, &colors).dropdown_menu({
+                let weak = weak.clone();
+                move |menu, _, _| {
+                    let all = weak.clone();
+                    let mut menu = menu.item(
+                        PopupMenuItem::new("All kinds")
+                            .checked(current.is_empty())
+                            .on_click(move |_, _, cx| {
+                                all.update(cx, |this, cx| {
+                                    this.filters.kinds.clear();
+                                    this.refresh(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                    menu = menu.separator();
+                    for kind in &kinds {
+                        let weak = weak.clone();
+                        let kind = *kind;
+                        menu = menu.item(
+                            PopupMenuItem::new(kind.label())
+                                .checked(current.contains(&kind))
                                 .on_click(move |_, _, cx| {
-                                    all.update(cx, |this, cx| {
-                                        this.filters.kinds.clear();
+                                    weak.update(cx, |this, cx| {
+                                        this.filters.kinds = [kind].into();
                                         this.refresh(cx);
                                     })
                                     .ok();
                                 }),
                         );
-                        menu = menu.separator();
-                        for kind in &kinds {
-                            let weak = weak.clone();
-                            let kind = *kind;
-                            menu = menu.item(
-                                PopupMenuItem::new(kind.label())
-                                    .checked(current.contains(&kind))
-                                    .on_click(move |_, _, cx| {
-                                        weak.update(cx, |this, cx| {
-                                            this.filters.kinds = [kind].into();
-                                            this.refresh(cx);
-                                        })
-                                        .ok();
-                                    }),
-                            );
-                        }
-                        menu
                     }
-                })
+                    menu
+                }
+            })
         });
 
-        let filter_focused = self
-            .filter_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let filter = div()
-            .flex_none()
-            .w(u(170.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if filter_focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.0))
-            .child(Icon::new(IconName::Funnel).size(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.filter_input).appearance(false)),
-            );
         let live = self
             .stores
             .first()
             .map(|(_, _, s)| s.read(cx).status().clone());
-        let (live_label, live_color) = match live {
-            Some(StoreStatus::Ready) => ("live", colors.green),
-            Some(StoreStatus::Paused) => ("paused", colors.yellow),
-            Some(StoreStatus::Error(_)) => ("retrying", colors.red),
-            _ => ("…", colors.text_dim),
+        let live = match live {
+            Some(StoreStatus::Ready) => LiveIndicator::new(true),
+            Some(StoreStatus::Paused) => LiveIndicator::new(false),
+            Some(StoreStatus::Error(_)) => LiveIndicator::new(false).label("Retrying"),
+            _ => LiveIndicator::new(false).label("Loading"),
         };
         h_flex()
             .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(crumb)
-            .child(div().flex_1())
+            .gap(u(6.0))
             .children(kind_menu)
             .child(namespace_menu)
-            .child(filter)
-            .child(Chip::new(live_label).dot(live_color).text_color(live_color))
+            .child(div().flex_none().child(live))
     }
 
-    fn render_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_chips(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
         let scope: Vec<&Row> = self
             .all
             .iter()
             .filter(|r| self.filters.matches_scope(r))
             .collect();
+        let total = scope.len();
         let counts = rows::state_counts(scope);
-        let mut row = h_flex()
-            .flex_none()
-            .h(u(36.0))
-            .px(u(12.0))
-            .gap(u(6.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden();
+        let filtered = !self.filters.states.is_empty();
+        let mut row = view_bar().child(
+            FilterChip::new("flux-state-all", "All")
+                .count(total)
+                .selected(!filtered)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filters.states.clear();
+                    this.refresh(cx);
+                })),
+        );
         for (state, count) in counts {
             let selected = self.filters.states.contains(&state);
-            if count == 0 && !selected && state != State::Ready {
+            // Zero-count chips hide unless selected; "All" always shows.
+            if count == 0 && !selected {
                 continue;
             }
+            let color = widgets::state_color(state, &colors);
+            let alert = (state.is_problem() && count > 0).then_some(color);
             row = row.child(
-                h_flex()
-                    .id(SharedString::from(format!("flux-state-{}", state.label())))
-                    .gap(u(4.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_state(state, cx)))
-                    .child(
-                        Chip::new(state.label())
-                            .dot(widgets::state_color(state, &colors))
-                            .selected(selected),
-                    )
-                    .child(widgets::count(count, &colors)),
+                FilterChip::new(
+                    SharedString::from(format!("flux-state-{}", state.label())),
+                    state.label(),
+                )
+                .count(count)
+                .dot(color)
+                .alert(alert)
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_state(state, cx))),
             );
         }
-        let filtered = !self.filters.states.is_empty();
         let selected = self.selected.len();
-        row.child(div().flex_1())
+        let filter_focused = self
+            .filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        row.child(vsep(&colors))
+            .child(
+                filter_field(filter_focused, &colors).min_w(u(140.0)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(colors.text)
+                        .child(Input::new(&self.filter_input).appearance(false)),
+                ),
+            )
             .when(selected > 1, |this| {
                 this.child(
                     div()
+                        .flex_none()
                         .text_size(u(12.0))
                         .text_color(colors.text_muted)
                         .child(format!("{selected} selected")),
                 )
             })
-            .when(filtered, |this| {
-                this.child(
-                    div()
-                        .id("flux-clear-states")
-                        .text_size(u(12.0))
-                        .text_color(colors.accent)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.filters.states.clear();
-                            this.refresh(cx);
-                        }))
-                        .child("Clear"),
-                )
-            })
+            .child(vsep(&colors))
+            .child(self.render_scope(cx))
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -706,12 +608,13 @@ impl ListView {
         h_flex()
             .flex_none()
             .h(u(sizes::TABLE_HEADER))
-            .px(u(12.0))
-            .bg(colors.subheader_background)
+            .px(u(16.0))
+            .border_t_1()
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .text_color(colors.text_dim)
+            .text_size(u(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(colors.text_faint)
             .whitespace_nowrap()
             .overflow_hidden()
             .children(self.columns().into_iter().map(|def| {
@@ -723,7 +626,7 @@ impl ListView {
                         .gap(u(3.0))
                         .cursor_pointer()
                         .when(sorted.is_some(), |this| this.text_color(colors.text_muted))
-                        .child(def.title.to_uppercase())
+                        .child(def.title.clone())
                         .when_some(sorted, |this, ascending| {
                             this.child(
                                 Icon::new(if ascending {
@@ -732,7 +635,7 @@ impl ListView {
                                     IconName::ArrowUp
                                 })
                                 .size(10.0)
-                                .color(colors.text_dim),
+                                .color(colors.accent),
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.set_sort(id.clone(), cx))),
@@ -771,6 +674,10 @@ impl ListView {
     }
 }
 
+/// Names and sources differ at the end (`podinfo-…-staging`): they shorten in the middle.
+const NAME_CHARS: usize = 48;
+const SOURCE_CHARS: usize = 40;
+
 /// One cell of a row.
 fn cell(row: &Row, column: &str, colors: &Colors) -> gpui::AnyElement {
     let object = &row.object;
@@ -780,9 +687,14 @@ fn cell(row: &Row, column: &str, colors: &Colors) -> gpui::AnyElement {
             .gap(u(5.0))
             .font_family(fonts::MONO)
             .text_size(u(12.0))
-            .child(div().truncate().child(row.name().to_string()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(truncate_middle(row.name(), NAME_CHARS)),
+            )
             .when(object.suspended, |this| {
-                this.child(Icon::new(IconName::Pause).size(11.0).color(colors.purple))
+                this.child(Icon::new(IconName::Pause).size(11.0).color(colors.grey))
             })
             .into_any_element(),
         "kind" => div()
@@ -798,11 +710,10 @@ fn cell(row: &Row, column: &str, colors: &Colors) -> gpui::AnyElement {
         "state" => h_flex()
             .min_w_0()
             .gap(u(8.0))
-            .child(
-                div()
-                    .flex_none()
-                    .child(widgets::state_pill(row.state, colors)),
-            )
+            .child(div().flex_none().child(StatusPill::new(
+                row.state.label(),
+                widgets::state_tone(row.state),
+            )))
             .child(
                 div()
                     .min_w_0()
@@ -816,7 +727,7 @@ fn cell(row: &Row, column: &str, colors: &Colors) -> gpui::AnyElement {
                     .child(row.message.clone()),
             )
             .into_any_element(),
-        "source" => widgets::mono(row.source.clone()),
+        "source" => widgets::mono(truncate_middle(&row.source, SOURCE_CHARS)),
         "revision" => widgets::mono(row.revision.clone()),
         "interval" => div()
             .font_family(fonts::MONO)
@@ -887,8 +798,7 @@ impl TabView for ListView {
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let toolbar = self.render_toolbar(window, cx);
-        let chips = self.render_chips(cx);
+        let chips = self.render_chips(window, cx);
         let header = self.render_header(cx);
         let body = if self.rows.is_empty() {
             let message = self.status_label(cx).unwrap_or_else(|| {
@@ -898,7 +808,7 @@ impl Render for ListView {
                     format!("No {} match the filters.", self.category.label())
                 }
             });
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "flux-rows",
@@ -919,7 +829,6 @@ impl Render for ListView {
                 let focus = this.filter_input.read(cx).focus_handle(cx);
                 focus.focus(window, cx);
             }))
-            .child(toolbar)
             .child(chips)
             .child(
                 v_flex()

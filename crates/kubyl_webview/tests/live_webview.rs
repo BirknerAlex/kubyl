@@ -174,22 +174,16 @@ fn main() {
     );
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(100.0), px(100.0)),
-                        size(px(890.0), px(280.0)),
-                    ))),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|_| Empty),
-            )
-            .expect("window");
-        let parent = window
-            .update(cx, |_, window, _| ParentWindow::of(window))
-            .expect("window")
-            .expect("window handle");
+        let window = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(100.0), px(100.0)),
+                    size(px(890.0), px(280.0)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| Empty),
+        );
         let timeout = cx.background_executor().clone();
         // WebKitGTK runs in GTK's main loop (Kubyl pumps it the same way).
         if kubyl_webview::native::NEEDS_PUMP {
@@ -204,6 +198,11 @@ fn main() {
             .detach();
         }
         cx.spawn(async move |cx| {
+            let window = window.await.expect("window");
+            let parent = window
+                .update(cx, |_, window, _| ParentWindow::of(window))
+                .expect("window")
+                .expect("window handle");
             // Web view creation pumps the Win32 message loop: outside of any App update.
             let started = std::time::Instant::now();
             let mut signed_in = view(&parent, cluster_a, format!("{base}/set"), 0, Vec::new());

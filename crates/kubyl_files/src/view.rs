@@ -16,21 +16,20 @@ use gpui::{
     PathPromptOptions, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
     WeakEntity, Window, actions, canvas, div, img, prelude::*, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kubyl_core::{
     ActionRegistry, ActionSpec, ClusterId, Notification, NotificationCenter, ResourceRef, TabView,
-    ViewRequest,
+    Tone, ViewRequest,
 };
 use kubyl_explorer::dialogs::{self, ConfirmSpec};
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_settings::{State, StateSection};
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconButton, IconName, KeyHints, ProgressBar, fonts, h_flex,
-    u, v_flex,
+    ActiveColors, Chip, Colors, Icon, IconButton, IconName, KeyHints, Pill, ProgressBar,
+    UnderlineTab, fonts, h_flex, sizes, u, underline_tabs, v_flex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -117,21 +116,21 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("f3", Preview, pane),
         KeyBinding::new("e", EditInPlace, pane),
         KeyBinding::new("f4", EditInPlace, pane),
-        KeyBinding::new("secondary-backspace", DeleteInPod, pane),
+        kubyl_core::keys::binding("secondary-backspace", DeleteInPod, pane, cx),
         KeyBinding::new("delete", DeleteInPod, pane),
         KeyBinding::new("f8", DeleteInPod, pane),
         KeyBinding::new("f2", Rename, pane),
         KeyBinding::new("f7", NewFolder, pane),
-        KeyBinding::new("secondary-shift-n", NewFolder, pane),
-        KeyBinding::new("secondary-alt-c", CopyPath, pane),
-        KeyBinding::new("secondary-a", SelectAll, pane),
+        kubyl_core::keys::binding("secondary-shift-n", NewFolder, pane, cx),
+        kubyl_core::keys::binding("secondary-alt-c", CopyPath, pane, cx),
+        kubyl_core::keys::binding("secondary-a", SelectAll, pane, cx),
         KeyBinding::new("tab", SwitchPane, view),
-        KeyBinding::new("secondary-shift-.", ToggleHidden, view),
-        KeyBinding::new("secondary-r", Refresh, view),
-        KeyBinding::new("secondary-u", UploadFiles, view),
-        KeyBinding::new("secondary-shift-d", DownloadTo, view),
+        kubyl_core::keys::binding("secondary-shift-.", ToggleHidden, view, cx),
+        kubyl_core::keys::binding("secondary-r", Refresh, view, cx),
+        kubyl_core::keys::binding("secondary-u", UploadFiles, view, cx),
+        kubyl_core::keys::binding("secondary-shift-d", DownloadTo, view, cx),
         KeyBinding::new("escape", CloseOverlay, view),
-        KeyBinding::new("secondary-s", SaveFile, view),
+        kubyl_core::keys::binding("secondary-s", SaveFile, view, cx),
     ]);
     let specs = [
         ActionSpec::new("Files: Copy to Other Pane", CopyToOther),
@@ -253,8 +252,8 @@ impl Render for DragGhost {
                         this.child(
                             div()
                                 .px(u(6.0))
-                                .rounded(u(9.0))
-                                .bg(colors.accent)
+                                .rounded_full()
+                                .bg(colors.accent_strong)
                                 .text_size(u(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.on_accent)
@@ -818,7 +817,7 @@ impl FilesView {
             self.open_row(side, row, window, cx);
             return;
         }
-        if modifiers.secondary()
+        if modifiers.secondary(cx)
             && let Some(name) = self.row_entry(side, row).map(|e| e.name.clone())
         {
             let pane = self.pane_mut(side);
@@ -2134,40 +2133,27 @@ impl FilesView {
             Side::Local => {
                 let bookmarks =
                     local::bookmarks(&kubyl_settings::Settings::get::<FilesSettings>(cx).bookmarks);
-                let places = MenuButton::new("files-places")
-                    .ghost()
-                    .compact()
-                    .child(
-                        h_flex()
-                            .gap(u(6.0))
-                            .child(
-                                Icon::new(IconName::Server)
-                                    .size(13.0)
-                                    .color(colors.text_dim),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.text)
-                                    .child(this_machine()),
-                            )
-                            .child(Icon::new(IconName::ChevronDown).size(10.0)),
-                    )
-                    .dropdown_menu(move |menu, _, _| {
-                        let mut menu = menu;
-                        for (label, path) in &bookmarks {
-                            let weak = weak.clone();
-                            let path = path.clone();
-                            menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, _, cx| {
-                                    let path = path.clone();
-                                    weak.update(cx, |this, cx| this.navigate_local(path, cx))
-                                        .ok();
-                                },
-                            ));
-                        }
-                        menu
-                    });
+                let places = kubyl_ui::dropdown_button(
+                    "files-places",
+                    this_machine(),
+                    Some(IconName::Server),
+                    &colors,
+                )
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for (label, path) in &bookmarks {
+                        let weak = weak.clone();
+                        let path = path.clone();
+                        menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
+                            move |_, _, cx| {
+                                let path = path.clone();
+                                weak.update(cx, |this, cx| this.navigate_local(path, cx))
+                                    .ok();
+                            },
+                        ));
+                    }
+                    menu
+                });
                 header
                     .child(places)
                     .child(crumbs)
@@ -2696,7 +2682,7 @@ impl FilesView {
                     .right(u(8.0))
                     .top(u(44.0))
                     .bottom(u(8.0))
-                    .rounded(u(8.0))
+                    .rounded(u(sizes::RADIUS_CARD))
                     .border_2()
                     .border_dashed()
                     .border_color(if blocked.is_some() {
@@ -2714,7 +2700,7 @@ impl FilesView {
                             .gap(u(10.0))
                             .px(u(16.0))
                             .py(u(10.0))
-                            .rounded(u(8.0))
+                            .rounded(u(sizes::RADIUS_CARD))
                             .bg(colors.panel)
                             .border_1()
                             .border_color(if blocked.is_some() {
@@ -2765,10 +2751,10 @@ impl FilesView {
         let pod = self.target.name.clone().unwrap_or_default();
         let containers = self.containers.clone();
         let current = self.container.clone();
-        let container_menu = menu_button(
+        let container_menu = kubyl_ui::dropdown_button(
             "files-container",
-            IconName::Box,
             current.clone().unwrap_or_else(|| "container".into()),
+            Some(IconName::Box),
             &colors,
         )
         .dropdown_menu(move |menu, _, _| {
@@ -2832,17 +2818,16 @@ impl FilesView {
                     ),
             )
             .child(container_menu)
-            .child(Chip::new(SharedString::from(chip_label)).dot(chip_color))
+            .child(Pill::new(chip_label, Tone::Neutral).color(chip_color))
             .child(div().flex_1())
             .child(
-                div()
-                    .id("files-hidden")
-                    .cursor_pointer()
+                kubyl_ui::Button::new("files-hidden")
+                    .label("Show hidden")
+                    .selected(self.show_hidden)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_hidden = !this.show_hidden;
                         cx.notify();
-                    }))
-                    .child(Chip::new("Show hidden").selected(self.show_hidden)),
+                    })),
             )
             .when(!self.narrow, |this| {
                 this.child(
@@ -3048,62 +3033,34 @@ impl FilesView {
             .into_iter()
             .map(|t| Self::transfer_row(t, self.narrow, &colors, cx))
             .collect();
-        let tab = |id: &'static str, label: &'static str, icon: IconName, on: bool| {
-            h_flex()
-                .id(id)
-                .h_full()
-                .px(u(14.0))
-                .gap(u(7.0))
-                .cursor_pointer()
-                .border_r_1()
-                .border_color(colors.border)
-                .when(on, |this| this.bg(colors.background))
-                .text_color(if on { colors.text } else { colors.text_dim })
-                .child(Icon::new(icon).size(13.0).color(if on {
-                    colors.accent
-                } else {
-                    colors.text_dim
-                }))
-                .child(label)
-        };
         v_flex()
             .flex_none()
             .h(u(if self.narrow { 150.0 } else { 210.0 }))
             .border_t_1()
             .border_color(colors.border)
             .child(
-                h_flex()
-                    .flex_none()
-                    .h(u(32.0))
-                    .border_b_1()
-                    .border_color(colors.border)
+                underline_tabs(&colors)
                     .bg(colors.panel)
                     .child(
-                        tab(
-                            "files-transfers-tab",
-                            "Transfers",
-                            IconName::RefreshCw,
-                            !self.history_tab,
-                        )
-                        .when(active > 0, |this| {
-                            this.child(Chip::new(SharedString::from(format!("{active} active"))))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.history_tab = false;
-                            cx.notify();
-                        })),
+                        UnderlineTab::new("files-transfers-tab", "Transfers")
+                            .icon(IconName::RefreshCw)
+                            .selected(!self.history_tab)
+                            .when(active > 0, |this| {
+                                this.count(format!("{active} active"), Tone::Neutral)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_tab = false;
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        tab(
-                            "files-history-tab",
-                            "History",
-                            IconName::Clock,
-                            self.history_tab,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.history_tab = true;
-                            cx.notify();
-                        })),
+                        UnderlineTab::new("files-history-tab", "History")
+                            .icon(IconName::Clock)
+                            .selected(self.history_tab)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_tab = true;
+                                cx.notify();
+                            })),
                     )
                     .child(div().flex_1())
                     .when(!self.narrow, |this| {
@@ -3333,30 +3290,6 @@ fn this_machine() -> &'static str {
     } else {
         "This computer"
     }
-}
-
-/// The toolbar dropdown button look (`.btn`, 24px): icon, label, chevron.
-fn menu_button(
-    id: &'static str,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-) -> MenuButton {
-    MenuButton::new(id).ghost().compact().p_0().child(
-        h_flex()
-            .h(u(24.0))
-            .px(u(8.0))
-            .gap(u(5.0))
-            .rounded(u(5.0))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.button_background)
-            .text_size(u(12.0))
-            .text_color(colors.text)
-            .child(Icon::new(icon).size(12.0))
-            .child(label.into())
-            .child(Icon::new(IconName::ChevronDown).size(11.0)),
-    )
 }
 
 impl Focusable for FilesView {

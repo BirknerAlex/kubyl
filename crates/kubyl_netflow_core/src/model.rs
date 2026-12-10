@@ -579,9 +579,63 @@ impl Flow {
     }
 }
 
+impl Endpoint {
+    /// Whether the table shows both ends the same (namespace and pod, service, or address):
+    /// source ports and labels don't count.
+    fn shows_as(&self, other: &Endpoint) -> bool {
+        self.kind == other.kind
+            && self.namespace == other.namespace
+            && self.pod == other.pod
+            && self.service == other.service
+            && (self.namespace.is_some()
+                || (self.ip == other.ip && self.names.first() == other.names.first()))
+    }
+}
+
+impl Flow {
+    /// Whether the table folds `other` into this flow's row (`×N`): the same source,
+    /// destination, port, protocol and verdict within the same second. Aggregated records
+    /// (which cover an interval) and L7 flows stay on their own rows.
+    pub fn groups_with(&self, other: &Flow) -> bool {
+        self.start.is_none()
+            && other.start.is_none()
+            && self.l7.is_none()
+            && other.l7.is_none()
+            && self.verdict == other.verdict
+            && self.protocol == other.protocol
+            && self.destination.port == other.destination.port
+            && self.time.as_second() == other.time.as_second()
+            && self.source.shows_as(&other.source)
+            && self.destination.shows_as(&other.destination)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_flows_in_one_second_group() {
+        let at = |ms: i64| Timestamp::from_millisecond(1_700_000_000_000 + ms).unwrap();
+        let flow = |ms: i64, src_port: u16| {
+            let mut flow = Flow::new(at(ms));
+            flow.source = pod("shop", "scraper-65d8-x2kq9", "scraper");
+            flow.source.port = Some(src_port);
+            flow.destination = pod("shop", "api-7f9-abcde", "api");
+            flow.destination.port = Some(8080);
+            flow.protocol = Protocol::Tcp;
+            flow.verdict = Verdict::Dropped;
+            flow
+        };
+        assert!(flow(0, 40000).groups_with(&flow(900, 40001)));
+        assert!(!flow(0, 40000).groups_with(&flow(1_000, 40000)));
+        let mut forwarded = flow(10, 40000);
+        forwarded.verdict = Verdict::Forwarded;
+        assert!(!flow(0, 40000).groups_with(&forwarded));
+        let mut other_port = flow(10, 40000);
+        other_port.destination.port = Some(443);
+        assert!(!flow(0, 40000).groups_with(&other_port));
+    }
 
     fn pod(ns: &str, name: &str, workload: &str) -> Endpoint {
         Endpoint {

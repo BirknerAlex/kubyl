@@ -3,9 +3,11 @@
 //! names the missing permission, flows turned off.
 
 use gpui::{AnyElement, App, Context, FontWeight, IntoElement, SharedString, div, prelude::*};
-use kubyl_ui::{Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    Button, Colors, EmptyState, Icon, IconName, Section, card, fonts, h_flex, kv_link, u, v_flex,
+};
 
-use super::{NetworkFlowsView, widgets};
+use super::NetworkFlowsView;
 use crate::detect::{Cni, Detection};
 use crate::provider::{BackendKind, ProviderError};
 use crate::service::{FlowService, FlowState};
@@ -47,7 +49,7 @@ fn title_block(
                 .gap(u(2.0))
                 .child(
                     div()
-                        .text_size(u(16.0))
+                        .text_size(u(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
@@ -82,7 +84,9 @@ pub(super) fn render(
     cx: &mut Context<NetworkFlowsView>,
 ) -> AnyElement {
     match (blocking, state) {
-        (Blocking::NotConnected, _) => widgets::empty("The cluster isn't connected.", colors),
+        (Blocking::NotConnected, _) => EmptyState::new("The cluster isn't connected.")
+            .icon(IconName::Waypoints)
+            .into_any_element(),
         (Blocking::Detecting, _) => page(vec![title_block(
             IconName::Waypoints,
             colors.text_dim,
@@ -132,7 +136,7 @@ pub(super) fn render(
                 detection,
             },
         ) => failed(view, *kind, error, detection, colors, cx),
-        _ => widgets::empty("", colors),
+        _ => div().flex_1().into_any_element(),
     }
 }
 
@@ -198,52 +202,39 @@ fn hints(cni: Option<&Cni>) -> Vec<Hint> {
 }
 
 fn checks(detection: &Detection, colors: &Colors) -> AnyElement {
-    v_flex()
-        .px(u(14.0))
-        .pt(u(6.0))
-        .pb(u(4.0))
-        .rounded(u(8.0))
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.panel)
-        .child(
-            div()
-                .py(u(6.0))
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child("WHAT WAS CHECKED"),
-        )
-        .children(detection.checks.iter().enumerate().map(|(i, check)| {
-            let (icon, color) = if check.forbidden.is_some() {
-                (IconName::CircleX, colors.red)
-            } else if check.found {
-                (IconName::CircleCheck, colors.green)
-            } else {
-                (IconName::Minus, colors.text_dim)
-            };
-            h_flex()
-                .items_start()
-                .gap(u(10.0))
-                .py(u(7.0))
-                .when(i + 1 < detection.checks.len(), |this| {
-                    this.border_b_1().border_color(colors.border_variant)
-                })
-                .text_size(u(12.5))
-                .child(Icon::new(icon).size(13.0).color(color))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(check.backend.label())
-                        .child(
-                            div()
-                                .text_size(u(12.0))
-                                .text_color(colors.text_dim)
-                                .child(check.text.clone()),
-                        ),
-                )
-        }))
+    Section::new("what-was-checked", "What was checked")
+        .child(card(colors).px(u(14.0)).py(u(4.0)).children(
+            detection.checks.iter().enumerate().map(|(i, check)| {
+                let (icon, color) = if check.forbidden.is_some() {
+                    (IconName::CircleX, colors.red)
+                } else if check.found {
+                    (IconName::CircleCheck, colors.green)
+                } else {
+                    (IconName::Minus, colors.text_dim)
+                };
+                h_flex()
+                    .items_start()
+                    .gap(u(10.0))
+                    .py(u(7.0))
+                    .when(i + 1 < detection.checks.len(), |this| {
+                        this.border_b_1().border_color(colors.border_variant)
+                    })
+                    .text_size(u(12.5))
+                    .child(Icon::new(icon).size(13.0).color(color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(check.backend.label())
+                            .child(
+                                div()
+                                    .text_size(u(12.0))
+                                    .text_color(colors.text_dim)
+                                    .child(check.text.clone()),
+                            ),
+                    )
+            }),
+        ))
         .into_any_element()
 }
 
@@ -263,24 +254,12 @@ pub(super) fn header_action(
     };
     let cluster = view.cluster.clone();
     let hover = colors.hover;
+    let _ = (hover, colors);
     Some(
-        h_flex()
-            .id(id)
-            .flex_none()
-            .gap(u(6.0))
-            .px(u(8.0))
-            .py(u(3.0))
-            .rounded(u(5.0))
-            .cursor_pointer()
-            .text_size(u(12.5))
-            .text_color(colors.text_muted)
-            .hover(move |s| s.bg(hover))
-            .child(
-                Icon::new(IconName::RefreshCw)
-                    .size(13.0)
-                    .color(colors.text_dim),
-            )
-            .child(label)
+        Button::new(id)
+            .ghost()
+            .icon(IconName::RefreshCw)
+            .label(label)
             .on_click(move |_, _, cx| {
                 if let Some(service) = FlowService::global(cx) {
                     let cluster = cluster.clone();
@@ -316,10 +295,10 @@ fn no_backend(
                     .min_w_0()
                     .gap(u(5.0))
                     .p(u(12.0))
-                    .rounded(u(8.0))
+                    .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
                     .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.panel)
+                    .border_color(colors.border_variant)
+                    .bg(colors.surface)
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -342,12 +321,9 @@ fn no_backend(
                                     .color(colors.accent),
                             )
                             .child(
-                                widgets::link(
-                                    ("flows-hint", i),
-                                    hint.link.0,
-                                    colors,
-                                    move |_, _, cx| cx.open_url(url),
-                                )
+                                kv_link(("flows-hint", i), hint.link.0, colors, move |_, _, cx| {
+                                    cx.open_url(url)
+                                })
                                 .text_size(u(12.0)),
                             ),
                     )
@@ -445,7 +421,7 @@ fn failed(
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-            .child(widgets::link(
+            .child(kv_link(
                 "flows-use-other",
                 format!("Use {} instead", other.label()),
                 colors,
@@ -471,10 +447,10 @@ fn failed(
             .items_start()
             .gap(u(10.0))
             .p(u(12.0))
-            .rounded(u(8.0))
+            .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.panel)
+            .border_color(colors.border_variant)
+            .bg(colors.surface)
             .text_size(u(12.5))
             .child(Icon::new(IconName::CircleX).size(14.0).color(colors.red))
             .child(div().flex_1().min_w_0().child(message))

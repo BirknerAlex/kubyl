@@ -39,7 +39,7 @@ pub(crate) fn init(cx: &mut App) {
     }
     let input = format!("{} > Input", view::VIEW_CONTEXT);
     cx.bind_keys([
-        gpui::KeyBinding::new("secondary-enter", RunQuery, Some(view::VIEW_CONTEXT)),
+        kubyl_core::keys::binding("secondary-enter", RunQuery, Some(view::VIEW_CONTEXT), cx),
         gpui::KeyBinding::new("tab", AcceptSuggestion, Some(input.as_str())),
         gpui::KeyBinding::new("down", NextSuggestion, Some(input.as_str())),
         gpui::KeyBinding::new("up", PreviousSuggestion, Some(input.as_str())),

@@ -5,7 +5,7 @@
 //! external URL.
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, FontWeight, IntoElement, Render, SharedString, Window,
+    AnyElement, AnyView, App, AppContext as _, Context, IntoElement, Render, SharedString, Window,
     div, prelude::*,
 };
 use kubyl_core::{DetailsSection, Gvr, ResourceRef};
@@ -14,7 +14,8 @@ use kubyl_portforward::manager::human_bytes;
 use kubyl_resources::route::{self, Route};
 use kubyl_resources::store::{ResourceStores, StoreHandle, StoreKey, object_key};
 use kubyl_ui::{
-    ActiveColors, Button, Colors, Icon, IconName, Selectable, fonts, h_flex, u, v_flex,
+    ActiveColors, Button, Colors, Icon, IconName, KvList, Section, Selectable, card, fonts, h_flex,
+    kv_text, u, v_flex,
 };
 use serde_json::Value;
 
@@ -135,27 +136,57 @@ impl WebSection {
     }
 }
 
-fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The id scopes the selectable text inside to this section.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    v_flex()
-        .id(id)
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
+/// A titled group like the other details sections (`.grp-t` + `.card`): the label outside in
+/// sentence case, the children in a padded card.
+#[derive(IntoElement)]
+struct Group {
+    title: SharedString,
+    /// Children without the card (an inline empty note).
+    bare: bool,
+    children: Vec<AnyElement>,
+}
+
+fn section(title: impl Into<SharedString>) -> Group {
+    Group {
+        title: title.into(),
+        bare: false,
+        children: Vec::new(),
+    }
+}
+
+impl Group {
+    fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+}
+
+impl ParentElement for Group {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Group {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        // The id scopes the selectable text inside to this section.
+        let id = SharedString::from(format!("section-{}", self.title));
+        let section = Section::new(id, self.title);
+        let section = if self.bare {
+            section.children(self.children)
+        } else {
+            section.child(
+                card(colors)
+                    .px(u(12.0))
+                    .py(u(10.0))
+                    .gap(u(8.0))
+                    .text_size(u(12.0))
+                    .children(self.children),
+            )
+        };
+        div().mx(u(12.0)).mt(u(12.0)).child(section)
+    }
 }
 
 fn port_row(
@@ -197,7 +228,6 @@ fn port_button(
     port: &WebPort,
     tabs: usize,
     path: Option<String>,
-    colors: &Colors,
 ) -> gpui::AnyElement {
     let action = OpenWebView {
         target: target.clone(),
@@ -206,7 +236,7 @@ fn port_button(
         // Another tab of an open port keeps its scheme; only a first open asks.
         ask: !port.web && tabs == 0,
     };
-    open_button(id, port.web, tabs, colors, move |window, cx| {
+    open_button(id, port.web, tabs, move |window, cx| {
         window.dispatch_action(Box::new(action.clone()), cx)
     })
 }
@@ -217,7 +247,6 @@ fn open_button(
     id: SharedString,
     web: bool,
     tabs: usize,
-    colors: &Colors,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let label = match (web, tabs) {
@@ -226,40 +255,13 @@ fn open_button(
         (false, _) => "Open as web view…".to_string(),
         (true, _) => "Web view".to_string(),
     };
-    let accent = colors.accent;
-    div()
-        .id(id)
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(u(5.0))
-        .h(u(24.0))
-        .px(u(8.0))
-        .rounded(u(5.0))
-        .border_1()
-        .text_size(u(12.0))
-        .cursor_pointer()
-        .hover(|s| s.bg(colors.hover))
-        .map(|this| {
-            if tabs > 0 {
-                this.border_color(accent).text_color(accent)
-            } else if web {
-                this.border_color(colors.border)
-                    .bg(colors.button_background)
-                    .text_color(colors.text)
-            } else {
-                this.border_color(gpui::transparent_black())
-                    .text_color(colors.text_muted)
-            }
-        })
-        .when(web || tabs > 0, |this| {
-            this.child(Icon::new(IconName::Globe).size(12.0).color(if tabs > 0 {
-                accent
-            } else {
-                colors.text_dim
-            }))
-        })
-        .child(label)
+    // An open port reads as on; a port that doesn't look like HTTP stays quiet.
+    Button::new(id)
+        .small()
+        .label(label)
+        .when(web || tabs > 0, |this| this.icon(IconName::Globe))
+        .when(!web && tabs == 0, |this| this.ghost())
+        .selected(tabs > 0)
         .on_click(move |_, window, cx| on_click(window, cx))
         .into_any_element()
 }
@@ -276,12 +278,14 @@ impl WebSection {
         let mut container = v_flex();
 
         // Ports.
-        let mut ports_section = section("Web views", &colors);
+        let mut ports_section = section("Web views");
         if ports.is_empty() {
-            ports_section = ports_section.child(
+            // An inline empty note: one quiet line, no card.
+            ports_section = ports_section.bare().child(
                 div()
+                    .px(u(4.0))
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child("No TCP ports."),
             );
         }
@@ -317,7 +321,6 @@ impl WebSection {
                     port,
                     tabs,
                     None,
-                    &colors,
                 ),
                 &colors,
             ));
@@ -337,7 +340,7 @@ impl WebSection {
             })
             .unwrap_or_default();
         if !running.is_empty() {
-            let mut forward_section = section("Temporary forward", &colors);
+            let mut forward_section = section("Temporary forward");
             for (index, (target, status, tabs)) in running.into_iter().enumerate() {
                 let (line, detail, color) = match &status {
                     ForwardStatus::Ready { local_port, info } => (
@@ -423,7 +426,7 @@ impl WebSection {
         if ports.iter().any(|p| p.web)
             && let Some(first) = ports.first().and_then(|p| target_of(p.port))
         {
-            container = container.child(self.render_session(&first, &colors, cx));
+            container = container.child(self.render_session(&first, cx));
         }
 
         // Other web UIs in the namespace (Services).
@@ -433,12 +436,7 @@ impl WebSection {
         container
     }
 
-    fn render_session(
-        &self,
-        target: &WebTarget,
-        colors: &Colors,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_session(&self, target: &WebTarget, cx: &mut Context<Self>) -> impl IntoElement {
         let cluster = ConnectionManager::try_global(cx)
             .map(|m| m.read(cx).display_name(&target.cluster).to_string())
             .unwrap_or_default();
@@ -458,28 +456,6 @@ impl WebSection {
             let f = f.read(cx);
             targets.iter().any(|t| f.tab_count(t) > 0)
         });
-        let kv = |label: &'static str, value: String| {
-            h_flex()
-                .gap(u(10.0))
-                .text_size(u(12.0))
-                .child(
-                    div()
-                        .w(u(84.0))
-                        .flex_none()
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            SharedString::from(format!("{label}-key")),
-                            label,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(Selectable::new(label, value)),
-                )
-        };
         let storage = if private {
             "private · nothing is kept".to_string()
         } else {
@@ -489,58 +465,62 @@ impl WebSection {
             )
         };
         let toggle_target = self.target.clone();
-        section("Session", colors)
-            .child(kv("Storage", storage))
-            .child(kv(
-                "Cookies",
-                if private {
-                    "dropped when the tab closes".into()
-                } else {
-                    "kept between sessions".into()
-                },
-            ))
-            .child(kv(
-                "Idle stop",
-                if idle == 0 {
-                    "off".into()
-                } else {
-                    format!("after {idle} min in background")
-                },
-            ))
-            .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .mt(u(4.0))
-                    .child(
-                        Button::new("web-clear")
-                            .ghost()
-                            .label("Clear site data")
-                            .disabled(!has_tabs)
-                            .on_click(move |_, _, cx| {
-                                // The store belongs to the open page; the first tab clears it.
-                                let tab = WebForwards::try_global(cx).and_then(|f| {
-                                    let f = f.read(cx);
-                                    targets.iter().find_map(|t| f.tabs(t).into_iter().next())
-                                });
-                                if let Some(tab) = tab {
-                                    tab.update(cx, |tab, cx| tab.clear_site_data_from_details(cx))
+        let cookies = if private {
+            "dropped when the tab closes"
+        } else {
+            "kept between sessions"
+        };
+        let idle = if idle == 0 {
+            "off".to_string()
+        } else {
+            format!("after {idle} min in background")
+        };
+        let section_id = "section-Session";
+        div().mx(u(12.0)).mt(u(12.0)).child(
+            Section::new(section_id, "Session")
+                .child(
+                    KvList::new()
+                        .label_width(84.0)
+                        .row("Storage", kv_text("Storage", storage))
+                        .row("Cookies", kv_text("Cookies", cookies))
+                        .row("Idle stop", kv_text("Idle stop", idle)),
+                )
+                .child(
+                    h_flex()
+                        .gap(u(6.0))
+                        .child(
+                            Button::new("web-clear")
+                                .ghost()
+                                .label("Clear site data")
+                                .disabled(!has_tabs)
+                                .on_click(move |_, _, cx| {
+                                    // The store belongs to the open page; the first tab clears it.
+                                    let tab = WebForwards::try_global(cx).and_then(|f| {
+                                        let f = f.read(cx);
+                                        targets.iter().find_map(|t| f.tabs(t).into_iter().next())
+                                    });
+                                    if let Some(tab) = tab {
+                                        tab.update(cx, |tab, cx| {
+                                            tab.clear_site_data_from_details(cx)
+                                        })
                                         .ok();
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("web-private")
-                            .ghost()
-                            .label(if private {
-                                "Leave private mode"
-                            } else {
-                                "Private mode"
-                            })
-                            .on_click(move |_, window, cx| {
-                                set_private(&toggle_target, &object_ports, !private, window, cx)
-                            }),
-                    ),
-            )
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("web-private")
+                                .ghost()
+                                .label(if private {
+                                    "Leave private mode"
+                                } else {
+                                    "Private mode"
+                                })
+                                .on_click(move |_, window, cx| {
+                                    set_private(&toggle_target, &object_ports, !private, window, cx)
+                                }),
+                        ),
+                ),
+        )
     }
 
     fn render_others(&self, colors: &Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -563,7 +543,7 @@ impl WebSection {
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let namespace = self.target.namespace.clone().unwrap_or_default();
-        let mut section = section(format!("Other web UIs in {namespace}"), colors);
+        let mut section = section(format!("Other web UIs in {namespace}"));
         for (index, (name, port)) in rows.into_iter().take(8).enumerate() {
             let target = ResourceRef::object(
                 self.target.cluster.clone(),
@@ -584,7 +564,6 @@ impl WebSection {
                     &port,
                     tabs,
                     None,
-                    colors,
                 ),
                 colors,
             ));
@@ -592,10 +571,10 @@ impl WebSection {
         Some(section)
     }
 
-    fn render_ingress(&self, object: &Value, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_ingress(&self, object: &Value, cx: &mut Context<Self>) -> Group {
         let colors = cx.colors().clone();
         let backends = ingress_backends(object);
-        let mut section = section("Web views", &colors);
+        let mut section = section("Web views");
         if backends.is_empty() {
             return section.child(
                 div()
@@ -675,7 +654,6 @@ impl WebSection {
                     &web_port,
                     tabs,
                     path,
-                    colors,
                 )
             }
             (None, _) => div()
@@ -701,7 +679,7 @@ impl WebSection {
     /// One row per backend Service (`host/path → svc:port`, opened through a temporary forward
     /// at the port the Route's target port resolves to, the Route's path as the start page),
     /// then the Route's external URL.
-    fn render_route(&self, object: &Value, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_route(&self, object: &Value, cx: &mut Context<Self>) -> Group {
         let colors = cx.colors().clone();
         let route = Route::parse(object);
         let host = format!(
@@ -710,7 +688,7 @@ impl WebSection {
             route.path.as_deref().unwrap_or_default()
         );
         let weights = route::weights(&route);
-        let mut section = section("Web views", &colors);
+        let mut section = section("Web views");
         let services: Vec<_> = route
             .backends
             .iter()
@@ -754,7 +732,6 @@ impl WebSection {
                             format!("web-route-{index}").into(),
                             true,
                             tabs,
-                            &colors,
                             move |window, cx| open_in(request.clone(), window, cx),
                         );
                         (label, detail, button)
@@ -786,27 +763,10 @@ impl WebSection {
                 let open = url.clone();
                 (
                     url,
-                    div()
-                        .id("web-route-browser")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(u(5.0))
-                        .h(u(24.0))
-                        .px(u(8.0))
-                        .rounded(u(5.0))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.button_background)
-                        .text_size(u(12.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.hover))
-                        .child(
-                            Icon::new(IconName::ExternalLink)
-                                .size(12.0)
-                                .color(colors.text_dim),
-                        )
-                        .child("Open in browser")
+                    Button::new("web-route-browser")
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label("Open in browser")
                         .on_click(move |_, _, cx| cx.open_url(&open))
                         .into_any_element(),
                 )

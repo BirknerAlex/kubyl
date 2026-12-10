@@ -17,9 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
-    IntoElement, Render, SharedString, Subscription, Task, UniformListScrollHandle, Window, div,
-    prelude::*,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
+    Render, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*,
 };
 use gpui_component::input::{InputEvent, InputState};
 use jiff::Timestamp;
@@ -30,7 +29,9 @@ use kubyl_core::{
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_settings::State;
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, ProdBadge, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Colors, IconName, ProdBadge, Segment, Segmented, fonts, h_flex, sizes, u, v_flex,
+};
 
 use crate::filter::{FlowFilter, ParseError, Suggestion};
 use crate::model::{Flow, Verdict};
@@ -157,6 +158,17 @@ pub struct NetworkFlowsView {
     /// The view's width at the last paint, and whether that's a narrow (split) pane.
     width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) narrow: bool,
+    /// Dropped flows on top (newest first within each part) while there are any.
+    pub(crate) dropped_first: bool,
+    /// Some shown flow names a policy: the table has a Policy column.
+    pub(crate) policy_column: bool,
+    /// The shown rows in display order when it differs from `rows.shown` (dropped first).
+    order: Option<Vec<u64>>,
+    /// The table's rows when identical flows fold into one (`×N`): the row's newest flow and
+    /// how many flows it stands for, covering the display order in turn. `None`: a row per flow.
+    groups: Option<Vec<(u64, u32)>>,
+    /// The flow table's width in unscaled px at the last paint (fits the columns and names).
+    pub(crate) table_width: f32,
     _ticker: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -169,10 +181,7 @@ impl NetworkFlowsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let options = State::get::<NetflowState>(cx);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("ns=payments verdict=dropped port=443, or any text")
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter flows…"));
         let mut subscriptions = vec![cx.subscribe_in(
             &input,
             window,
@@ -247,6 +256,11 @@ impl NetworkFlowsView {
             connect_asked: false,
             width: std::rc::Rc::default(),
             narrow: false,
+            dropped_first: true,
+            policy_column: false,
+            order: None,
+            groups: None,
+            table_width: 0.0,
             _ticker: ticker,
             _subscriptions: subscriptions,
         };
@@ -671,23 +685,122 @@ impl NetworkFlowsView {
 
     pub(crate) fn select_seq(&mut self, seq: Option<u64>, cx: &mut Context<Self>) {
         self.selected = seq;
-        if let Some(index) = seq.and_then(|s| self.rows.position(s)) {
+        if let Some(index) = seq.and_then(|s| self.row_position(s)) {
             self.scroll
                 .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         }
         cx.notify();
     }
 
+    /// Puts dropped flows first while the table has drops and the option is on, and folds
+    /// identical consecutive flows into one row ([`Flow::groups_with`]).
+    pub(crate) fn update_order(&mut self, cx: &App) {
+        self.order = None;
+        self.groups = None;
+        let Some(service) = FlowService::global(cx) else {
+            return;
+        };
+        let service = service.read(cx);
+        let Some(stream) = service.stream(&self.cluster, &self.pushed) else {
+            return;
+        };
+        if self.dropped_first && self.rows.count(Verdict::Dropped) > 0 {
+            let (mut order, rest): (Vec<u64>, Vec<u64>) =
+                self.rows.shown.iter().copied().partition(|seq| {
+                    stream
+                        .buffer
+                        .get(*seq)
+                        .is_some_and(|f| f.verdict == Verdict::Dropped)
+                });
+            if !order.is_empty() && !rest.is_empty() {
+                order.extend(rest);
+                self.order = Some(order);
+            }
+        }
+        let ordered: Box<dyn Iterator<Item = u64> + '_> = match &self.order {
+            Some(order) => Box::new(order.iter().copied()),
+            None => Box::new(self.rows.shown.iter().copied()),
+        };
+        let mut groups: Vec<(u64, u32)> = Vec::new();
+        let mut head: Option<Arc<Flow>> = None;
+        let mut folded = false;
+        for seq in ordered {
+            let flow = stream.buffer.get(seq).cloned();
+            match (&head, &flow, groups.last_mut()) {
+                (Some(head), Some(flow), Some((_, count))) if head.groups_with(flow) => {
+                    *count += 1;
+                    folded = true;
+                }
+                _ => {
+                    groups.push((seq, 1));
+                    head = flow;
+                }
+            }
+        }
+        if folded {
+            self.groups = Some(groups);
+        }
+    }
+
+    /// The view's width at the last paint (px; 0 before the first).
+    pub(crate) fn measured_width(&self) -> f32 {
+        self.width.get()
+    }
+
+    /// How many rows the table has.
+    pub(crate) fn row_count(&self) -> usize {
+        match &self.groups {
+            Some(groups) => groups.len(),
+            None => self.rows.shown.len(),
+        }
+    }
+
+    /// How many flows the row at `index` stands for (`×N`).
+    pub(crate) fn row_flows(&self, index: usize) -> u32 {
+        match &self.groups {
+            Some(groups) => groups.get(index).map_or(1, |(_, count)| *count),
+            None => 1,
+        }
+    }
+
+    /// The flow shown at `index` of the table (a folded row's newest).
+    pub(crate) fn row_seq(&self, index: usize) -> Option<u64> {
+        if let Some(groups) = &self.groups {
+            return groups.get(index).map(|(seq, _)| *seq);
+        }
+        match &self.order {
+            Some(order) => order.get(index).copied(),
+            None => self.rows.shown.get(index).copied(),
+        }
+    }
+
+    /// Where the table shows a flow (the row it is folded into).
+    pub(crate) fn row_position(&self, seq: u64) -> Option<usize> {
+        let flat = match &self.order {
+            Some(order) => order.iter().position(|s| *s == seq),
+            None => self.rows.position(seq),
+        }?;
+        let Some(groups) = &self.groups else {
+            return Some(flat);
+        };
+        let mut start = 0usize;
+        groups.iter().position(|(_, count)| {
+            start += *count as usize;
+            flat < start
+        })
+    }
+
     pub(crate) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.rows.shown.is_empty() {
+        let rows = self.row_count();
+        if rows == 0 {
             return;
         }
-        let current = self.selected.and_then(|s| self.rows.position(s));
+        let current = self.selected.and_then(|s| self.row_position(s));
         let next = match current {
             None => 0,
-            Some(i) => (i as isize + delta).clamp(0, self.rows.shown.len() as isize - 1) as usize,
+            Some(i) => (i as isize + delta).clamp(0, rows as isize - 1) as usize,
         };
-        let seq = self.rows.shown.get(next).copied();
+        let seq = self.row_seq(next);
         self.select_seq(seq, cx);
     }
 
@@ -752,54 +865,41 @@ impl NetworkFlowsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.colors().clone();
-        let backend = filter_bar::backend_chip(self, state, &colors, cx);
+        let backend = filter_bar::backend_chip(state, &colors);
         let others = filter_bar::other_backends(self, state, &colors, cx);
-        let live = filter_bar::live_chip(self, state, &colors, cx);
-        let picker = {
+        // The time range as segments (raised when selected, like every segmented control).
+        let picker = Segmented::new().children(TimeRange::ALL.into_iter().map(|range| {
             let weak = cx.entity().downgrade();
-            kubyl_charts::TimeRangePicker::new("flows-window", self.window).on_change(
-                move |range, _, cx| {
-                    weak.update(cx, |this, cx| this.set_window(range, cx)).ok();
-                },
+            Segment::new(
+                SharedString::from(format!("flows-window-{}", range.label())),
+                range.label(),
             )
-        };
+            .selected(self.window == range)
+            .on_click(move |_, _, cx| {
+                weak.update(cx, |this, cx| this.set_window(range, cx)).ok();
+            })
+        }));
         let _ = window;
+        let single_flows =
+            !matches!(state, FlowState::Ready { capabilities, .. } if !capabilities.single_flows);
+        let switch = (!blocked).then(|| self.render_switch(single_flows, cx));
         h_flex()
             .flex_none()
             .h(u(44.0))
-            .px(u(16.0))
+            .px(u(14.0))
             .gap(u(10.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
             .overflow_hidden()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(u(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.cluster_name(cx)),
-            )
+            .children(switch)
             .when(self.production(cx), |this| this.child(ProdBadge))
-            .when_some(self.namespace.clone(), |this, ns| {
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .gap(u(5.0))
-                        .text_color(colors.text_muted)
-                        .child(Icon::new(IconName::Folder).size(13.0))
-                        .child(ns),
-                )
-            })
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .gap(u(8.0))
                     .overflow_hidden()
-                    .child(backend)
+                    .children(backend)
                     .children(others),
             )
-            .children(live)
             .when(matches!(state, FlowState::Ready { .. }), |this| {
                 let weak = cx.entity().downgrade();
                 this.child(
@@ -823,72 +923,34 @@ impl NetworkFlowsView {
             .into_any_element()
     }
 
-    fn render_tabs(&self, single_flows: bool, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
+    /// The Table / Topology segmented control (`.seg`), with the number of flows and of
+    /// nodes · edges.
+    fn render_switch(&self, single_flows: bool, cx: &mut Context<Self>) -> AnyElement {
         let flows = self.rows.shown.len() + self.rows.pending.len();
         let flows = single_flows.then(|| widgets::count(flows));
         let graph = self.topology.summary();
-        let tab = |id: &'static str,
-                   tab: Tab,
-                   icon: IconName,
-                   label: &'static str,
-                   count: Option<String>,
-                   cx: &mut Context<Self>| {
-            let active = self.tab == tab;
-            h_flex()
-                .id(id)
-                .h_full()
-                .px(u(10.0))
-                .gap(u(7.0))
-                .cursor_pointer()
-                .text_size(u(13.0))
-                .text_color(if active {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .border_b_2()
-                .border_color(if active {
-                    colors.accent
-                } else {
-                    gpui::transparent_black()
-                })
-                .child(Icon::new(icon).size(13.0).color(if active {
-                    colors.accent
-                } else {
-                    colors.text_dim
-                }))
-                .child(label)
-                .when_some(count, |this, count| {
-                    this.child(
-                        div()
-                            .px(u(6.0))
-                            .rounded(u(4.0))
-                            .bg(colors.chip_background)
-                            .font_family(fonts::MONO)
-                            .text_size(u(11.0))
-                            .text_color(colors.text_muted)
-                            .child(count),
-                    )
-                })
+        let segment = |id: &'static str,
+                       tab: Tab,
+                       icon: IconName,
+                       label: &'static str,
+                       count: Option<String>,
+                       cx: &mut Context<Self>| {
+            Segment::new(id, label)
+                .icon(icon)
+                .selected(self.tab == tab)
+                .when_some(count, |this, count| this.count(count))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
         };
-        h_flex()
-            .flex_none()
-            .h(u(34.0))
-            .px(u(8.0))
-            .gap(u(4.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(tab(
+        Segmented::new()
+            .child(segment(
                 "flows-tab-flows",
                 Tab::Flows,
                 IconName::List,
-                "Flows",
+                "Table",
                 flows,
                 cx,
             ))
-            .child(tab(
+            .child(segment(
                 "flows-tab-topology",
                 Tab::Topology,
                 IconName::Waypoints,
@@ -968,7 +1030,7 @@ impl TabView for NetworkFlowsView {
     fn tab_title(&self, cx: &App) -> SharedString {
         let active =
             ActiveContext::global(cx).cluster.as_ref().map(|c| &c.id) == Some(&self.cluster);
-        let mut title = String::from("Network Flows");
+        let mut title = String::from("Network flows");
         if let Some(ns) = &self.namespace {
             title.push_str(&format!(" · {ns}"));
         }
@@ -1014,10 +1076,6 @@ impl Render for NetworkFlowsView {
         // Nothing to filter or switch to while a state blocks the view.
         let chrome = (!blocked).then(|| {
             (
-                self.render_tabs(
-                    !matches!(&state, FlowState::Ready { capabilities, .. } if !capabilities.single_flows),
-                    cx,
-                ),
                 filter_bar::render(self, &state, window, cx),
                 kubyl_ui::KeyHints::new(self.hints(cx)),
             )
@@ -1029,9 +1087,9 @@ impl Render for NetworkFlowsView {
                 Tab::Topology => topology::render(self, &state, window, cx),
             },
         };
-        let (tabs, filters, hints) = match chrome {
-            Some((tabs, filters, hints)) => (Some(tabs), Some(filters), Some(hints)),
-            None => (None, None, None),
+        let (filters, hints) = match chrome {
+            Some((filters, hints)) => (Some(filters), Some(hints)),
+            None => (None, None),
         };
         let measured = self.width.clone();
         v_flex()
@@ -1059,7 +1117,6 @@ impl Render for NetworkFlowsView {
             .text_size(u(sizes::UI_FONT))
             .map(|this| crate::actions::bind_view_actions(this, cx))
             .child(header)
-            .children(tabs)
             .children(filters)
             .child(div().flex_1().min_h_0().flex().child(body))
             .children(hints)

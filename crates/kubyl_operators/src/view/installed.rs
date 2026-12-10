@@ -13,6 +13,7 @@ use kubyl_core::{ColumnDef, ColumnWidth, Gvr, ResourceRef, ViewKind, ViewRegistr
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
 use kubyl_ui::{ActiveColors, Button, Chip, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{EmptyState, KvList, Pill, Section, StatusPill, kv_link, kv_mono, kv_text};
 
 use super::OperatorsView;
 use crate::olm::join::{Operator, OperatorStatus};
@@ -62,10 +63,11 @@ impl OperatorsView {
     ) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(snapshot) = self.snapshot(cx) else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         if !snapshot.v0 {
-            return widgets::empty("This cluster runs OLM v1 only: see Extensions.", &colors);
+            return EmptyState::new("This cluster runs OLM v1 only: see Extensions.")
+                .into_any_element();
         }
         let query = self.query(cx);
         self.installed_rows = snapshot
@@ -102,14 +104,12 @@ impl OperatorsView {
             self.selected.insert(super::SubTab::Installed, first);
         }
         let body = if self.installed_rows.is_empty() {
-            widgets::empty(
-                if snapshot.operators.is_empty() {
-                    "No operators installed. Browse OperatorHub to install one."
-                } else {
-                    "No operators match the filter."
-                },
-                &colors,
-            )
+            EmptyState::new(if snapshot.operators.is_empty() {
+                "No operators installed. Browse OperatorHub to install one."
+            } else {
+                "No operators match the filter."
+            })
+            .into_any_element()
         } else {
             let columns = self.installed_columns();
             v_flex()
@@ -219,7 +219,7 @@ impl OperatorsView {
                     (OperatorStatus::UpgradeAvailable, Some(to)) => format!("Upgrade to {to}"),
                     _ => op.status.label().to_string(),
                 };
-                widgets::pill(label, op.status.tone(), colors)
+                StatusPill::new(label, op.status.tone()).into_any_element()
             }
             "channel" => div()
                 .truncate()
@@ -365,8 +365,9 @@ impl OperatorsView {
         // Status, when there's something to say (a pending plan has its own card).
         let pending = op.approvable().is_some();
         if !pending && (op.status != OperatorStatus::Succeeded || op.detail.is_some()) {
-            let status = widgets::plain_section(&colors)
-                .child(widgets::pill(op.status.label(), op.status.tone(), &colors))
+            let status = v_flex()
+                .gap(u(8.0))
+                .child(h_flex().child(Pill::new(op.status.label(), op.status.tone())))
                 .when_some(op.detail.clone(), |this, detail| {
                     this.child(
                         div()
@@ -379,7 +380,7 @@ impl OperatorsView {
         }
         if op.csv.as_ref().is_some_and(|c| c.deprecated) {
             sections.push(
-                widgets::plain_section(&colors)
+                v_flex().gap(u(8.0))
                     .child(widgets::note(
                         IconName::TriangleAlert,
                         colors.yellow,
@@ -394,7 +395,7 @@ impl OperatorsView {
         }
         // Provided APIs.
         if let (Some(csv), Some(instances)) = (op.csv.clone(), self.instances.as_ref()) {
-            let mut apis = widgets::section("Provided APIs", &colors);
+            let mut apis = Section::new("operator-apis", "Provided APIs");
             if instances.stores.is_empty() {
                 apis = apis.child(
                     div()
@@ -455,7 +456,7 @@ impl OperatorsView {
                                 ),
                         )
                         .child(match list_target {
-                            Some(target) => widgets::link(
+                            Some(target) => kv_link(
                                 ("api-instances", i),
                                 count,
                                 &colors,
@@ -513,20 +514,26 @@ impl OperatorsView {
                 Some(format!("{}/{group} · {mode}", c.namespace))
             });
             let mut rows = vec![
-                ("Catalog", widgets::kv_text(catalog)),
+                ("Catalog", kv_text("value", catalog)),
                 (
                     "Channel",
-                    widgets::kv_text(sub.channel.clone().unwrap_or_else(|| "default".into())),
+                    kv_text(
+                        "value",
+                        sub.channel.clone().unwrap_or_else(|| "default".into()),
+                    ),
                 ),
                 (
                     "Installed CSV",
-                    widgets::kv_mono(sub.installed_csv.clone().unwrap_or_else(|| "—".into())),
+                    kv_mono(
+                        "value",
+                        sub.installed_csv.clone().unwrap_or_else(|| "—".into()),
+                    ),
                 ),
             ];
             if sub.current_csv != sub.installed_csv
                 && let Some(current) = &sub.current_csv
             {
-                rows.push(("Latest CSV", widgets::kv_mono(current.clone())));
+                rows.push(("Latest CSV", kv_mono("value", current.clone())));
             }
             rows.push((
                 "Approval",
@@ -540,7 +547,7 @@ impl OperatorsView {
                     .into_any_element(),
             ));
             if let Some(group) = group {
-                rows.push(("Watches", widgets::kv_mono(group)));
+                rows.push(("Watches", kv_mono("value", group)));
             }
             if let Some(healthy) = sub.catalog_healthy.filter(|h| !h) {
                 let _ = healthy;
@@ -553,8 +560,11 @@ impl OperatorsView {
                 ));
             }
             sections.push(
-                widgets::section("Subscription", &colors)
-                    .child(widgets::kv(rows, &colors))
+                Section::new("operator-subscription", "Subscription")
+                    .child(
+                        rows.into_iter()
+                            .fold(KvList::new(), |list, (key, value)| list.row(key, value)),
+                    )
                     .into_any_element(),
             );
         }
@@ -580,7 +590,8 @@ impl OperatorsView {
         let busy =
             Olm::global(cx).is_some_and(|o| o.read(cx).is_busy(&format!("uninstall:{}", op.key)));
         sections.push(
-            widgets::plain_section(&colors)
+            v_flex()
+                .gap(u(8.0))
                 .child(
                     h_flex()
                         .gap(u(6.0))
@@ -657,6 +668,8 @@ impl OperatorsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .p(u(12.0))
+                    .gap(u(14.0))
                     .children(sections),
             )
             .into_any_element()

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, Render, SharedString, Subscription, Task, Window, actions, div, prelude::*,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, Render,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_core::{
@@ -18,8 +18,8 @@ use kubyl_core::{
 };
 use kubyl_resources::{ResourceSelection, Selected};
 use kubyl_ui::{
-    ActiveColors, DataTable, DataTableEvent, Icon, IconButton, IconName, KeyHints, TableDelegate,
-    fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, DataTable, DataTableEvent, IconButton, IconName, KeyHints, TableDelegate,
+    filter_field, fonts, u, v_flex, view_bar, vsep,
 };
 
 use super::feed::{EventsFeed, object_ref};
@@ -146,7 +146,7 @@ pub struct EventsView {
     now: Rc<RefCell<jiff::Timestamp>>,
     filter: Filter,
     search: Entity<InputState>,
-    /// Namespace picked in the chip (`Some(None)` = all).
+    /// Namespace picked in the scope card (`Some(None)` = all).
     picked: Option<Option<String>>,
     selected: Option<SharedString>,
     focus: FocusHandle,
@@ -173,8 +173,14 @@ impl EventsView {
         let subscriptions = vec![
             cx.observe(&feed, |this, _, cx| this.refresh(cx)),
             cx.observe_global::<ActiveContext>(|this, cx| {
-                // Another tab's namespace shown in the title bar doesn't re-scope this view.
+                // Another tab's namespace shown in the title bar doesn't re-scope this view; one
+                // applied to every tab (⌥↵ in the namespace picker) does.
                 if !ActiveContext::follows_tab(cx) {
+                    if ActiveContext::global(cx).cluster.as_ref().map(|c| &c.id)
+                        == Some(&this.target.cluster)
+                    {
+                        this.picked = None;
+                    }
                     this.follow(cx)
                 }
             }),
@@ -337,6 +343,27 @@ impl TabView for EventsView {
         ))
     }
 
+    fn scope_namespaces(&self, cx: &App) -> Option<Vec<String>> {
+        let feed = self.feed.read(cx);
+        feed.cluster()?;
+        Some(feed.namespace().map(str::to_string).into_iter().collect())
+    }
+
+    /// The stream shows one namespace or all: several pick all.
+    fn set_scope_namespaces(
+        &mut self,
+        namespaces: Vec<String>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picked = Some(match namespaces.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        });
+        self.follow(cx);
+        cx.notify();
+    }
+
     fn tab_context(&self, cx: &App) -> Option<TabContext> {
         let feed = self.feed.read(cx);
         Some(TabContext {
@@ -361,47 +388,22 @@ impl Render for EventsView {
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let weak = cx.weak_entity();
 
-        let crumb = h_flex()
+        // The window toolbar shows the title; the view bar only counts.
+        let crumb = div()
             .flex_none()
-            .gap(u(6.0))
-            .text_color(colors.text_dim)
-            .child(Icon::new(IconName::Bell).color(colors.accent))
-            .child(
-                div()
-                    .text_color(colors.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Events"),
-            )
-            .child("·")
+            .text_size(u(12.0))
+            .text_color(colors.text_faint)
             .child(if shown == all.len() {
-                shown.to_string()
+                format!("{shown} events")
             } else {
-                format!("{shown} of {}", all.len())
+                format!("{shown} of {} events", all.len())
             });
-        let search = div()
+        let search = filter_field(search_focused, &colors)
             .key_context(SEARCH_CONTEXT)
             .on_action(cx.listener(|this, _: &FocusTable, window, cx| {
                 let focus = this.table.read(cx).focus_handle(cx);
                 focus.focus(window, cx);
             }))
-            .flex_1()
-            .min_w(u(120.0))
-            .max_w(u(300.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if search_focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.0))
-            .child(Icon::new(IconName::Search).size(12.0))
             .child(
                 div()
                     .flex_1()
@@ -412,16 +414,6 @@ impl Render for EventsView {
             let weak = weak.clone();
             Rc::new(move |value: Option<bool>, _: &mut Window, cx: &mut App| {
                 weak.update(cx, |this, cx| this.set_type(value, cx)).ok();
-            })
-        };
-        let on_namespace = {
-            let weak = weak.clone();
-            Rc::new(move |ns: Option<String>, _: &mut Window, cx: &mut App| {
-                weak.update(cx, |this, cx| {
-                    this.picked = Some(ns);
-                    this.follow(cx);
-                })
-                .ok();
             })
         };
         let feed_handle = self.feed.clone();
@@ -438,22 +430,18 @@ impl Render for EventsView {
                         feed_handle.update(cx, |feed, cx| feed.set_folded(!folded, cx))
                     }),
             );
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
+        let toolbar = view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(crumb)
-            .child(div().flex_1())
-            .child(search)
+            // Chips │ search (it shrinks first) │ scope and menus │ Live, like every view bar.
             .child(ui::type_chips(&all, &self.filter, on_type, &colors))
-            .child(ui::namespace_chip(&self.feed, on_namespace, cx))
+            .child(vsep(&colors))
+            .child(search)
+            .child(crumb)
             .child(group_button)
-            .child(ui::live_indicator(&status, &colors))
             .child(ui::pause_button(&self.feed, cx))
-            .child(ui::ask_button(&self.feed, &self.filter, cx));
+            .child(ui::ask_button(&self.feed, &self.filter, cx))
+            .child(ui::live_indicator(&status));
         let hints: Vec<(SharedString, SharedString)> = vec![
             ("enter".into(), "Open object".into()),
             ("/".into(), "Search".into()),

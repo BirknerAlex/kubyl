@@ -16,7 +16,7 @@ use kubyl_core::actions::AskAgentAbout;
 use kubyl_core::{ActionRegistry, ActionSpec, ClusterCaps, DetailsSection, ResourceRef};
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::ResourceSelection;
-use kubyl_ui::{ActiveColors, Button, IconName, h_flex, u, v_flex};
+use kubyl_ui::{Button, IconName, Section, h_flex, u};
 
 use crate::service::AgentService;
 
@@ -168,22 +168,10 @@ struct AskSection {
 }
 
 impl Render for AskSection {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors().clone();
-        v_flex()
-            .px(u(14.0))
-            .py(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                gpui::div()
-                    .text_size(u(11.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(colors.text_dim)
-                    .child("ASK AGENT"),
-            )
-            .child(
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Lined up with the inspector's own sections (12 px in, label outside, sentence case).
+        gpui::div().mx(u(12.0)).mt(u(12.0)).child(
+            Section::new("ask-agent", "Ask agent").child(
                 h_flex()
                     .flex_wrap()
                     .gap(u(6.0))
@@ -208,7 +196,8 @@ impl Render for AskSection {
                                 )
                             })
                     })),
-            )
+            ),
+        )
     }
 }
 

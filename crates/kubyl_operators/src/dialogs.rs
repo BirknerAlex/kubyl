@@ -12,7 +12,6 @@ use gpui::{
     IntoElement, Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -21,7 +20,10 @@ use kubyl_core::{
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, ProdBadge, fonts, h_flex, sizes, u, v_flex,
+};
+use kubyl_ui::{EmptyState, Segment, Segmented};
 
 use crate::olm::hub::Package;
 use crate::olm::join::Operator;
@@ -95,14 +97,6 @@ fn footer(note: Option<AnyElement>, buttons: Vec<AnyElement>, colors: &Colors) -
         .children(buttons)
 }
 
-fn close_button(label: &'static str) -> AnyElement {
-    Button::new("operators-dialog-close")
-        .ghost()
-        .label(label)
-        .on_click(|_, window, cx| window.close_dialog(cx))
-        .into_any_element()
-}
-
 fn error_line(error: &Option<String>, colors: &Colors) -> Option<AnyElement> {
     error.as_ref().map(|e| {
         div()
@@ -115,11 +109,11 @@ fn error_line(error: &Option<String>, colors: &Colors) -> Option<AnyElement> {
 
 fn input_box(input: &Entity<InputState>, mono: bool, colors: &Colors) -> impl IntoElement {
     div()
-        .h(u(28.0))
+        .h(u(sizes::CONTROL))
         .px(u(8.0))
         .flex()
         .items_center()
-        .rounded(u(5.0))
+        .rounded(u(sizes::RADIUS))
         .bg(colors.input_background)
         .border_1()
         .border_color(colors.border)
@@ -207,13 +201,13 @@ fn checkbox(
             div()
                 .flex_none()
                 .size(u(14.0))
-                .rounded(u(3.0))
+                .rounded(u(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .map(|this| {
                     if on {
-                        this.bg(colors.accent).child(
+                        this.bg(colors.accent_strong).child(
                             Icon::new(IconName::Check)
                                 .size(10.0)
                                 .color(colors.on_accent),
@@ -481,10 +475,7 @@ impl InstallDialog {
         } else {
             current.clone()
         };
-        MenuButton::new("install-channel")
-            .outline()
-            .compact()
-            .child(dropdown_label(label, colors))
+        kubyl_ui::dropdown_button("install-channel", label, None, colors)
             .dropdown_menu(move |mut menu, _, _| {
                 for (name, default) in &channels {
                     let weak = weak.clone();
@@ -529,10 +520,7 @@ impl InstallDialog {
                 .unwrap_or_else(|| csv.clone()),
         };
         let current = self.version.clone();
-        MenuButton::new("install-version")
-            .outline()
-            .compact()
-            .child(dropdown_label(label, colors))
+        kubyl_ui::dropdown_button("install-version", label, None, colors)
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.max_h(px(360.0)).scrollable(true);
                 for (index, entry) in entries.iter().enumerate() {
@@ -557,15 +545,6 @@ impl InstallDialog {
             })
             .into_any_element()
     }
-}
-
-fn dropdown_label(label: String, colors: &Colors) -> impl IntoElement {
-    h_flex()
-        .gap(u(6.0))
-        .text_size(u(12.5))
-        .text_color(colors.text)
-        .child(label)
-        .child(Icon::new(IconName::ChevronDown).size(11.0))
 }
 
 impl Focusable for InstallDialog {
@@ -678,7 +657,7 @@ impl Render for InstallDialog {
                             .text_size(u(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.text_dim)
-                            .child("WHAT KUBYL CREATES"),
+                            .child("What Kubyl creates"),
                     )
                     .children(lines)
                     .child(
@@ -706,15 +685,12 @@ impl Render for InstallDialog {
         let can_install = plan.is_ok() && self.typed_ok(cx) && !self.busy;
         let deprecated = package.deprecated.clone();
         let approval = |label: &'static str, value: Approval, cx: &mut Context<Self>| {
-            widgets::toggle_chip(
-                SharedString::from(format!("approval-{label}")),
-                label,
-                self.approval == value,
-                cx.listener(move |this, _, _, cx| {
+            Segment::new(SharedString::from(format!("approval-{label}")), label)
+                .selected(self.approval == value)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.approval = value;
                     cx.notify();
-                }),
-            )
+                }))
         };
         let tile = widgets::tile(package.initials(), &package.name, None, 26.0, &colors);
         v_flex()
@@ -805,10 +781,11 @@ impl Render for InstallDialog {
                         v_flex()
                             .gap(u(5.0))
                             .child(
-                                h_flex()
-                                    .gap(u(6.0))
-                                    .child(approval("Automatic", Approval::Automatic, cx))
-                                    .child(approval("Manual", Approval::Manual, cx)),
+                                h_flex().child(
+                                    Segmented::new()
+                                        .child(approval("Automatic", Approval::Automatic, cx))
+                                        .child(approval("Manual", Approval::Manual, cx)),
+                                ),
                             )
                             .child(
                                 div()
@@ -830,7 +807,11 @@ impl Render for InstallDialog {
             .child(footer(
                 None,
                 vec![
-                    close_button("Cancel"),
+                    Button::new("operators-dialog-close")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
                     Button::new("install-submit")
                         .primary()
                         .icon(IconName::Download)
@@ -1113,7 +1094,7 @@ impl Render for ReviewDialog {
                             .text_size(u(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.text_dim)
-                            .child("ALSO IN THE PLAN"),
+                            .child("Also in the plan"),
                     )
                     .children(
                         review
@@ -1160,12 +1141,12 @@ impl Render for ReviewDialog {
                             .child("The spec of each live CRD against the bundle OLM unpacked for the plan."),
                     );
                 let diff: AnyElement = match review.crds.get(selected) {
-                    None => widgets::empty("The plan changes no CRDs.", &colors),
+                    None => EmptyState::new("The plan changes no CRDs.").into_any_element(),
                     Some(crd) if crd.status == CrdStatus::Unknown => {
-                        widgets::empty(crd.summary.clone(), &colors)
+                        EmptyState::new(crd.summary.clone()).into_any_element()
                     }
                     Some(crd) if crd.diff.is_empty() => {
-                        widgets::empty("The CRD doesn't change.", &colors)
+                        EmptyState::new("The CRD doesn't change.").into_any_element()
                     }
                     Some(crd) => div()
                         .id("review-diff")
@@ -1201,24 +1182,25 @@ impl Render for ReviewDialog {
                                     .font_family(fonts::MONO)
                                     .child(diff_title),
                             )
-                            .child(widgets::toggle_chip(
-                                "review-unified",
-                                "unified",
-                                !self.side_by_side,
-                                cx.listener(|this, _, _, cx| {
-                                    this.side_by_side = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(widgets::toggle_chip(
-                                "review-side",
-                                "side by side",
-                                self.side_by_side,
-                                cx.listener(|this, _, _, cx| {
-                                    this.side_by_side = true;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                Segmented::new()
+                                    .child(
+                                        Segment::new("review-unified", "Unified")
+                                            .selected(!self.side_by_side)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.side_by_side = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Segment::new("review-side", "Side by side")
+                                            .selected(self.side_by_side)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.side_by_side = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(div().flex_1().min_h_0().child(diff));
                 let rbac: Vec<AnyElement> = if review.rbac.is_empty() {
@@ -1320,7 +1302,7 @@ impl Render for ReviewDialog {
                     .child(
                         v_flex()
                             .gap(u(4.0))
-                            .child(small_title("COMPATIBILITY", &colors))
+                            .child(small_title("Compatibility", &colors))
                             .children(if notes.is_empty() {
                                 vec![
                                     div()
@@ -1367,7 +1349,11 @@ impl Render for ReviewDialog {
                     );
                 })
                 .into_any_element(),
-            close_button("Close"),
+            Button::new("operators-dialog-close")
+                .ghost()
+                .label("Close")
+                .on_click(|_, window, cx| window.close_dialog(cx))
+                .into_any_element(),
         ];
         if can_approve {
             buttons.push(
@@ -1811,7 +1797,7 @@ impl Render for UninstallDialog {
                             .bg(colors.subheader_background)
                             .border_1()
                             .border_color(colors.border)
-                            .child(small_title("WHAT KUBYL DELETES", &colors))
+                            .child(small_title("What Kubyl deletes", &colors))
                             .children(lines),
                     )
                     .when(self.needs_typed(cx), |this| {
@@ -1822,7 +1808,11 @@ impl Render for UninstallDialog {
             .child(footer(
                 None,
                 vec![
-                    close_button("Cancel"),
+                    Button::new("operators-dialog-close")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
                     Button::new("uninstall-submit")
                         .danger()
                         .icon(IconName::Trash)
@@ -1967,7 +1957,7 @@ impl Render for KindPicker {
                             .gap(u(8.0))
                             .px(u(10.0))
                             .py(u(6.0))
-                            .rounded(u(5.0))
+                            .rounded(u(6.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.hover))
                             .child(
@@ -1989,6 +1979,16 @@ impl Render for KindPicker {
                             })
                     })),
             )
-            .child(footer(None, vec![close_button("Cancel")], &colors))
+            .child(footer(
+                None,
+                vec![
+                    Button::new("operators-dialog-close")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                ],
+                &colors,
+            ))
     }
 }

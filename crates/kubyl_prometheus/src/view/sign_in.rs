@@ -6,10 +6,10 @@ use gpui::{
     div, prelude::*,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
 use secrecy::SecretString;
 
-use super::{PrometheusView, widgets};
+use super::PrometheusView;
 use crate::service::{Access, Instance, PrometheusService};
 
 pub(crate) struct State {
@@ -100,7 +100,7 @@ impl PrometheusView {
                         .px(u(8.0))
                         .flex()
                         .items_center()
-                        .rounded(u(5.0))
+                        .rounded(u(kubyl_ui::sizes::RADIUS))
                         .bg(colors.input_background)
                         .border_1()
                         .border_color(colors.border)
@@ -153,29 +153,29 @@ impl PrometheusView {
                     .child(
                         h_flex()
                             .gap(u(8.0))
-                            .child(widgets::button(
-                                "prometheus-sign-in",
-                                Some(IconName::Key),
-                                if busy { "Signing in…" } else { "Sign in" },
-                                true,
-                                &colors,
-                                cx.listener(|this, _, window, cx| this.sign_in(window, cx)),
-                            ))
+                            .child(
+                                Button::new("prometheus-sign-in")
+                                    .primary()
+                                    .icon(IconName::Key)
+                                    .label(if busy { "Signing in…" } else { "Sign in" })
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.sign_in(window, cx)),
+                                    ),
+                            )
                             .when(saved && !busy, |this| {
-                                this.child(widgets::button(
-                                    "prometheus-reconnect",
-                                    Some(IconName::RefreshCw),
-                                    "Reconnect",
-                                    false,
-                                    &colors,
-                                    move |_, _, cx| {
-                                        if let Some(service) = PrometheusService::global(cx) {
-                                            let (cluster, id) = (cluster.clone(), id.clone());
-                                            service
-                                                .update(cx, |s, cx| s.reconnect(&cluster, &id, cx));
-                                        }
-                                    },
-                                ))
+                                this.child(
+                                    Button::new("prometheus-reconnect")
+                                        .icon(IconName::RefreshCw)
+                                        .label("Reconnect")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(service) = PrometheusService::global(cx) {
+                                                let (cluster, id) = (cluster.clone(), id.clone());
+                                                service.update(cx, |s, cx| {
+                                                    s.reconnect(&cluster, &id, cx)
+                                                });
+                                            }
+                                        }),
+                                )
                             }),
                     )
                     .child(

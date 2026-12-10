@@ -13,14 +13,16 @@ use gpui::{
     IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::{Notification, NotificationCenter};
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::kubeconfig::ContextInfo;
 use kubyl_kube::settings::display_path;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, Toggle, dropdown_button, fonts, h_flex,
+    switch_row, u, v_flex,
+};
 use serde_json::{Map, Value, json};
 
 use crate::certs;
@@ -860,7 +862,7 @@ impl Wizard {
                                         Icon::new(IconName::Check).size(11.0).color(colors.green),
                                     )
                                 } else if on {
-                                    this.bg(colors.accent)
+                                    this.bg(colors.accent_strong)
                                         .text_color(colors.on_accent)
                                         .child((ix + 1).to_string())
                                 } else {
@@ -965,7 +967,6 @@ impl Wizard {
                             ),
                         ],
                         mode,
-                        &colors,
                         move |mode, _, cx| {
                             let mode = *mode;
                             weak.update(cx, |this, cx| {
@@ -1064,21 +1065,13 @@ impl Wizard {
                         let weak = weak.clone();
                         this.child(labelled("TLS server name", input(self, "tls-name", true, &colors), &colors))
                             .child(labelled("Proxy URL", input(self, "proxy", true, &colors), &colors))
-                            .child(widgets::option_row(
-                                "wiz-insecure",
-                                "Skip TLS verification",
-                                "Insecure: anyone on the network path can read your credentials. Fetching the CA is safer.",
-                                insecure,
-                                mode == CaMode::System,
-                                &colors,
-                                move |_, _, cx| {
+                            .child(switch_row("Skip TLS verification", Some("Insecure: anyone on the network path can read your credentials. Fetching the CA is safer.".into()), Toggle::new("wiz-insecure", insecure).disabled(!(mode == CaMode::System)).on_click(move |_, _, cx| {
                                     weak.update(cx, |this, cx| {
                                         this.insecure = !this.insecure;
                                         cx.notify();
                                     })
                                     .ok();
-                                },
-                            ))
+                                }), &colors))
                             .when(insecure && mode == CaMode::System, |this| {
                                 this.child(widgets::notice(Severity::Error, "TLS won't be verified for this cluster.", &colors))
                             })
@@ -1252,15 +1245,8 @@ impl Wizard {
         let auth = self.auth;
         let picker = {
             let weak = weak.clone();
-            MenuButton::new("wiz-auth")
-                .outline()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .child(auth.label())
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button("wiz-auth", auth.label(), None, &colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for choice in Auth::ALL {
@@ -1293,7 +1279,6 @@ impl Wizard {
                     (PemInput::Paste, "Paste".into(), Some(IconName::Code)),
                 ],
                 value,
-                &colors,
                 move |v, _, cx| {
                     let v = *v;
                     weak.update(cx, |this, cx| {
@@ -1377,15 +1362,8 @@ impl Wizard {
             Auth::Exec => {
                 let presets = {
                     let weak = weak.clone();
-                    MenuButton::new("wiz-preset")
-                        .ghost()
-                        .child(
-                            h_flex()
-                                .gap(u(6.0))
-                                .text_size(u(12.5))
-                                .child("Presets")
-                                .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                        )
+                    dropdown_button("wiz-preset", "Presets", None, &colors)
+                        .flex_none()
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             for preset in ExecPreset::ALL {

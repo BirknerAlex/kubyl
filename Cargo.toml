@@ -6,7 +6,7 @@ default-members = ["crates/kubyl"]
 [workspace.package]
 version = "0.11.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/BirknerAlex/kubyl"
 authors = ["Alexander Birkner <alexander.birkner@g-portal.com>"]
@@ -81,14 +81,16 @@ kubyl_xray_core = { path = "crates/kubyl_xray_core" }
 kubyl_yaml = { path = "crates/kubyl_yaml" }
 kubyl_yaml_core = { path = "crates/kubyl_yaml_core" }
 
-# GPUI. `gpui-pre-*` are crates.io snapshots of zed-industries/zed (0.3.8 = zed@279fe07),
-# the exact snapshot gpui-component 0.7.1 is built against. Bump all of these together, in their own PR.
-gpui = { package = "gpui-pre", version = "=0.3.8" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
-gpui-base = "=0.7.1"
+# GPUI: the official standalone crates from zed-industries/gpui (https://gpui.rs).
+# gpui-component, gpui-base and gpui-kit-assets come from longbridge/gpui-kit at a pinned commit:
+# its first release on official GPUI isn't on crates.io yet (0.13.0 still pins `gpui-pre`). Swap
+# the git pins for `=0.14.x` once it is. Bump all of these together, in their own PR.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+gpui-base = { git = "https://github.com/longbridge/gpui-kit", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4" }
+gpui-component = { git = "https://github.com/longbridge/gpui-kit", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4" }
 # `gpui::SharedString` on its own (no UI), for GPUI-free core crates. Bump with gpui.
-gpui_shared_string = { package = "gpui-pre-shared-string", version = "=0.3.8" }
-gpui-component = "=0.7.1"
+gpui_shared_string = "=0.3.0"
 
 # Kubernetes
 kube = { version = "4.2.0", default-features = false, features = ["client", "config", "runtime", "ws", "oauth", "oidc", "gzip", "rustls-tls", "ring", "http-proxy", "socks5"] }
@@ -108,7 +110,7 @@ tower-http = { version = "0.6.11", default-features = false, features = ["decomp
 keyring = "4.2.0"
 # macOS data protection keychain (keyring's v1 API only has the login keychain).
 apple-native-keyring-store = { version = "1.0.2", features = ["protected"] }
-openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
+openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 secrecy = "0.10.3"
 # The OS trust store for HTTP clients outside kube (OpenShift's OAuth server).
 rustls-native-certs = "0.8.4"
@@ -118,7 +120,7 @@ rustls-pki-types = "1.15.1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 
 # Assets
-gpui-kit-assets = "=0.7.1"
+gpui-kit-assets = { git = "https://github.com/longbridge/gpui-kit", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4" }
 
 # macOS integration (already in the tree through GPUI)
 block2 = "0.6.2"
@@ -216,11 +218,12 @@ split-debuginfo = "unpacked"
 
 # GPUI and its layout/text stack are slow unoptimized; keep them fast in dev builds.
 [profile.dev.package]
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_macos = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
 taffy = { opt-level = 3 }
 resvg = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 # The topology layout runs every second while a graph is live.
 fjadra = { opt-level = 3 }

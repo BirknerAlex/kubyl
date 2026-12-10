@@ -85,7 +85,7 @@ impl RenderOnce for Chip {
             .h(u(20.0))
             .px(u(7.0))
             .gap(u(5.0))
-            .rounded(u(4.0))
+            .rounded(u(5.0))
             .bg(bg)
             .text_color(fg)
             .whitespace_nowrap()

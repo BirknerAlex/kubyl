@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use gpui::{
     Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keymap, NoAction,
-    SharedString,
+    OperatingSystem, SharedString,
 };
 use kubyl_core::{ActionRegistry, Notification, NotificationCenter};
 use kubyl_settings::{Settings, SettingsSection};
@@ -112,8 +112,10 @@ pub fn apply(cx: &mut App) {
     layered.extend(load_blocks(&settings.bindings, USER, cx, &mut errors));
 
     cx.clear_key_bindings();
-    cx.bind_keys(builtin.into_iter().map(guard_typing));
-    cx.bind_keys(layered.into_iter().map(guard_typing));
+    let builtin: Vec<_> = builtin.into_iter().map(|b| guard_typing(b, cx)).collect();
+    let layered: Vec<_> = layered.into_iter().map(|b| guard_typing(b, cx)).collect();
+    cx.bind_keys(builtin);
+    cx.bind_keys(layered);
     sync_registry(cx);
 
     for error in &errors {
@@ -133,7 +135,7 @@ const INPUT: &str = "Input";
 /// A binding made only of keys that type text gets `!Input` added to its context. Inputs bind
 /// their editing keys (enter, arrows, backspace…) in their own, deeper context, which already
 /// wins; typed characters aren't bindings there, so a view's `s` would win over them.
-fn guard_typing(binding: KeyBinding) -> KeyBinding {
+fn guard_typing(binding: KeyBinding, cx: &App) -> KeyBinding {
     let types_text = binding.keystrokes().iter().all(|k| {
         let m = k.modifiers();
         !(m.control || m.alt || m.platform || m.function)
@@ -157,7 +159,7 @@ fn guard_typing(binding: KeyBinding) -> KeyBinding {
     let keys = binding
         .keystrokes()
         .iter()
-        .map(|k| k.inner().unparse())
+        .map(|k| k.inner().unparse(cx.platform_info().os))
         .collect::<Vec<_>>()
         .join(" ");
     match KeyBinding::load(
@@ -166,7 +168,7 @@ fn guard_typing(binding: KeyBinding) -> KeyBinding {
         Some(Rc::new(predicate)),
         false,
         binding.action_input(),
-        &gpui::DummyKeyboardMapper,
+        cx,
     ) {
         Ok(mut guarded) => {
             if let Some(meta) = binding.meta() {
@@ -242,14 +244,7 @@ pub fn load_blocks(
             };
             let input = (!value.is_string() && !value.is_null())
                 .then(|| SharedString::from(value.to_string()));
-            match KeyBinding::load(
-                keys,
-                action,
-                predicate.clone(),
-                false,
-                input,
-                &gpui::DummyKeyboardMapper,
-            ) {
+            match KeyBinding::load(keys, action, predicate.clone(), false, input, cx) {
                 Ok(binding) => bindings.push(binding.with_meta(meta)),
                 Err(err) => errors.push(format!("{keys}: {err}")),
             }
@@ -279,6 +274,7 @@ fn build_action(value: &Value, cx: &App) -> Result<Box<dyn Action>, String> {
 /// exact context, else the last binding at all. Unbound actions lose their keystrokes.
 pub fn sync_registry(cx: &mut App) {
     let keymap = cx.key_bindings();
+    let os = cx.platform_info().os;
     let updates: Vec<(usize, Option<SharedString>)> = {
         let keymap = keymap.borrow();
         ActionRegistry::global(cx)
@@ -292,7 +288,7 @@ pub fn sync_registry(cx: &mut App) {
                     .and_then(|c| KeyBindingContextPredicate::parse(c).ok());
                 (
                     ix,
-                    displayed_keys(&keymap, &*spec.action(), context.as_ref()),
+                    displayed_keys(&keymap, &*spec.action(), context.as_ref(), os),
                 )
             })
             .collect()
@@ -308,6 +304,7 @@ fn displayed_keys(
     keymap: &Keymap,
     action: &dyn Action,
     context: Option<&KeyBindingContextPredicate>,
+    os: OperatingSystem,
 ) -> Option<SharedString> {
     let bindings: Vec<&KeyBinding> = keymap.bindings_for_action(action).collect();
     let in_context = bindings
@@ -319,7 +316,7 @@ fn displayed_keys(
         binding
             .keystrokes()
             .iter()
-            .map(|k| k.inner().unparse())
+            .map(|k| k.unparse(os))
             .collect::<Vec<_>>()
             .join(" ")
             .into(),
@@ -335,8 +332,13 @@ mod tests {
 
     gpui::actions!(test_keymap, [Logs, Delete, Help]);
 
-    #[test]
-    fn typing_keys_are_off_in_inputs() {
+    #[gpui::test]
+    fn typing_keys_are_off_in_inputs(cx: &mut TestAppContext) {
+        cx.update(typing_keys_are_off_in_inputs_in);
+    }
+
+    fn typing_keys_are_off_in_inputs_in(cx: &mut App) {
+        let cx = &*cx;
         let stack = |names: &[&str]| -> Vec<KeyContext> {
             names
                 .iter()
@@ -352,7 +354,10 @@ mod tests {
         };
 
         for keys in ["s", "shift-s", "/", "g g", "space"] {
-            let binding = guard_typing(KeyBinding::new(keys, Logs, Some("ArgoApp")));
+            let binding = guard_typing(
+                kubyl_core::keys::binding(keys, Logs, Some("ArgoApp"), cx),
+                cx,
+            );
             assert!(enabled(&binding, &in_view), "{keys} in the view");
             assert!(!enabled(&binding, &in_filter), "{keys} while typing");
             assert_eq!(
@@ -360,7 +365,7 @@ mod tests {
                 Some(&KeyBindingContextPredicate::parse("ArgoApp").unwrap()),
             );
         }
-        let global = guard_typing(KeyBinding::new("?", Help, None));
+        let global = guard_typing(KeyBinding::new("?", Help, None), cx);
         assert!(!enabled(&global, &in_filter));
         assert_eq!(unguarded(global.predicate().as_deref()), None);
         // Modified keys and editing keys still work in inputs (the input's own win there).
@@ -372,7 +377,10 @@ mod tests {
             "escape",
             "delete",
         ] {
-            let binding = guard_typing(KeyBinding::new(keys, Delete, Some("ArgoApp")));
+            let binding = guard_typing(
+                kubyl_core::keys::binding(keys, Delete, Some("ArgoApp"), cx),
+                cx,
+            );
             assert!(enabled(&binding, &in_filter), "{keys}");
         }
     }
@@ -404,7 +412,7 @@ mod tests {
     fn action_for(cx: &App, keys: &str, context: &str) -> Option<&'static str> {
         let keystrokes: Vec<gpui::Keystroke> = keys
             .split_whitespace()
-            .map(|k| gpui::Keystroke::parse(k).unwrap())
+            .map(|k| kubyl_core::keys::keystroke(k, cx).unwrap())
             .collect();
         let contexts = vec![KeyContext::parse(context).unwrap()];
         let (bindings, _) = cx

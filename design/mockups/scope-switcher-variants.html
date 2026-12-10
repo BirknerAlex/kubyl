@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kubyl mockups · Scope switcher variants</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
+
+  /* Graphite (dark) */
+  --desk: radial-gradient(1200px 700px at 15% 10%, #2a2d4a 0%, transparent 60%),
+          radial-gradient(900px 600px at 90% 90%, #1d3a3a 0%, transparent 55%), #0d0e12;
+  --win: #17181c;
+  --win-line: rgba(255,255,255,.08);
+  --side: rgba(34,35,42,.72);
+  --side-line: rgba(255,255,255,.07);
+  --surface: #1c1d22;
+  --surface-2: #222329;
+  --raised: #26272e;
+  --hover: rgba(255,255,255,.045);
+  --line: rgba(255,255,255,.065);
+  --line-strong: rgba(255,255,255,.11);
+  --text: #ececf1;
+  --text-2: #a4a6b3;
+  --text-3: #6e7080;
+  --accent: #8b8cff;          /* Kubyl indigo – brand accent, never a status color */
+  --accent-strong: #6062e6;
+  --accent-soft: rgba(139,140,255,.14);
+  --accent-line: rgba(139,140,255,.38);
+  --ok: #4fcf8d;   --ok-soft: rgba(79,207,141,.12);
+  --warn: #f2b84b; --warn-soft: rgba(242,184,75,.13);
+  --err: #ff6b6b;  --err-soft: rgba(255,107,107,.12);
+  --idle: #8a8d9b; --idle-soft: rgba(138,141,155,.13);
+  --prod: #ff8a4c;
+  --shadow: 0 30px 80px rgba(0,0,0,.55), 0 0 0 .5px rgba(0,0,0,.8);
+}
+[data-theme="light"]{
+  --desk: radial-gradient(1200px 700px at 15% 10%, #dcdcff 0%, transparent 60%),
+          radial-gradient(900px 600px at 90% 90%, #d2efe8 0%, transparent 55%), #eef0f4;
+  --win: #ffffff;
+  --win-line: rgba(0,0,0,.1);
+  --side: rgba(244,244,248,.78);
+  --side-line: rgba(0,0,0,.06);
+  --surface: #ffffff;
+  --surface-2: #f6f6f9;
+  --raised: #ffffff;
+  --hover: rgba(0,0,0,.035);
+  --line: rgba(0,0,0,.065);
+  --line-strong: rgba(0,0,0,.11);
+  --text: #1b1c21;
+  --text-2: #5d606e;
+  --text-3: #7d808c;
+  --accent: #5b5df0;
+  --accent-strong: #4d4fe3;
+  --accent-soft: rgba(91,93,240,.10);
+  --accent-line: rgba(91,93,240,.35);
+  --ok: #16834a;   --ok-soft: rgba(22,131,74,.10);
+  --warn: #9a6200; --warn-soft: rgba(154,98,0,.10);
+  --err: #cf2f35;  --err-soft: rgba(207,47,53,.09);
+  --idle: #717482; --idle-soft: rgba(113,116,130,.12);
+  --prod: #c4501b;
+  --shadow: 0 30px 80px rgba(40,40,80,.22), 0 0 0 .5px rgba(0,0,0,.18);
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--desk);color:var(--text);font:13px/1.35 var(--font);-webkit-font-smoothing:antialiased}
+body{min-height:100vh;padding:28px 0 80px;display:flex;flex-direction:column;align-items:center;gap:26px}
+svg.i{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.i.s{width:13px;height:13px}
+svg.i.xs{width:11px;height:11px}
+.mono{font-family:var(--mono);font-size:12px}
+.pagebar{width:1200px;display:flex;align-items:center;justify-content:space-between;color:var(--text-2)}
+.pagebar b{color:var(--text);font-weight:600}
+.toggle{display:flex;background:var(--surface);border:1px solid var(--line-strong);border-radius:8px;padding:2px}
+.toggle button{all:unset;cursor:pointer;padding:4px 12px;border-radius:6px;font-size:12px;color:var(--text-2)}
+.toggle button.on{background:var(--accent-soft);color:var(--accent)}
+
+/* Problem statement */
+.intro{width:1200px;display:grid;grid-template-columns:1.2fr 1fr;gap:18px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card h3{font-size:13px;font-weight:600;margin-bottom:8px}
+.card p,.card li{color:var(--text-2);font-size:12.5px;line-height:1.5}
+.card ul{padding-left:16px;display:flex;flex-direction:column;gap:3px}
+.card b{color:var(--text);font-weight:600}
+
+/* Variant board */
+.variant{width:1200px;display:grid;grid-template-columns:760px 1fr;gap:22px;align-items:start}
+.vhead{grid-column:1/3;display:flex;align-items:baseline;gap:12px}
+.vhead .tag{font-size:11px;font-weight:600;color:var(--accent);background:var(--accent-soft);border-radius:6px;padding:2px 7px}
+.vhead h2{font-size:18px;font-weight:650;letter-spacing:-.01em}
+.vhead span{color:var(--text-3);font-size:12.5px}
+.vhead .rec{margin-left:auto;font-size:11.5px;font-weight:600;color:var(--ok);background:var(--ok-soft);border-radius:6px;padding:2px 8px}
+.notes{display:flex;flex-direction:column;gap:12px}
+.notes .card{padding:14px 16px}
+.pro li::marker{color:var(--ok)} .con li::marker{color:var(--err)}
+
+/* Window */
+.win{width:760px;height:540px;background:var(--win);border-radius:13px;box-shadow:var(--shadow);border:1px solid var(--win-line);
+     display:grid;grid-template-columns:auto 1fr;overflow:hidden;position:relative}
+.side{margin:7px 0 7px 7px;border-radius:11px;background:var(--side);border:1px solid var(--side-line);display:flex;flex-direction:column;overflow:hidden;width:226px}
+.lights{display:flex;gap:8px;padding:12px 13px 10px;align-items:center}
+.lights span{width:12px;height:12px;border-radius:50%;background:#ff5f57}
+.lights span:nth-child(2){background:#febc2e}.lights span:nth-child(3){background:#28c840}
+.lights .tools{margin-left:auto;display:flex;gap:10px;color:var(--text-3)}
+.nav{flex:1;overflow:hidden;padding:0 7px}
+.sec{font-size:11px;font-weight:600;color:var(--text-3);padding:10px 8px 4px;display:flex;justify-content:space-between;align-items:center}
+.item{display:flex;align-items:center;gap:8px;height:27px;padding:0 8px;border-radius:7px;color:var(--text-2);font-size:12.5px;white-space:nowrap}
+.item svg{color:var(--text-3)}
+.item .c{margin-left:auto;font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums}
+.item.on{background:var(--accent-soft);color:var(--text)} .item.on svg{color:var(--accent)}
+.bdg{height:16px;padding:0 5px;border-radius:4px;background:var(--err-soft);color:var(--err);font-size:10.5px;font-weight:600;display:grid;place-items:center;margin-left:auto}
+.bdg+.c{margin-left:6px}
+.av{border-radius:7px;display:grid;place-items:center;font-weight:700;color:#fff;flex:none}
+.av.k{background:linear-gradient(135deg,#8b8cff,#5b5df0)}
+.av.p{background:linear-gradient(135deg,#ffa36b,#e9672b)}
+.av.g{background:linear-gradient(135deg,#4fcf8d,#21945a)}
+.av.b{background:linear-gradient(135deg,#6bb8ff,#2f74d6)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
+.dot.idle{background:var(--idle)} .dot.warn{background:var(--warn)}
+.prod{font-size:9.5px;font-weight:700;letter-spacing:.04em;color:var(--prod);border:1px solid color-mix(in srgb,var(--prod) 45%,transparent);border-radius:4px;padding:0 4px;height:15px;display:inline-grid;place-items:center}
+kbd{font:500 10.5px var(--font);color:var(--text-3);background:var(--hover);border:1px solid var(--line-strong);border-bottom-width:1.5px;border-radius:4px;padding:0 4px;min-width:17px;height:17px;display:inline-grid;place-items:center}
+
+.main{display:flex;flex-direction:column;min-width:0;position:relative}
+.toolbar{height:50px;display:flex;align-items:center;gap:10px;padding:0 12px 0 16px}
+.title{display:flex;flex-direction:column;line-height:1.15;white-space:nowrap}
+.title b{font-size:14.5px;font-weight:650}
+.title span{font-size:11.5px;color:var(--text-3)}
+.grow{flex:1}
+.cmd{width:170px;height:28px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line);display:flex;align-items:center;gap:7px;padding:0 9px;color:var(--text-3);font-size:12px}
+.cmd kbd{margin-left:auto}
+.filters{display:flex;align-items:center;gap:6px;padding:0 12px 9px 16px}
+.chip{height:25px;padding:0 9px;border-radius:13px;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);border:1px solid var(--line);white-space:nowrap}
+.chip .n{color:var(--text-3)}
+.chip.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--text)}
+.chip.err{color:var(--err);border-color:rgba(255,107,107,.3);background:var(--err-soft)}
+.q{flex:1;height:27px;border-radius:7px;border:1px solid var(--line);display:flex;align-items:center;gap:6px;padding:0 8px;color:var(--text-3);font-size:12px;min-width:60px}
+.dd{display:inline-flex;align-items:center;gap:5px;height:27px;padding:0 7px;border-radius:7px;color:var(--text-2);font-size:12.5px;white-space:nowrap}
+.dd.ro{color:var(--text-3)}
+.rows{border-top:1px solid var(--line);margin-left:6px}
+.row{height:31px;display:flex;align-items:center;gap:10px;padding:0 10px;border-bottom:1px solid var(--line);font-size:12px;white-space:nowrap}
+.row .nm{font-family:var(--mono);font-size:11.5px;width:220px;overflow:hidden;text-overflow:ellipsis}
+.row .ns{color:var(--text-2);width:96px}
+.row .st{display:inline-flex;align-items:center;gap:6px;color:var(--text-2)}
+.row .st.err{color:var(--err)}
+
+/* Popover */
+.pop{position:absolute;background:var(--raised);border:1px solid var(--line-strong);border-radius:11px;
+     box-shadow:0 18px 50px rgba(0,0,0,.45),0 0 0 .5px rgba(0,0,0,.6);overflow:hidden;z-index:5}
+[data-theme="light"] .pop{box-shadow:0 18px 50px rgba(40,40,80,.2),0 0 0 .5px rgba(0,0,0,.15)}
+.pop .search{height:38px;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--line);color:var(--text-3);font-size:12.5px}
+.pop .search .caret{width:1px;height:15px;background:var(--accent)}
+.pop .grp{font-size:10.5px;font-weight:600;color:var(--text-3);padding:9px 12px 3px;display:flex;justify-content:space-between}
+.pop .opt{height:30px;display:flex;align-items:center;gap:9px;padding:0 12px;margin:0 5px;border-radius:7px;font-size:12.5px;color:var(--text-2);white-space:nowrap}
+.pop .opt .m{margin-left:auto;font-size:11px;color:var(--text-3);display:flex;gap:6px;align-items:center}
+.pop .opt.on{background:var(--accent-strong);color:#fff}
+.pop .opt.on .m{color:rgba(255,255,255,.75)}
+.pop .opt.cur{color:var(--text)}
+.pop .opt .chk{color:var(--accent)}
+.pop .foot{border-top:1px solid var(--line);height:32px;display:flex;align-items:center;gap:12px;padding:0 12px;font-size:11px;color:var(--text-3)}
+.pop .foot kbd{margin-right:3px}
+.pop .cols{display:grid;grid-template-columns:1fr 1fr}
+.pop .cols>div{padding-bottom:6px}
+.pop .cols>div+div{border-left:1px solid var(--line)}
+.callout{position:absolute;font-size:11px;font-weight:600;color:#fff;background:var(--accent-strong);border-radius:10px;width:20px;height:20px;display:grid;place-items:center;z-index:6;box-shadow:0 0 0 3px var(--win)}
+
+/* Variant A: scope path in the toolbar */
+.path{display:flex;align-items:center;height:30px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);overflow:hidden}
+.path .seg{display:flex;align-items:center;gap:7px;padding:0 9px;height:100%;font-size:12.5px;white-space:nowrap}
+.path .seg.open{background:var(--accent-soft);color:var(--text)}
+.path .sl{color:var(--text-3);font-size:14px}
+.path .av{width:18px;height:18px;border-radius:5px;font-size:8.5px}
+
+/* Variant B: cluster rail */
+.rail{width:52px;margin:7px 0 7px 7px;border-radius:11px;background:var(--side);border:1px solid var(--side-line);display:flex;flex-direction:column;align-items:center;gap:9px;padding:40px 0 10px}
+.rail .r{position:relative;width:34px;height:34px}
+.rail .r .av{width:34px;height:34px;border-radius:10px;font-size:11px}
+.rail .r.on::before{content:"";position:absolute;left:-10px;top:7px;width:3px;height:20px;border-radius:2px;background:var(--text)}
+.rail .r.on .av{box-shadow:0 0 0 2px var(--win),0 0 0 3.5px var(--accent)}
+.rail .r .st{position:absolute;right:-2px;bottom:-2px;width:10px;height:10px;border-radius:50%;border:2px solid var(--win);background:var(--ok)}
+.rail .r .st.idle{background:var(--idle)}
+.rail .r.prodr .av{box-shadow:0 0 0 2px var(--win),0 0 0 3.5px var(--prod)}
+.rail .add{width:34px;height:34px;border-radius:10px;border:1px dashed var(--line-strong);display:grid;place-items:center;color:var(--text-3)}
+.rail .sep{width:22px;height:1px;background:var(--line-strong)}
+.side.b .hdr{padding:2px 14px 8px}
+.side.b .hdr b{font-size:14px;font-weight:650;display:flex;align-items:center;gap:7px}
+.side.b .hdr span{font-size:11px;color:var(--text-3)}
+.nsrow{margin:0 7px 6px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--hover);display:flex;align-items:center;gap:8px;padding:0 9px;font-size:12.5px}
+.nsrow .l{color:var(--text-3);font-size:11px}
+.nsrow .v{color:var(--text);font-weight:500}
+.nsrow svg:last-child{margin-left:auto;color:var(--text-3)}
+
+/* Variant C: split scope card */
+.scope2{margin:2px 7px 10px;border-radius:10px;background:var(--hover);border:1px solid var(--line);overflow:hidden}
+.scope2 .cl{display:flex;gap:9px;align-items:center;padding:8px 9px}
+.scope2 .cl .av{width:28px;height:28px;font-size:11px}
+.scope2 .cl b{font-size:13px;font-weight:600;display:block}
+.scope2 .cl span{font-size:11px;color:var(--text-3);display:flex;gap:5px;align-items:center}
+.scope2 .cl svg{margin-left:auto;color:var(--text-3)}
+.scope2 .ns{display:flex;align-items:center;gap:8px;height:30px;padding:0 9px 0 13px;border-top:1px solid var(--line);font-size:12.5px;color:var(--text-2)}
+.scope2 .ns .lbl{font-size:10.5px;font-weight:600;color:var(--text-3);width:16px}
+.scope2 .ns b{font-weight:500;color:var(--text)}
+.scope2 .ns svg:last-child{margin-left:auto;color:var(--text-3)}
+.scope2 .ns.open{background:var(--accent-soft)}
+.recent{display:flex;align-items:center;gap:8px;height:27px;padding:0 8px;border-radius:7px;font-size:12.5px;color:var(--text-2);white-space:nowrap}
+.recent .mini{width:16px;height:16px;border-radius:4px;font-size:8px}
+.recent .sl{color:var(--text-3)}
+.recent kbd{margin-left:auto}
+
+
+/* Variant D: per-tab scope card */
+.scope3{margin:2px 7px 8px;border-radius:10px;background:var(--hover);border:1px solid var(--line);overflow:hidden}
+.scope3.prodc{border-color:color-mix(in srgb,var(--prod) 45%,transparent);background:color-mix(in srgb,var(--prod) 7%,var(--hover))}
+.scope3 .cl{display:flex;gap:9px;align-items:center;padding:8px 9px}
+.scope3 .cl .av{width:28px;height:28px;font-size:11px}
+.scope3.prodc .cl .av{box-shadow:0 0 0 2px var(--win),0 0 0 3.5px var(--prod)}
+.scope3 .cl b{font-size:13px;font-weight:600;display:block}
+.scope3 .cl span{font-size:11px;color:var(--text-3);display:flex;gap:5px;align-items:center}
+.scope3 .cl>svg{margin-left:auto;color:var(--text-3)}
+.scope3 .ns{display:flex;align-items:center;gap:8px;height:30px;margin:0 6px 6px;padding:0 8px;border-radius:7px;
+            background:var(--surface);border:1px solid var(--line-strong);font-size:12.5px;color:var(--text)}
+.scope3 .ns svg:first-child{color:var(--text-3)}
+.scope3 .ns svg:last-child{margin-left:auto;color:var(--text-3)}
+.scope3 .for{font-size:10.5px;color:var(--text-3);padding:0 10px 6px;display:flex;align-items:center;gap:5px}
+.panes{flex:1;display:grid;grid-template-columns:1fr 1fr;min-height:0;border-top:1px solid var(--line)}
+.pane{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--line)}
+.pane:last-child{border-right:0}
+.pane.active{box-shadow:inset 0 2px 0 var(--accent)}
+.pane .ph{height:34px;display:flex;align-items:center;gap:7px;padding:0 10px;font-size:12px;color:var(--text-2);white-space:nowrap}
+.pane .ph .mini{width:16px;height:16px;border-radius:4px;font-size:8px}
+.pane .ph .mini.pr{box-shadow:0 0 0 1.5px var(--prod)}
+.pane .ph b{color:var(--text);font-weight:600}
+.pane .ph .sl{color:var(--text-3)}
+.pane .row .nm{width:150px}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/></symbol>
+  <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/></symbol>
+  <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/></symbol>
+  <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></symbol>
+  <symbol id="gauge" viewBox="0 0 24 24"><path d="M12 14l4-4"/><path d="M3.3 19a10 10 0 1 1 17.4 0"/></symbol>
+  <symbol id="bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+  <symbol id="siren" viewBox="0 0 24 24"><path d="M7 18v-6a5 5 0 0 1 10 0v6M5 21h14M12 3v1M4.2 7.2l.7.7M19.8 7.2l-.7.7"/></symbol>
+  <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></symbol>
+  <symbol id="hdd" viewBox="0 0 24 24"><path d="M22 12H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zM6 16h.01M10 16h.01"/></symbol>
+  <symbol id="git" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-10.5 5.5"/></symbol>
+  <symbol id="anchor" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><path d="M12 7.5V21M5 12H2a10 10 0 0 0 20 0h-3"/></symbol>
+  <symbol id="puzzle" viewBox="0 0 24 24"><path d="M19.4 14.4a2 2 0 1 0 0-4V7a1 1 0 0 0-1-1h-3.4a2 2 0 1 0-4 0H7.6a1 1 0 0 0-1 1v3.4a2 2 0 1 0 0 4V18a1 1 0 0 0 1 1h3.4a2 2 0 1 0 4 0h3.4a1 1 0 0 0 1-1z"/></symbol>
+  <symbol id="star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="chevr" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="updown" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5M7 15l5 5 5-5"/></symbol>
+  <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="stack" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="6" y="14" width="15" height="6" rx="1.5"/><path d="M3 14v4"/></symbol>
+  <symbol id="share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6M8.2 13.2l7.6 3.6"/></symbol>
+  <symbol id="term" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+  <symbol id="doc" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></symbol>
+  <symbol id="plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/></symbol>
+  <symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></symbol>
+  <symbol id="spark" viewBox="0 0 24 24"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></symbol>
+  <symbol id="sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+  <symbol id="filter" viewBox="0 0 24 24"><path d="M3 5h18M6 12h12M10 19h4"/></symbol>
+  <symbol id="cols" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/></symbol>
+  <symbol id="topo" viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><circle cx="12" cy="12" r="2"/><path d="M7 12h3M13.5 10.5l4-4M13.5 13.5l4 4"/></symbol>
+  <symbol id="octo" viewBox="0 0 24 24"><circle cx="12" cy="10" r="6"/><path d="M7 15l-2 5M17 15l2 5M10 16l-1 5M14 16l1 5"/><circle cx="10" cy="10" r="1"/><circle cx="14" cy="10" r="1"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+</svg>
+<div class="pagebar"><span><b>Kubyl</b> · Scope switcher: three variants and a hybrid</span>
+  <div class="toggle"><button class="on" data-t="dark">Graphite</button><button data-t="light">Paper</button></div></div>
+<div class="intro">
+  <div class="card"><h3>What's confusing today</h3><ul>
+    <li>Clusters can be switched in <b>three places</b>: the scope card, the cluster list at the bottom of the sidebar and ⌘K with @. Each looks different.</li>
+    <li>The namespace lives in <b>every view bar</b> (its own dropdown), in the title subtitle, in Favorites ("gpcore-alex · gp-dev-fra01") and in ⌘K with #. Which one wins isn't visible.</li>
+    <li>Favorites mix scopes (namespace + cluster) and views, and the orange dot doesn't say what it means.</li>
+  </ul></div>
+  <div class="card"><h3>Goal</h3><ul>
+    <li>One control per concept, visible where you look.</li>
+    <li>Cluster = a place you switch to. Namespace = a filter inside it.</li>
+    <li>Keyboard-first: every switch is two keystrokes.</li>
+    <li>PROD is unmistakable before you act.</li>
+  </ul></div>
+</div>
+
+<div class="variant">
+  <div class="vhead"><span class="tag">A</span><h2>Scope path in the toolbar</h2><span>One place, read left to right: cluster / namespace.</span></div>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><span></span><span></span><span></span><div class="tools"><svg class="i s"><use href="#search"/></svg></div></div>
+      
+      
+      <div class="nav">
+        <div class="sec">Insights</div>
+        <div class="item"><svg class="i s"><use href="#gauge"/></svg>Overview</div>
+        <div class="item"><svg class="i s"><use href="#bell"/></svg>Events<span class="c">398</span></div>
+        <div class="sec">Workloads</div>
+        <div class="item on"><svg class="i s"><use href="#box"/></svg>Pods<span class="bdg">2</span><span class="c">54</span></div>
+        <div class="item"><svg class="i s"><use href="#layers"/></svg>Deployments<span class="c">30</span></div>
+        <div class="item"><svg class="i s"><use href="#db"/></svg>StatefulSets<span class="c">2</span></div>
+        <div class="item"><svg class="i s"><use href="#clock"/></svg>CronJobs<span class="c">1</span></div>
+        <div class="sec">Network <svg class="i xs"><use href="#chevr"/></svg></div>
+        <div class="sec">Config &amp; secrets <svg class="i xs"><use href="#chevr"/></svg></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="toolbar">
+        <div class="path">
+          <div class="seg"><span class="av p">GF</span>gp-dev-fra01<span class="prod">PROD</span><svg class="i xs" style="color:var(--text-3)"><use href="#chev"/></svg></div>
+          <span class="sl">/</span>
+          <div class="seg open"><svg class="i s" style="color:var(--accent)"><use href="#grid"/></svg>payments<svg class="i xs" style="color:var(--text-3)"><use href="#chev"/></svg></div>
+        </div>
+        <div class="grow"></div>
+        <div class="cmd"><svg class="i s"><use href="#search"/></svg>Go to or run…<kbd>⌘K</kbd></div>
+      </div>
+      <div class="filters">
+        <span class="chip on">All <span class="n">13</span></span><span class="chip err">Failing <span class="n">1</span></span>
+        <span class="chip">Pending <span class="n">1</span></span>
+        <div class="q"><svg class="i s"><use href="#filter"/></svg>Filter</div>
+        <span class="dd"><svg class="i s"><use href="#cols"/></svg>Columns</span>
+      </div>
+      <div class="rows"><div class="row"><span class="nm">payment-gateway-557f…7rmb6</span><span class="st err"><span class="dot" style="background:var(--err)"></span>CrashLoopBackOff</span></div><div class="row"><span class="nm">checkout-api-6f6b…9gcvj</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…h4j58</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…dlq6n</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">invoice-renderer-pending</span><span class="st "><span class="dot warn"></span>Pending</span></div><div class="row"><span class="nm">ledger-sync-7c9d…k2m4p</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…p5mzf</span><span class="st "><span class="dot"></span>Running</span></div></div>
+      <div class="pop" style="left:150px;top:42px;width:300px">
+        <div class="search"><svg class="i s"><use href="#search"/></svg>Namespace<span class="caret"></span><span style="margin-left:auto"><kbd>⌘</kbd><kbd>N</kbd></span></div>
+        <div class="grp">This cluster</div>
+        <div class="opt cur"><svg class="i s"><use href="#grid"/></svg>All namespaces<span class="m">54 pods</span></div>
+        <div class="grp">Pinned</div>
+        <div class="opt on"><svg class="i s"><use href="#star"/></svg>payments<span class="m">13 pods · 1 failing</span></div>
+        <div class="opt"><svg class="i s" style="color:var(--warn)"><use href="#star"/></svg>gpcore-alex<span class="m">8 pods</span></div>
+        <div class="grp">All <span>24</span></div>
+        <div class="opt"><svg class="i s"><use href="#grid"/></svg>argocd<span class="m">8 pods</span></div>
+        <div class="opt"><svg class="i s"><use href="#grid"/></svg>dev-alex<span class="m">3 pods</span></div>
+        <div class="opt"><svg class="i s"><use href="#grid"/></svg>flux-system<span class="m">6 pods</span></div>
+        <div class="foot"><span><kbd>↵</kbd>scope</span><span><kbd>⌘↵</kbd>new tab</span><span><kbd>⌘P</kbd>pin</span></div>
+      </div>
+      <div class="callout" style="left:6px;top:4px">1</div>
+      <div class="callout" style="left:160px;top:4px">2</div>
+    </div>
+  </div>
+  <div class="notes">
+    <div class="card"><h3>How it works</h3><ul>
+      <li><b>1</b> The cluster segment opens the cluster switcher: groups, status, PROD, search.</li>
+      <li><b>2</b> The namespace segment opens the namespace picker with pinned, recent and all, plus counts and problems.</li>
+      <li>The sidebar only navigates; the scope card and the bottom cluster list go away.</li>
+      <li>Views drop their own namespace dropdown; the Namespace column hides when a single namespace is in scope.</li>
+      <li>The path belongs to the tab, so each tab can have its own scope and it's visible where you look.</li>
+    </ul></div>
+    <div class="card pro"><h3>Good</h3><ul><li>Reads like a path, the way Xcode, Vercel and GitHub do it.</li><li>Scope sits right above the data it filters.</li><li>Per-tab scope with no hidden global state.</li></ul></div>
+    <div class="card con"><h3>Costs</h3><ul><li>Loses the sidebar card you like.</li><li>The toolbar gets busier on narrow windows (the path truncates first).</li></ul></div>
+  </div>
+</div>
+
+<div class="variant">
+  <div class="vhead"><span class="tag">B</span><h2>Cluster rail + namespace row</h2><span>Clusters are places you switch between; namespace is a filter inside one.</span></div>
+  <div class="win" style="grid-template-columns:auto auto 1fr">
+    <div class="rail">
+      <div class="r on prodr"><div class="av p">GF</div><span class="st"></span></div>
+      <div class="r"><div class="av k">KD</div><span class="st"></span></div>
+      <div class="r"><div class="av g">ST</div><span class="st idle"></span></div>
+      <div class="r"><div class="av b">EK</div><span class="st idle"></span></div>
+      <div class="sep"></div>
+      <div class="add"><svg class="i s"><use href="#x" style="transform:rotate(45deg);transform-origin:center"/></svg></div>
+    </div>
+    <div class="side b" style="width:210px">
+      <div class="lights" style="padding-left:12px"><span></span><span></span><span></span></div>
+      <div class="hdr"><b>gp-dev-fra01 <span class="prod">PROD</span></b><span style="display:flex;gap:5px;align-items:center"><span class="dot"></span>RKE2 · v1.35.4 · 18 ms</span></div>
+      <div class="nsrow"><svg class="i s" style="color:var(--accent)"><use href="#grid"/></svg><span class="v">payments</span><span class="l">namespace</span><svg class="i xs"><use href="#updown"/></svg></div>
+      
+      
+      <div class="nav">
+        <div class="sec">Insights</div>
+        <div class="item"><svg class="i s"><use href="#gauge"/></svg>Overview</div>
+        <div class="item"><svg class="i s"><use href="#bell"/></svg>Events<span class="c">398</span></div>
+        <div class="sec">Workloads</div>
+        <div class="item on"><svg class="i s"><use href="#box"/></svg>Pods<span class="bdg">2</span><span class="c">54</span></div>
+        <div class="item"><svg class="i s"><use href="#layers"/></svg>Deployments<span class="c">30</span></div>
+        <div class="item"><svg class="i s"><use href="#db"/></svg>StatefulSets<span class="c">2</span></div>
+        <div class="item"><svg class="i s"><use href="#clock"/></svg>CronJobs<span class="c">1</span></div>
+        <div class="sec">Network <svg class="i xs"><use href="#chevr"/></svg></div>
+        <div class="sec">Config &amp; secrets <svg class="i xs"><use href="#chevr"/></svg></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="toolbar">
+        <div class="title"><b>Pods</b><span>payments</span></div>
+        <div class="grow"></div>
+        <div class="cmd"><svg class="i s"><use href="#search"/></svg>Go to or run…<kbd>⌘K</kbd></div>
+      </div>
+      <div class="filters">
+        <span class="chip on">All <span class="n">13</span></span><span class="chip err">Failing <span class="n">1</span></span>
+        <div class="q"><svg class="i s"><use href="#filter"/></svg>Filter</div>
+        <span class="dd"><svg class="i s"><use href="#cols"/></svg>Columns</span>
+      </div>
+      <div class="rows"><div class="row"><span class="nm">payment-gateway-557f…7rmb6</span><span class="st err"><span class="dot" style="background:var(--err)"></span>CrashLoopBackOff</span></div><div class="row"><span class="nm">checkout-api-6f6b…9gcvj</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…h4j58</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…dlq6n</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">invoice-renderer-pending</span><span class="st "><span class="dot warn"></span>Pending</span></div><div class="row"><span class="nm">ledger-sync-7c9d…k2m4p</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…p5mzf</span><span class="st "><span class="dot"></span>Running</span></div></div>
+    </div>
+    <div class="pop" style="left:68px;top:88px;width:230px">
+      <div class="grp" style="padding-top:10px">Hover card · ⌘2</div>
+      <div class="opt cur"><span class="av k" style="width:20px;height:20px;font-size:8.5px;border-radius:5px">KD</span>kind-kubyl-dev<span class="m"><span class="dot"></span>7 ms</span></div>
+      <div class="opt" style="height:24px"><span style="color:var(--text-3);font-size:11.5px">kind · v1.37.0 · last ns: payments</span></div>
+      <div class="foot"><span><kbd>⌘1</kbd>…<kbd>⌘9</kbd>switch</span><span>right-click: group, colour</span></div>
+    </div>
+    <div class="callout" style="left:4px;top:30px">1</div>
+    <div class="callout" style="left:62px;top:96px;display:none">2</div>
+    <div class="callout" style="left:66px;top:112px">2</div>
+  </div>
+  <div class="notes">
+    <div class="card"><h3>How it works</h3><ul>
+      <li><b>1</b> A rail of cluster avatars, like Slack workspaces: one click or <kbd>⌘1</kbd>–<kbd>⌘9</kbd> switches. Status dot, PROD ring, groups via separators, + adds a kubeconfig.</li>
+      <li><b>2</b> Under the cluster name sits the namespace row, the only namespace control. It opens pinned, recent and all namespaces.</li>
+      <li>Each cluster remembers its last namespace and open tabs.</li>
+    </ul></div>
+    <div class="card pro"><h3>Good</h3><ul><li>Switching is spatial and instant, so you never hunt for a menu.</li><li>The two concepts get two clearly different controls.</li><li>All clusters' health is visible at a glance.</li></ul></div>
+    <div class="card con"><h3>Costs</h3><ul><li>Uses 60 px of width.</li><li>Gets crowded past ~12 clusters (needs folders and scrolling).</li><li>A bigger change to the shell.</li></ul></div>
+  </div>
+</div>
+
+<div class="variant">
+  <div class="vhead"><span class="tag">C</span><h2>Split scope card + recent scopes</h2><span>Keep the card, but give cluster and namespace their own rows.</span></div>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><span></span><span></span><span></span><div class="tools"><svg class="i s"><use href="#search"/></svg></div></div>
+      <div class="scope2">
+        <div class="cl"><span class="av p">GF</span><div><b>gp-dev-fra01 <span class="prod" style="margin-left:4px">PROD</span></b><span><span class="dot"></span>RKE2 · v1.35.4</span></div><svg class="i s"><use href="#updown"/></svg></div>
+        <div class="ns open"><svg class="i s" style="color:var(--accent)"><use href="#grid"/></svg><b>payments</b><svg class="i xs"><use href="#chev"/></svg></div>
+      </div>
+      <div style="padding:0 7px">
+        <div class="sec" style="padding-top:2px">Recent</div>
+        <div class="recent"><span class="av p mini">GF</span>gp-dev-fra01<span class="sl">/</span>gpcore-alex<kbd>⌘1</kbd></div>
+        <div class="recent"><span class="av k mini">KD</span>kind-kubyl-dev<span class="sl">/</span>all<kbd>⌘2</kbd></div>
+      </div>
+      
+      
+      <div class="nav">
+        <div class="sec">Insights</div>
+        <div class="item"><svg class="i s"><use href="#gauge"/></svg>Overview</div>
+        <div class="item"><svg class="i s"><use href="#bell"/></svg>Events<span class="c">398</span></div>
+        <div class="sec">Workloads</div>
+        <div class="item on"><svg class="i s"><use href="#box"/></svg>Pods<span class="bdg">2</span><span class="c">54</span></div>
+        <div class="item"><svg class="i s"><use href="#layers"/></svg>Deployments<span class="c">30</span></div>
+        <div class="item"><svg class="i s"><use href="#db"/></svg>StatefulSets<span class="c">2</span></div>
+        <div class="item"><svg class="i s"><use href="#clock"/></svg>CronJobs<span class="c">1</span></div>
+        <div class="sec">Network <svg class="i xs"><use href="#chevr"/></svg></div>
+        <div class="sec">Config &amp; secrets <svg class="i xs"><use href="#chevr"/></svg></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="toolbar">
+        <div class="title"><b>Pods</b><span>gp-dev-fra01 · payments</span></div>
+        <div class="grow"></div>
+        <div class="cmd"><svg class="i s"><use href="#search"/></svg>Go to or run…<kbd>⌘K</kbd></div>
+      </div>
+      <div class="filters">
+        <span class="chip on">All <span class="n">13</span></span><span class="chip err">Failing <span class="n">1</span></span>
+        <div class="q"><svg class="i s"><use href="#filter"/></svg>Filter</div>
+        <span class="dd"><svg class="i s"><use href="#cols"/></svg>Columns</span>
+      </div>
+      <div class="rows"><div class="row"><span class="nm">payment-gateway-557f…7rmb6</span><span class="st err"><span class="dot" style="background:var(--err)"></span>CrashLoopBackOff</span></div><div class="row"><span class="nm">checkout-api-6f6b…9gcvj</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…h4j58</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…dlq6n</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">invoice-renderer-pending</span><span class="st "><span class="dot warn"></span>Pending</span></div><div class="row"><span class="nm">ledger-sync-7c9d…k2m4p</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…p5mzf</span><span class="st "><span class="dot"></span>Running</span></div></div>
+    </div>
+    <div class="pop" style="left:238px;top:62px;width:440px">
+      <div class="search"><svg class="i s"><use href="#search"/></svg>Switch scope<span class="caret"></span><span style="margin-left:auto;display:flex;gap:4px"><kbd>⌘</kbd><kbd>O</kbd></span></div>
+      <div class="cols">
+        <div>
+          <div class="grp">Clusters</div>
+          <div class="opt cur"><span class="av p" style="width:18px;height:18px;font-size:8px;border-radius:5px">GF</span>gp-dev-fra01<span class="m"><span class="dot"></span></span></div>
+          <div class="opt"><span class="av k" style="width:18px;height:18px;font-size:8px;border-radius:5px">KD</span>kind-kubyl-dev<span class="m"><span class="dot"></span></span></div>
+          <div class="opt"><span class="av g" style="width:18px;height:18px;font-size:8px;border-radius:5px">ST</span>staging-ber<span class="m"><span class="dot idle"></span></span></div>
+          <div class="grp">Other kubeconfigs</div>
+          <div class="opt"><span class="av b" style="width:18px;height:18px;font-size:8px;border-radius:5px">EK</span>eks-prod-eu<span class="m"><span class="prod">PROD</span></span></div>
+        </div>
+        <div>
+          <div class="grp">Namespaces in gp-dev-fra01 <span>24</span></div>
+          <div class="opt"><svg class="i s"><use href="#grid"/></svg>All namespaces</div>
+          <div class="opt on"><svg class="i s"><use href="#star"/></svg>payments<span class="m">1 failing</span></div>
+          <div class="opt"><svg class="i s" style="color:var(--warn)"><use href="#star"/></svg>gpcore-alex</div>
+          <div class="opt"><svg class="i s"><use href="#grid"/></svg>dev-alex</div>
+          <div class="opt"><svg class="i s"><use href="#grid"/></svg>argocd</div>
+        </div>
+      </div>
+      <div class="foot"><span><kbd>←</kbd><kbd>→</kbd>column</span><span><kbd>↵</kbd>switch</span><span><kbd>⌘↵</kbd>in new tab</span><span style="margin-left:auto">⌘K: <b style="color:var(--text-2)">@</b> cluster · <b style="color:var(--text-2)">#</b> namespace</span></div>
+    </div>
+    <div class="callout" style="left:16px;top:52px">1</div>
+    <div class="callout" style="left:16px;top:96px">2</div>
+    <div class="callout" style="left:16px;top:128px">3</div>
+  </div>
+  <div class="notes">
+    <div class="card"><h3>How it works</h3><ul>
+      <li><b>1</b> The top row is the cluster and opens the cluster column.</li>
+      <li><b>2</b> The second row is the namespace, its own hit target, and opens the namespace column. One picker, two columns; arrows move between them.</li>
+      <li><b>3</b> <b>Recent</b> replaces Favorites for scopes: cluster/namespace pairs you used, one click or <kbd>⌘1</kbd> back. Favorite <i>views</i> stay in the palette.</li>
+      <li>The bottom cluster list goes away, leaving one way in. View bars drop their namespace dropdown and the toolbar subtitle shows the scope.</li>
+    </ul></div>
+    <div class="card pro"><h3>Good</h3><ul><li>Keeps the look you like and makes it honest: two rows, two meanings.</li><li>One picker for both with keyboard columns, so it's fast for power users.</li><li>Recent scopes cover the "jump back to my namespace on dev" loop in today's Favorites.</li></ul></div>
+    <div class="card con"><h3>Costs</h3><ul><li>The scope is global, so tabs follow it (as today). Per-tab overrides stay in ⌘K with #.</li></ul></div>
+  </div>
+</div>
+
+<div class="variant">
+  <div class="vhead"><span class="tag">D</span><h2>Hybrid: C's card, scoped per tab</h2><span>The card shows and changes the active tab's scope; new tabs inherit it.</span><span class="rec">Recommended</span></div>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><span></span><span></span><span></span><div class="tools"><svg class="i s"><use href="#search"/></svg></div></div>
+      <div class="scope3 prodc">
+        <div class="cl"><span class="av p">GF</span><div><b>gp-prod-fra01</b><span><span class="dot"></span>RKE2 · v1.35.4</span></div><svg class="i s"><use href="#updown"/></svg></div>
+        <div class="ns"><svg class="i s"><use href="#grid"/></svg>payments<svg class="i xs"><use href="#chev"/></svg></div>
+        <div class="for"><svg class="i xs"><use href="#box"/></svg>Active tab · Pods</div>
+      </div>
+      <div style="padding:0 7px">
+        <div class="sec" style="padding-top:2px">Recent</div>
+        <div class="recent"><span class="av k mini">GD</span>gp-dev-fra01<span class="sl">/</span>payments</div>
+        <div class="recent"><span class="av p mini">GF</span>gp-prod-fra01<span class="sl">/</span>all namespaces</div>
+        <div class="recent"><span class="av k mini">GD</span>gp-dev-fra01<span class="sl">/</span>gpcore-alex</div>
+      </div>
+      <div class="nav">
+        <div class="sec">Insights</div>
+        <div class="item"><svg class="i s"><use href="#gauge"/></svg>Overview</div>
+        <div class="item"><svg class="i s"><use href="#bell"/></svg>Events<span class="c">398</span></div>
+        <div class="sec">Workloads</div>
+        <div class="item on"><svg class="i s"><use href="#box"/></svg>Pods<span class="bdg">2</span><span class="c">54</span></div>
+        <div class="item"><svg class="i s"><use href="#layers"/></svg>Deployments<span class="c">30</span></div>
+        <div class="item"><svg class="i s"><use href="#db"/></svg>StatefulSets<span class="c">2</span></div>
+        <div class="item"><svg class="i s"><use href="#clock"/></svg>CronJobs<span class="c">1</span></div>
+        <div class="sec">Network <svg class="i xs"><use href="#chevr"/></svg></div>
+        <div class="sec">Config &amp; secrets <svg class="i xs"><use href="#chevr"/></svg></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="toolbar">
+        <div class="title"><b>Pods</b><span>split · dev and prod</span></div>
+        <div class="grow"></div>
+        <div class="cmd"><svg class="i s"><use href="#search"/></svg>Go to or run…<kbd>⌘K</kbd></div>
+      </div>
+      <div class="panes">
+        <div class="pane">
+          <div class="ph"><span class="av k mini">GD</span><span>gp-dev-fra01</span><span class="sl">/</span><b>payments</b><span style="margin-left:auto;color:var(--text-3)">6</span></div>
+          <div class="rows" style="margin-left:0;border-top:0"><div class="row"><span class="nm">payment-gateway-6c1a…p2x7q</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…9gcvj</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…h4j58</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…dlq6n</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">ledger-sync-7c9d…k2m4p</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">invoice-renderer-7d…x8</span><span class="st "><span class="dot"></span>Running</span></div></div>
+        </div>
+        <div class="pane active">
+          <div class="ph"><span class="av p mini pr">GF</span><span>gp-prod-fra01</span><span class="sl">/</span><b>payments</b><span style="margin-left:auto;color:var(--err)">1 failing</span></div>
+          <div class="rows" style="margin-left:0;border-top:0"><div class="row"><span class="nm">payment-gateway-557f…7rmb6</span><span class="st err"><span class="dot" style="background:var(--err)"></span>CrashLoop</span></div><div class="row"><span class="nm">checkout-api-6f6b…9gcvj</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-api-6f6b…h4j58</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">checkout-events-6b4d…dlq6n</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">ledger-sync-7c9d…k2m4p</span><span class="st "><span class="dot"></span>Running</span></div><div class="row"><span class="nm">invoice-renderer-7d…x8</span><span class="st "><span class="dot"></span>Running</span></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="callout" style="left:16px;top:52px">1</div>
+    <div class="callout" style="left:16px;top:94px">2</div>
+    <div class="callout" style="left:200px;top:166px">3</div>
+    <div class="callout" style="left:505px;top:56px">4</div>
+  </div>
+  <div class="notes">
+    <div class="card"><h3>How it works</h3><ul>
+      <li><b>1</b> The card is the <b>active tab's</b> scope. Focus the dev pane and it shows gp-dev-fra01; focus prod and it turns PROD-orange (ring and tint, no extra badge). Clicking the cluster opens the two-column picker from C.</li>
+      <li><b>2</b> The namespace row is a field, not a nav item: its own surface and chevron. It changes the active tab only; <kbd>⌥</kbd>-click applies it to every tab of that cluster.</li>
+      <li><b>3</b> Recent scopes: at most three, shortcuts in the tooltip.</li>
+      <li><b>4</b> When panes differ, each pane header shows its cluster / namespace, so mixed scopes are visible without clicking. New tabs inherit the active tab's scope.</li>
+      <li>Gone: the bottom cluster list, namespace dropdowns in view bars, and scope entries in Favorites.</li>
+    </ul></div>
+    <div class="card pro"><h3>Good</h3><ul><li>Keeps the card (Jony) and per-tab scope with splits for dev vs prod (PO).</li><li>No hidden global state: what the card says is what the focused data shows.</li><li>One picker and one place, the same mental model as today's tabs.</li></ul></div>
+    <div class="card con"><h3>Costs</h3><ul><li>The card changes when focus moves between panes. That's intended, but it needs the pane highlight (4) to stay readable.</li><li>"Apply to all tabs" is a modifier action and needs a hint in the picker footer.</li></ul></div>
+  </div>
+</div>
+<script>
+document.querySelectorAll('.toggle button').forEach(b=>b.onclick=()=>{
+  document.body.dataset.theme=b.dataset.t;
+  document.querySelectorAll('.toggle button').forEach(x=>x.classList.toggle('on',x===b));
+});
+</script>
+</body>
+</html>

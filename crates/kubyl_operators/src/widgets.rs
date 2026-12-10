@@ -3,14 +3,12 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Image, IntoElement, ObjectFit,
-    SharedString, Window, div, img, prelude::*,
+    AnyElement, App, ElementId, FontWeight, Hsla, Image, IntoElement, ObjectFit, SharedString, div,
+    img, prelude::*,
 };
 use jiff::Timestamp;
-use kubyl_core::{ColumnDef, ColumnWidth, Notification, NotificationCenter, Tone};
-use kubyl_ui::{
-    Colors, Icon, IconName, Selectable, StatusDot, fonts, h_flex, sizes, tone_color, u, v_flex,
-};
+use kubyl_core::{ColumnDef, ColumnWidth, Notification, NotificationCenter};
+use kubyl_ui::{Colors, Icon, IconName, fonts, h_flex, sizes, u};
 
 pub fn column_cell(def: &ColumnDef) -> gpui::Div {
     let cell = div().min_w_0().overflow_hidden().pr(u(8.0));
@@ -30,14 +28,15 @@ pub fn header(columns: &[ColumnDef], colors: &Colors) -> impl IntoElement {
         .bg(colors.subheader_background)
         .border_b_1()
         .border_color(colors.border_variant)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
         .whitespace_nowrap()
         .overflow_hidden()
         .children(
             columns
                 .iter()
-                .map(|def| column_cell(def).child(def.title.to_uppercase())),
+                .map(|def| column_cell(def).child(def.title.clone())),
         )
 }
 
@@ -94,63 +93,6 @@ pub fn group_row(id: impl Into<ElementId>, label: String, colors: &Colors) -> An
         .into_any_element()
 }
 
-/// A details section: `TITLE` and its content.
-pub fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The id scopes the selectable text inside to this section.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    v_flex()
-        .id(id)
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
-}
-
-/// A details section without a title.
-pub fn plain_section(colors: &Colors) -> gpui::Div {
-    v_flex()
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-}
-
-/// Key/value rows.
-pub fn kv(rows: Vec<(&'static str, AnyElement)>, colors: &Colors) -> impl IntoElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().map(|(key, value)| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(104.0))
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            SharedString::from(format!("{key}-key")),
-                            key,
-                        )),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(value))
-        }))
-}
-
 /// Text for a kv value.
 pub fn text(value: impl Into<SharedString>) -> AnyElement {
     div().truncate().child(value.into()).into_any_element()
@@ -163,70 +105,6 @@ pub fn mono(value: impl Into<SharedString>) -> AnyElement {
         .font_family(fonts::MONO)
         .text_size(u(11.5))
         .child(value.into())
-        .into_any_element()
-}
-
-/// Text for a kv value that can be selected and copied.
-pub fn kv_text(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-/// Monospace text for a kv value that can be selected and copied.
-pub fn kv_mono(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .font_family(fonts::MONO)
-        .text_size(u(11.5))
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-pub fn link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .truncate()
-        .text_color(colors.accent)
-        .cursor_pointer()
-        .hover(|s| s.underline())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-        .child(label.into())
-}
-
-pub fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(u(24.0))
-        .text_color(colors.text_dim)
-        .text_size(u(12.5))
-        .child(message.into())
-        .into_any_element()
-}
-
-/// `● Succeeded` in a tone's color.
-pub fn pill(label: impl Into<SharedString>, tone: Tone, colors: &Colors) -> AnyElement {
-    let color = tone_color(tone, colors);
-    h_flex()
-        .gap(u(6.0))
-        .min_w_0()
-        .text_color(color)
-        .child(StatusDot::new(color))
-        .child(div().truncate().child(label.into()))
         .into_any_element()
 }
 
@@ -378,68 +256,6 @@ pub fn open_url(url: &str, cx: &mut App) {
             Notification::error(format!("Couldn't open {url}: {err}")),
         );
     }
-}
-
-/// A sub-tab of a view header.
-pub fn sub_tab(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    badge: Option<(String, Option<Hsla>)>,
-    active: bool,
-    colors: &Colors,
-) -> gpui::Stateful<gpui::Div> {
-    h_flex()
-        .id(id.into())
-        .h_full()
-        .px(u(10.0))
-        .gap(u(7.0))
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(u(13.0))
-        .text_color(if active {
-            colors.text
-        } else {
-            colors.text_muted
-        })
-        .border_b_2()
-        .border_color(if active {
-            colors.accent
-        } else {
-            gpui::transparent_black()
-        })
-        .child(Icon::new(icon).size(13.0).color(if active {
-            colors.accent
-        } else {
-            colors.text_dim
-        }))
-        .child(label.into())
-        .when_some(badge, |this, (text, color)| {
-            this.child(
-                div()
-                    .px(u(6.0))
-                    .rounded(u(4.0))
-                    .bg(colors.chip_background)
-                    .font_family(fonts::MONO)
-                    .text_size(u(11.0))
-                    .text_color(color.unwrap_or(colors.text_muted))
-                    .child(text),
-            )
-        })
-}
-
-/// A chip that acts as a toggle.
-pub fn toggle_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .cursor_pointer()
-        .child(kubyl_ui::Chip::new(label).selected(on))
-        .on_click(on_click)
 }
 
 #[cfg(test)]

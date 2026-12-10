@@ -38,6 +38,7 @@ icons! {
     Box => "box",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
+    ChevronsUpDown => "chevrons-up-down",
     CircleCheck => "circle-check",
     CircleX => "circle-x",
     Clock => "clock",

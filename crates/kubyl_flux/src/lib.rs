@@ -102,7 +102,7 @@ pub fn init(cx: &mut App) {
         ),
         (
             "flux-images",
-            "Image Automation",
+            "Image automation",
             widgets::category_icon(Category::ImageAutomation),
             ViewKind::Custom(Category::ImageAutomation.view_id().into()),
             false,

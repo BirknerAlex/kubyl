@@ -1,25 +1,29 @@
-//! The palette view (board 6 · Palette): a query input with the mode's prefix, mode chips,
-//! grouped results with match highlights, and a footer with the keys.
+//! The palette view (mockup 03 · Palette): a query row with mode and scope tokens, mode tabs,
+//! grouped results with match highlights, a preview pane for the selection, and a footer with
+//! the keys.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    IntoElement, KeyContext, Render, ScrollHandle, SharedString, StyledText, Subscription, Task,
-    Window, div, prelude::*,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, IntoElement, KeyContext, Render, ScrollHandle, SharedString, StyledText,
+    Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
     ActionRegistry, ActiveContext, ClusterId, Gvk, Gvr, Notification, NotificationCenter,
-    ResourceRef, ViewRegistry, ViewRequest,
+    ResourceRef, Tone, ViewRegistry, ViewRequest,
 };
 use kubyl_explorer::favorites::{self, Favorites};
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::{ResourceSelection, ResourceStore, ResourceStores, StoreHandle, StoreKey};
-use kubyl_ui::{ActiveColors, Icon, IconName, Kbd, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Icon, IconName, Kbd, KvList, UnderlineTab, fonts, h_flex, kv_mono,
+    kv_text, sizes, u, underline_tabs, v_flex,
+};
 
 use crate::command::{Mode, Scope};
 use crate::items::{
@@ -286,6 +290,7 @@ impl CommandPalette {
         let selection = ResourceSelection::global(cx);
         let target = selection.primary().map(|s| s.target.clone());
         let manager = ConnectionManager::try_global(cx);
+        let os = cx.platform_info().os;
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
         ActionRegistry::global(cx)
@@ -330,7 +335,7 @@ impl CommandPalette {
                     .and_then(|p| p.depth_of(&self.origin.contexts))
                     .unwrap_or(0) as u32,
                 name: spec.name.to_string(),
-                keys: keys_for(&keymap, &*spec.action(), &self.origin.contexts)
+                keys: keys_for(&keymap, &*spec.action(), &self.origin.contexts, os)
                     .or_else(|| spec.keystrokes.as_ref().map(|k| k.to_string())),
             })
             .collect()
@@ -495,13 +500,14 @@ fn run(target: Target, split: bool, window: &mut Window, cx: &mut App) {
                 (Scope::Named(ns), true) => Some(ns.clone()),
                 _ => None,
             };
-            // `-A` / `⇥` and `:pods payments` switch the namespace, like k9s.
+            // `-A` / `⇥` and `:pods payments` open the list in that namespace, like k9s; other
+            // tabs keep theirs.
             let active = ActiveContext::global(cx).clone();
             if namespaced
                 && active.cluster.as_ref().map(|c| &c.id) == Some(&cluster)
                 && scope != Scope::Active
             {
-                ActiveContext::set(
+                ActiveContext::set_from_tab(
                     cx,
                     ActiveContext {
                         namespace: namespace.clone().map(SharedString::from),
@@ -546,33 +552,19 @@ fn run(target: Target, split: bool, window: &mut Window, cx: &mut App) {
                 ),
             );
         }
-        Target::Context(id) => {
-            if let Some(manager) = ConnectionManager::try_global(cx) {
-                manager.update(cx, |m, cx| m.activate(&id, cx));
-            }
-        }
+        // `@cluster`, `@cluster/namespace` and `#namespace` scope the active tab.
+        Target::Context(id) => scope_active_tab(id, None, window, cx),
         Target::ContextIn { cluster, namespace } => {
-            if let Some(manager) = ConnectionManager::try_global(cx) {
-                manager.update(cx, |m, cx| m.activate(&cluster, cx));
-            }
-            let active = ActiveContext::global(cx).clone();
-            ActiveContext::set(
-                cx,
-                ActiveContext {
-                    namespace: namespace.map(SharedString::from),
-                    ..active
-                },
-            );
+            scope_active_tab(cluster, Some(namespace.into_iter().collect()), window, cx)
         }
         Target::Namespace(namespace) => {
-            let active = ActiveContext::global(cx).clone();
-            ActiveContext::set(
-                cx,
-                ActiveContext {
-                    namespace: namespace.map(SharedString::from),
-                    ..active
-                },
-            );
+            if let Some(cluster) = ActiveContext::global(cx)
+                .cluster
+                .as_ref()
+                .map(|c| c.id.clone())
+            {
+                scope_active_tab(cluster, Some(namespace.into_iter().collect()), window, cx);
+            }
         }
         Target::Action(index) => {
             let action = ActionRegistry::global(cx)
@@ -688,16 +680,6 @@ fn gather_objects(cx: &App) -> Vec<ObjectEntry> {
                 .pointer("/metadata/namespace")
                 .and_then(|n| n.as_str())
                 .map(String::from);
-            let identity = (
-                key.cluster.clone(),
-                key.gvr.group.clone(),
-                key.gvr.resource.clone(),
-                namespace.clone(),
-                name.to_string(),
-            );
-            if !seen.insert(identity) {
-                continue;
-            }
             // Metadata-only stores say `PartialObjectMetadata`; discovery knows the kind.
             let kind = kind_name
                 .clone()
@@ -708,6 +690,22 @@ fn gather_objects(cx: &App) -> Vec<ObjectEntry> {
                         .map(String::from)
                 })
                 .unwrap_or_else(|| key.gvr.resource.clone());
+            // Events are served twice (`v1` and `events.k8s.io`): one row per event.
+            let group = if kind == "Event" {
+                String::new()
+            } else {
+                key.gvr.group.clone()
+            };
+            let identity = (
+                key.cluster.clone(),
+                group,
+                kind.clone(),
+                namespace.clone(),
+                name.to_string(),
+            );
+            if !seen.insert(identity) {
+                continue;
+            }
             objects.push(ObjectEntry {
                 target: ResourceRef::object(
                     key.cluster.clone(),
@@ -814,7 +812,7 @@ impl Focusable for CommandPalette {
 
 impl CommandPalette {
     fn key_context(&self, cx: &App) -> KeyContext {
-        let mut context = KeyContext::new_with_defaults();
+        let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add(CONTEXT);
         if self.mode != Mode::All && self.query.read(cx).value().is_empty() {
             context.add(EMPTY_CONTEXT);
@@ -822,11 +820,32 @@ impl CommandPalette {
         context
     }
 
+    /// The selected object of the list the palette was opened from (`Deployment`,
+    /// `payment-gateway`): the scope token and "Actions for …".
+    fn scope(&self, cx: &App) -> Option<(String, String)> {
+        self.origin.list_label()?;
+        let primary = ResourceSelection::global(cx).primary()?;
+        Some((primary.kind.clone(), primary.target.name.clone()?))
+    }
+
+    /// The verb of the selected result and whether it can open in a split.
+    fn verb(&self) -> (&'static str, bool) {
+        match self.items.get(self.selected).map(|i| &i.target) {
+            Some(Target::Context(_) | Target::ContextIn { .. } | Target::Namespace(_)) => {
+                ("switch", false)
+            }
+            Some(Target::Action(_)) => ("run", false),
+            Some(Target::Filter(_)) => ("filter", false),
+            Some(Target::Mode(_)) => ("list", false),
+            _ => ("open", true),
+        }
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let active = ActiveContext::global(cx);
         let mut scope = match &active.cluster {
-            Some(cluster) => format!("in {}", cluster.name),
+            Some(cluster) => cluster.name.to_string(),
             None => "no cluster".into(),
         };
         if matches!(self.mode, Mode::All | Mode::Resources) {
@@ -836,46 +855,72 @@ impl CommandPalette {
                 scope.push_str(&format!(" · {ns}"));
             }
         }
-        let prefix = match self.mode {
-            Mode::All => Icon::new(IconName::Search)
-                .size(14.0)
-                .color(colors.text_dim)
-                .into_any_element(),
-            Mode::Objects => Icon::new(IconName::Box)
-                .size(14.0)
-                .color(colors.accent)
-                .into_any_element(),
-            Mode::References => Icon::new(IconName::Link)
-                .size(14.0)
-                .color(colors.accent)
-                .into_any_element(),
-            mode => div()
-                .font_family(fonts::MONO)
-                .text_size(u(14.0))
+        let token = |icon: Option<IconName>, prefix: Option<char>, label: String| {
+            h_flex()
+                .flex_none()
+                .h(u(26.0))
+                .px(u(9.0))
+                .gap(u(6.0))
+                .rounded(u(sizes::RADIUS))
+                .bg(colors.accent_soft)
                 .text_color(colors.accent)
-                .child(mode.prefix().unwrap_or(' ').to_string())
-                .into_any_element(),
+                .text_size(u(12.5))
+                .whitespace_nowrap()
+                .max_w(u(320.0))
+                .overflow_hidden()
+                .when_some(icon, |this, icon| {
+                    this.child(Icon::new(icon).size(13.0).color(colors.accent))
+                })
+                .when_some(prefix, |this, prefix| {
+                    this.child(
+                        div()
+                            .font_family(fonts::MONO)
+                            .font_weight(FontWeight::BOLD)
+                            .child(prefix.to_string()),
+                    )
+                })
+                .child(div().min_w_0().truncate().child(label))
         };
+        let mut tokens = Vec::new();
+        match self.mode {
+            Mode::All => {}
+            Mode::Objects => tokens.push(token(Some(IconName::Box), None, "Objects".into())),
+            Mode::References => tokens.push(token(Some(IconName::Link), None, "References".into())),
+            mode => tokens.push(token(None, mode.prefix(), title_case(mode.label()))),
+        }
+        if matches!(self.mode, Mode::All | Mode::Actions | Mode::References)
+            && let Some((kind, name)) = self.scope(cx)
+        {
+            tokens.push(token(Some(IconName::Box), None, format!("{kind} {name}")));
+        }
         h_flex()
-            .h(u(44.0))
-            .px(u(14.0))
-            .gap(u(10.0))
+            .h(u(54.0))
+            .flex_none()
+            .px(u(16.0))
+            .gap(u(8.0))
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(prefix)
+            .when(tokens.is_empty(), |this| {
+                this.child(
+                    Icon::new(IconName::Search)
+                        .size(15.0)
+                        .color(colors.text_faint),
+                )
+            })
+            .children(tokens)
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.query)
                         .appearance(false)
-                        .font_family(fonts::MONO)
-                        .text_size(u(14.0)),
+                        .font_family(fonts::UI)
+                        .text_size(u(17.0)),
                 ),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
                     .child(scope),
             )
     }
@@ -883,68 +928,58 @@ impl CommandPalette {
     fn render_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let has_list = self.origin.list_label().is_some();
-        let chips = Mode::PREFIXED
-            .into_iter()
-            .filter(|m| *m != Mode::Filter || has_list)
-            .map(|mode| {
-                let on = self.mode == mode;
-                let (bg, fg) = if on {
-                    (colors.chip_selected_background, colors.chip_selected_text)
-                } else {
-                    (colors.chip_background, colors.text_muted)
-                };
-                h_flex()
-                    .id(SharedString::from(format!("mode-{}", mode.label())))
-                    .h(u(20.0))
-                    .px(u(7.0))
-                    .gap(u(4.0))
-                    .rounded(u(4.0))
-                    .bg(bg)
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .when(on, |this| {
-                        this.border_1().border_color(colors.chip_selected_border)
-                    })
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .font_weight(FontWeight::BOLD)
-                            .child(mode.prefix().unwrap_or(' ').to_string()),
-                    )
-                    .child(mode.label())
+        let tab = |mode: Mode, cx: &mut Context<Self>| {
+            let label = if mode == Mode::All {
+                "All".to_string()
+            } else {
+                title_case(mode.label())
+            };
+            let tab =
+                UnderlineTab::new(SharedString::from(format!("mode-{}", mode.label())), label)
+                    .selected(self.mode == mode)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let mode = if this.mode == mode { Mode::All } else { mode };
                         this.set_mode(mode, None, window, cx);
                         let focus = this.query_focus(cx);
                         window.focus(&focus, cx);
-                    }))
-            });
-        h_flex()
-            .gap(u(6.0))
-            .px(u(12.0))
-            .py(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .children(chips)
+                    }));
+            // The prefix that switches to the mode, as a quiet hint after the label.
+            match mode.prefix() {
+                Some(prefix) => tab.count(prefix, Tone::Neutral),
+                None => tab,
+            }
+        };
+        let mut row = underline_tabs(&colors).child(tab(Mode::All, cx));
+        for mode in Mode::PREFIXED
+            .into_iter()
+            .filter(|m| *m != Mode::Filter || has_list)
+        {
+            row = row.child(tab(mode, cx));
+        }
+        row
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
+        let scope = self.scope(cx);
         let mut rows = Vec::new();
         let mut group = None;
         for (ix, item) in self.items.iter().enumerate() {
             if group != Some(item.group) {
                 group = Some(item.group);
+                let label = match (&scope, item.group) {
+                    (Some((_, name)), items::Group::Actions) => format!("Actions for {name}"),
+                    _ => item.group.label().to_string(),
+                };
                 rows.push(
                     div()
-                        .pt(u(8.0))
+                        .pt(u(10.0))
                         .pb(u(4.0))
-                        .px(u(12.0))
+                        .px(u(10.0))
                         .text_size(u(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_dim)
-                        .child(item.group.label().to_uppercase())
+                        .text_color(colors.text_faint)
+                        .child(label)
                         .into_any_element(),
                 );
             }
@@ -953,19 +988,23 @@ impl CommandPalette {
         if self.items.is_empty() {
             rows.push(
                 div()
-                    .px(u(12.0))
+                    .px(u(10.0))
                     .py(u(10.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child(self.empty_message(cx))
                     .into_any_element(),
             );
         }
         div()
             .id("palette-results")
-            .max_h(u(440.0))
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(v_flex().pt(u(4.0)).px(u(6.0)).pb(u(8.0)).children(rows))
+            .border_r_1()
+            .border_color(colors.border_variant)
+            .child(v_flex().py(u(4.0)).px(u(8.0)).children(rows))
     }
 
     fn empty_message(&self, cx: &App) -> String {
@@ -986,8 +1025,9 @@ impl CommandPalette {
         let colors = cx.colors().clone();
         let selected = ix == self.selected;
         let hover = colors.hover;
+        let on_accent = colors.on_accent;
         let highlight = HighlightStyle {
-            color: Some(colors.accent),
+            color: Some(if selected { on_accent } else { colors.accent }),
             font_weight: Some(FontWeight::SEMIBOLD),
             ..Default::default()
         };
@@ -996,10 +1036,12 @@ impl CommandPalette {
                 .into_iter()
                 .map(|range| (range, highlight)),
         );
-        let icon_color = if selected || item.current {
-            colors.accent
+        let (title_color, meta_color, icon_color) = if selected {
+            (on_accent, on_accent.opacity(0.75), on_accent)
+        } else if item.current {
+            (colors.accent, colors.text_faint, colors.accent)
         } else {
-            colors.text_dim
+            (colors.text, colors.text_faint, colors.text_faint)
         };
         let trailing = match &item.trailing {
             Trailing::None => None,
@@ -1010,33 +1052,45 @@ impl CommandPalette {
                     .text_right()
                     .font_family(fonts::MONO)
                     .text_size(u(11.5))
-                    .text_color(colors.text_muted)
+                    .text_color(meta_color)
                     .children(self.count(key, cx).map(|n| n.to_string()))
                     .into_any_element(),
             ),
-            Trailing::Keys(keys) => Some(Kbd::keystroke(keys).into_any_element()),
-            Trailing::Text(text) => Some(
-                div()
-                    .flex_none()
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
-                    .child(text.clone())
-                    .into_any_element(),
-            ),
+            Trailing::Keys(keys) => Some(if selected {
+                keys_on_accent(keys, &colors).into_any_element()
+            } else {
+                Kbd::keystroke(keys).into_any_element()
+            }),
+            Trailing::Text(text) => {
+                let prod = text.starts_with("PROD");
+                Some(
+                    div()
+                        .flex_none()
+                        .text_size(u(11.5))
+                        .text_color(if prod && !selected {
+                            colors.prod
+                        } else {
+                            meta_color
+                        })
+                        .when(prod, |this| this.font_weight(FontWeight::SEMIBOLD))
+                        .child(text.clone())
+                        .into_any_element(),
+                )
+            }
         };
         h_flex()
             .id(("palette-item", ix))
-            .h(u(32.0))
-            .px(u(12.0))
+            .h(u(34.0))
+            .px(u(10.0))
             .gap(u(10.0))
-            .rounded(u(5.0))
+            .rounded(u(8.0))
             .cursor_pointer()
-            .when(selected, |this| this.bg(colors.selection))
+            .when(selected, |this| this.bg(colors.accent_strong))
             .when(!selected, |this| this.hover(move |s| s.bg(hover)))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.selected = ix;
-                    this.confirm(event.modifiers().secondary(), window, cx);
+                    this.confirm(event.modifiers().secondary(cx), window, cx);
                 }),
             )
             .child(Icon::new(item.icon).size(14.0).color(icon_color))
@@ -1046,22 +1100,18 @@ impl CommandPalette {
             .child(
                 div()
                     .flex_none()
-                    .max_w(u(300.0))
+                    .max_w(u(320.0))
                     .truncate()
-                    .text_color(if item.current {
-                        colors.accent
-                    } else {
-                        colors.text
-                    })
+                    .text_color(title_color)
+                    .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
                     .child(title),
             )
             .children(item.detail.clone().map(|detail| {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(fonts::MONO)
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
+                    .text_size(u(12.0))
+                    .text_color(meta_color)
                     .child(detail)
             }))
             .child(div().flex_1())
@@ -1070,7 +1120,7 @@ impl CommandPalette {
                     .flex_none()
                     .font_family(fonts::MONO)
                     .text_size(u(11.0))
-                    .text_color(colors.text_dim)
+                    .text_color(meta_color)
                     .child(aliases)
             }))
             .children(trailing)
@@ -1099,6 +1149,169 @@ impl CommandPalette {
             )
     }
 
+    /// The right pane: what the selected result is and does, with its buttons.
+    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let pane = v_flex()
+            .w(u(PREVIEW_WIDTH))
+            .flex_none()
+            .h_full()
+            .p(u(16.0))
+            .gap(u(12.0))
+            .bg(colors.panel);
+        let Some(item) = self.items.get(self.selected) else {
+            return pane.child(
+                div()
+                    .text_size(u(12.5))
+                    .text_color(colors.text_faint)
+                    .child("Nothing selected."),
+            );
+        };
+        let scope = self.scope(cx);
+        let subtitle = match (&item.target, &item.detail) {
+            (Target::Action(_), _) => scope
+                .as_ref()
+                .map(|(kind, name)| format!("{} {name}", kind.to_lowercase())),
+            (_, Some(detail)) => Some(detail.clone()),
+            _ => None,
+        }
+        .unwrap_or_else(|| item.group.label().to_string());
+        // An object says what it is (status, age) instead of what Enter does.
+        let facts = match &item.target {
+            Target::Object(target) => Some(object_facts(target, item.kind.as_deref(), cx)),
+            _ => None,
+        };
+        let description = facts
+            .is_none()
+            .then(|| describe(&item.target, scope.is_some()));
+
+        let mut rows: Vec<(&'static str, AnyElement)> = Vec::new();
+        let value = |id: &'static str, text: String| kv_text(id, text);
+        let mono = |id: &'static str, text: String| kv_mono(id, text);
+        let type_label = item
+            .kind
+            .clone()
+            .unwrap_or_else(|| item.group.label().to_string());
+        rows.push(("Type", value("pv-type", type_label)));
+        if let Target::Kind {
+            namespaced, scope, ..
+        } = &item.target
+        {
+            let shown = match (namespaced, scope) {
+                (false, _) => "cluster-wide".to_string(),
+                (true, Scope::All) => "all namespaces".to_string(),
+                (true, Scope::Named(ns)) => ns.clone(),
+                (true, Scope::Active) => {
+                    if self.options.all_namespaces {
+                        "all namespaces".to_string()
+                    } else {
+                        ActiveContext::global(cx)
+                            .namespace
+                            .as_ref()
+                            .map(|ns| ns.to_string())
+                            .unwrap_or_else(|| "all namespaces".into())
+                    }
+                }
+            };
+            rows.push(("Scope", value("pv-scope", shown)));
+        }
+        if let Some(aliases) = &item.aliases {
+            rows.push(("Short names", mono("pv-aliases", aliases.clone())));
+        }
+        match &item.trailing {
+            Trailing::Count(key) => {
+                if let Some(n) = self.count(key, cx) {
+                    rows.push(("Objects", mono("pv-objects", n.to_string())));
+                }
+            }
+            Trailing::Keys(keys) => {
+                rows.push(("Shortcut", Kbd::keystroke(keys).into_any_element()));
+            }
+            Trailing::Text(text) => rows.push(("State", value("pv-state", text.clone()))),
+            Trailing::None => {}
+        }
+        if let Target::Object(target) = &item.target
+            && let Some(ns) = &target.namespace
+        {
+            rows.push(("Namespace", mono("pv-namespace", ns.clone())));
+        }
+        if let Some(Some((status, age))) = facts {
+            if let Some(status) = status {
+                rows.push(("Status", value("pv-status", status)));
+            }
+            rows.push(("Age", value("pv-age", age)));
+        }
+        let card = rows
+            .into_iter()
+            .fold(KvList::new().label_width(88.0), |list, (key, value)| {
+                list.row(key, value)
+            });
+
+        let (verb, split) = self.verb();
+        let buttons = h_flex()
+            .mt_auto()
+            .gap(u(8.0))
+            .justify_end()
+            .when(split, |this| {
+                this.child(
+                    Button::new("preview-split")
+                        .label("Open in split")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm(true, window, cx)),
+                        ),
+                )
+            })
+            .child(
+                Button::new("preview-run")
+                    .primary()
+                    .label(title_case(verb))
+                    .kbd("enter")
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm(false, window, cx))),
+            );
+
+        pane.child(
+            h_flex()
+                .gap(u(10.0))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .size(u(34.0))
+                        .justify_center()
+                        .rounded(u(sizes::RADIUS_CARD))
+                        .bg(colors.accent_soft)
+                        .child(Icon::new(item.icon).size(17.0).color(colors.accent)),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(u(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(u(12.0))
+                                .text_color(colors.text_faint)
+                                .child(subtitle),
+                        ),
+                ),
+        )
+        .when_some(description, |this, description| {
+            this.child(
+                div()
+                    .text_size(u(12.5))
+                    .text_color(colors.text_muted)
+                    .child(description),
+            )
+        })
+        .child(card)
+        .child(buttons)
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let hint = |keys: &str, label: &'static str| {
@@ -1107,23 +1320,17 @@ impl CommandPalette {
                 .child(Kbd::keystroke(keys))
                 .when(!label.is_empty(), |this| this.child(label))
         };
-        let (open, split) = match self.items.get(self.selected).map(|i| &i.target) {
-            Some(Target::Context(_) | Target::ContextIn { .. } | Target::Namespace(_)) => {
-                ("switch", false)
-            }
-            Some(Target::Action(_)) => ("run", false),
-            Some(Target::Filter(_)) => ("filter", false),
-            Some(Target::Mode(_)) => ("list", false),
-            _ => ("open", true),
-        };
+        let (open, split) = self.verb();
+        let empty_prefixed = self.mode != Mode::All && self.text(cx).is_empty();
         h_flex()
+            .h(u(36.0))
+            .flex_none()
             .gap(u(16.0))
             .px(u(14.0))
-            .py(u(8.0))
             .border_t_1()
             .border_color(colors.border_variant)
             .text_size(u(11.5))
-            .text_color(colors.text_dim)
+            .text_color(colors.text_faint)
             .child(hint("enter", open))
             .when(split, |this| {
                 this.child(hint("secondary-enter", "open in split"))
@@ -1138,8 +1345,121 @@ impl CommandPalette {
                     },
                 ))
             })
+            .when(empty_prefixed, |this| {
+                this.child(hint("backspace", "remove mode"))
+            })
             .child(div().flex_1())
             .child(hint("escape", ""))
+    }
+}
+
+/// Width of the preview pane (`.pbody` grid column).
+const PREVIEW_WIDTH: f32 = 330.0;
+/// Height of the results and preview (`.pbody`).
+const BODY_HEIGHT: f32 = 470.0;
+
+/// `resources` → `Resources`.
+fn title_case(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A key badge on the accent fill of the selected row and the primary button.
+fn keys_on_accent(keys: &str, colors: &kubyl_ui::Colors) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(u(5.0))
+        .rounded(u(4.0))
+        .bg(colors.on_accent.opacity(0.18))
+        .font_family(fonts::MONO)
+        .text_size(u(11.0))
+        .line_height(u(15.0))
+        .text_color(colors.on_accent)
+        .child(kubyl_ui::format_keystroke(keys))
+}
+
+/// A loaded object's status (`Running`, `Ready`, `2/3 ready`, `Bound`) and age, from its
+/// store: status only from a whole-object store, age also from a metadata one (the palette's
+/// own counts); `None` when no loaded store holds it.
+fn object_facts(
+    target: &ResourceRef,
+    kind: Option<&str>,
+    cx: &App,
+) -> Option<(Option<String>, String)> {
+    let key = kubyl_resources::object_key(
+        target.namespace.as_deref(),
+        target.name.as_deref().unwrap_or_default(),
+    );
+    let mut metadata = None;
+    let mut whole = None;
+    for store in ResourceStores::all(cx) {
+        let store = store.read(cx);
+        let store_key = store.key();
+        if store_key.cluster != target.cluster || store_key.gvr != target.gvr {
+            continue;
+        }
+        let Some(object) = store.get(&key) else {
+            continue;
+        };
+        if store_key.mode == kubyl_resources::StoreMode::Full {
+            whole = Some(object.clone());
+            break;
+        }
+        metadata.get_or_insert_with(|| object.clone());
+    }
+    let now = jiff::Timestamp::now();
+    if let Some(object) = whole {
+        let status = kubyl_palette_core::facts::object_status(
+            target.gvr.group.as_str(),
+            kind.unwrap_or_default(),
+            &object,
+        );
+        return Some((status, kubyl_resources::format::object_age(&object, now)));
+    }
+    // Metadata only: no spec or status to read a state from (never a made-up `0/0`).
+    let object = metadata?;
+    Some((None, kubyl_resources::format::object_age(&object, now)))
+}
+
+/// One sentence on what confirming `target` does (the preview pane).
+fn describe(target: &Target, has_selection: bool) -> String {
+    match target {
+        Target::View { .. } => "Opens this view of the cluster.".into(),
+        Target::Kind {
+            namespaced, scope, ..
+        } => match (namespaced, scope) {
+            (false, _) => "Opens the list. The kind is cluster-scoped.".into(),
+            (true, Scope::All) => "Opens the list across all namespaces.".into(),
+            (true, Scope::Named(ns)) => format!("Opens the list in namespace {ns}."),
+            (true, Scope::Active) => {
+                "Opens the list in the active namespace. Tab switches to all namespaces.".into()
+            }
+        },
+        Target::Context(_) => "Switches to this cluster and connects to it.".into(),
+        Target::ContextIn {
+            namespace: Some(ns),
+            ..
+        } => format!("Switches to this cluster and opens namespace {ns}."),
+        Target::ContextIn { .. } => "Switches to this cluster and connects to it.".into(),
+        Target::Namespace(Some(ns)) => format!("Makes {ns} the active namespace."),
+        Target::Namespace(None) => "Shows every namespace.".into(),
+        Target::Action(_) if has_selection => "Runs this action on the selection.".into(),
+        Target::Action(_) => "Runs this action where the palette was opened.".into(),
+        Target::Favorite(_) => "Opens this favorite.".into(),
+        Target::AddFavorite { namespace, .. } => {
+            format!("Pins namespace {namespace} to the favorites.")
+        }
+        Target::FavoritesWorkspace(_) => "Opens every favorite of this kind in one table.".into(),
+        Target::Object(_) => "Opens the details of this object.".into(),
+        Target::Filtered { filter, .. } => format!("Opens the list filtered by {filter}."),
+        Target::Filter(_) => "Filters the focused list.".into(),
+        Target::Mode(mode) => format!("Lists {}.", mode.label()),
+        Target::Quit => "Quits Kubyl.".into(),
+        Target::Xray { .. } => "Opens the XRay tree: the object and what it owns.".into(),
+        Target::Notice(message) => message.clone(),
     }
 }
 
@@ -1164,7 +1484,31 @@ impl Render for CommandPalette {
             .text_size(u(13.0))
             .child(self.render_header(cx))
             .child(self.render_chips(cx))
-            .child(self.render_results(cx))
+            .child(
+                h_flex()
+                    .h(u(BODY_HEIGHT))
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_results(cx))
+                    .child(self.render_preview(cx)),
+            )
             .child(self.render_footer(cx))
     }
+}
+
+/// Scopes the active tab (the workspace handles [`ScopeActiveTab`]).
+fn scope_active_tab(
+    cluster: kubyl_core::ClusterId,
+    namespaces: Option<Vec<String>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.dispatch_action(
+        Box::new(kubyl_core::actions::ScopeActiveTab {
+            cluster,
+            namespaces,
+        }),
+        cx,
+    );
 }

@@ -1101,6 +1101,26 @@ pub async fn fetch_all(
     Ok(merge_by_time(lists))
 }
 
+/// The last `lines` lines of one container (`previous`: of its crashed instance), without
+/// following; for previews such as the inspector's crash card.
+pub async fn fetch_tail(
+    client: kube::Client,
+    namespace: String,
+    pod: String,
+    container: String,
+    previous: bool,
+    lines: i64,
+) -> anyhow::Result<Vec<RawLine>> {
+    let api: Api<Pod> = Api::namespaced(client, &namespace);
+    let options = LogOptions {
+        follow: false,
+        since: Since::Start,
+        tail_lines: Some(lines),
+        previous,
+    };
+    Ok(fetch(&api, &pod, &container, &params(&container, &options, false)).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

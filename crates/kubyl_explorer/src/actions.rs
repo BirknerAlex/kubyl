@@ -311,6 +311,47 @@ pub fn access_for(name: &str, target: &ResourceRef) -> Option<AccessQuery> {
     Some(query)
 }
 
+/// The actions the inspector's "More" menu offers for `target` (Restart, Scale…, Delete…):
+/// every action of this crate with a key hint that applies, except Describe (a tab there).
+/// Labels are sentence case; destructive ones come last. Handlers act on the selection.
+pub(crate) fn inspector_actions(
+    target: &ResourceRef,
+    caps: &ClusterCaps,
+) -> Vec<(String, bool, Box<dyn gpui::Action>)> {
+    let mut out: Vec<(String, bool, Box<dyn gpui::Action>)> = defs()
+        .into_iter()
+        .filter(|d| d.hint.is_some() && d.name != "Resource: Describe")
+        .filter(|d| d.resources.is_empty() || d.resources.contains(&target.gvr.resource.as_str()))
+        .filter(|d| !(d.mutating && caps.read_only))
+        .map(|d| {
+            let destructive = matches!(
+                d.name,
+                "Resource: Delete…" | "Pod: Kill" | "Node: Drain…" | "Workload: Rollout Undo…"
+            );
+            let label = sentence_case(d.name.split_once(": ").map_or(d.name, |(_, a)| a));
+            (label, destructive, (d.spec)(d.name).action())
+        })
+        .collect();
+    out.sort_by_key(|(_, destructive, _)| *destructive);
+    out
+}
+
+/// `Rollout Restart` → `Rollout restart`; `YAML` stays.
+fn sentence_case(label: &str) -> String {
+    label
+        .split(' ')
+        .enumerate()
+        .map(|(ix, word)| {
+            if ix == 0 || word.chars().all(|c| !c.is_lowercase()) {
+                word.to_string()
+            } else {
+                word.to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // ----- Helpers -----
 
 /// Runs `f` in the focused window.
@@ -1084,6 +1125,35 @@ mod tests {
         }
         assert!(yaml[0].contains("pw: ••••••••"), "{}", yaml[0]);
         assert!(yaml[0].contains("name: s"));
+    }
+
+    #[test]
+    fn inspector_menu_offers_the_kinds_actions_destructive_last() {
+        let deployment = ResourceRef::object(
+            ClusterId::new("c"),
+            Gvr::new("apps", "v1", "deployments"),
+            Some("web".into()),
+            "api".into(),
+        );
+        let labels = |caps: &ClusterCaps| -> Vec<String> {
+            inspector_actions(&deployment, caps)
+                .into_iter()
+                .map(|(label, _, _)| label)
+                .collect()
+        };
+        let all = labels(&ClusterCaps::default());
+        assert!(all.contains(&"Rollout restart".to_string()), "{all:?}");
+        assert!(all.contains(&"Scale…".to_string()), "{all:?}");
+        assert!(
+            !all.iter()
+                .any(|l| l == "Describe" || l == "Kill" || l == "Cordon")
+        );
+        assert_eq!(all.last().map(String::as_str), Some("Rollout undo…"));
+        let read_only = ClusterCaps {
+            read_only: true,
+            ..Default::default()
+        };
+        assert!(labels(&read_only).is_empty());
     }
 
     #[test]

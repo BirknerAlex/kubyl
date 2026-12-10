@@ -1,4 +1,5 @@
-//! The main window: title bar, sidebar, center panes, right and bottom docks, status bar.
+//! The main window (mockup 01): the floating sidebar, then the toolbar above the center panes,
+//! the right and bottom docks and the status bar.
 
 mod dock;
 pub mod layout;
@@ -12,7 +13,9 @@ use gpui::{
     WeakEntity, Window, actions, div, prelude::*, px,
 };
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
-use kubyl_core::actions::{ActivateDockPanel, OpenSettings, OpenView, ShowNotifications};
+use kubyl_core::actions::{
+    ActivateDockPanel, OpenSettings, OpenView, ScopeActiveTab, ShowNotifications,
+};
 use kubyl_core::{
     ActiveContext, ChromeRegistry, DockPosition, NotificationCenter, StatusBarPosition, TabHandle,
     ViewRegistry, ViewRequest,
@@ -21,7 +24,7 @@ use kubyl_kube::ConnectionManager;
 use kubyl_settings::{Settings, State};
 use kubyl_ui::{
     ActiveColors, AppearanceSettings, Button, IconButton, IconName, Modal, StatusBar,
-    StatusBarText, StatusDot, ThemeChoice, TitleBar, u, v_flex,
+    StatusBarText, StatusDot, ThemeChoice, WindowToolbar, u, v_flex,
 };
 
 pub use dock::Dock;
@@ -51,6 +54,43 @@ actions!(
 );
 
 /// Builds the view for `request`, or a placeholder when no crate provides that kind yet.
+/// Shows `namespaces` in the title bar as the namespace new tabs start in, without re-scoping
+/// other tabs. Several namespaces have no single name: the shown one stays.
+fn set_shown_namespace(namespaces: Vec<String>, cx: &mut App) {
+    if namespaces.len() > 1 {
+        return;
+    }
+    let active = ActiveContext::global(cx).clone();
+    let namespace = namespaces.into_iter().next().map(SharedString::from);
+    if active.namespace != namespace {
+        ActiveContext::set_from_tab(
+            cx,
+            ActiveContext {
+                namespace,
+                ..active
+            },
+        );
+    }
+}
+
+/// Makes `cluster` the title bar's (connecting it) with `namespaces`, like activating a tab of
+/// it: other tabs keep their scope. Several namespaces keep the shown one.
+fn show_scope(cluster: &kubyl_core::ClusterId, namespaces: &[String], cx: &mut App) {
+    match namespaces {
+        [] => kubyl_kube::ui::show_scope(cluster, None, cx),
+        [one] => kubyl_kube::ui::show_scope(cluster, Some(one.clone()), cx),
+        _ => {
+            let context = kubyl_core::TabContext {
+                cluster: cluster.clone(),
+                namespace: kubyl_core::TabNamespace::Keep,
+            };
+            if let Some(manager) = ConnectionManager::try_global(cx) {
+                manager.update(cx, |m, cx| m.follow_tab(&context, cx));
+            }
+        }
+    }
+}
+
 pub fn build_view(request: &ViewRequest, window: &mut Window, cx: &mut App) -> Box<dyn TabHandle> {
     ViewRegistry::build(request, window, cx)
         .unwrap_or_else(|| Box::new(cx.new(|cx| PlaceholderView::for_request(request.clone(), cx))))
@@ -74,7 +114,11 @@ pub struct Workspace {
     right_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
     docks: DockSizes,
+    /// Sidebar | everything else.
     body_state: Entity<ResizableState>,
+    /// Center | right dock.
+    main_state: Entity<ResizableState>,
+    /// Panes / bottom dock.
     center_state: Entity<ResizableState>,
     status_left: Vec<AnyView>,
     status_right: Vec<AnyView>,
@@ -87,6 +131,12 @@ pub struct Workspace {
     /// The title bar's application menus; macOS has the system menu bar instead.
     menu_bar: Option<Entity<gpui_component::menu::AppMenuBar>>,
     _subscriptions: Vec<Subscription>,
+    /// The last selection that switched the right dock to Details.
+    last_selection: Option<String>,
+    /// The tab whose view published the current selection.
+    selection_tab: Option<gpui::EntityId>,
+    /// The active tab as of the last render.
+    active_tab: Option<gpui::EntityId>,
 }
 
 struct DockSizes {
@@ -138,7 +188,20 @@ impl Workspace {
         let latest = NotificationCenter::global(cx).latest_id();
         let subscriptions = vec![
             cx.observe_global_in::<NotificationCenter>(window, Self::show_new_notifications),
-            cx.observe_global::<ActiveContext>(|_, cx| cx.notify()),
+            cx.observe_global_in::<ActiveContext>(window, Self::active_context_changed),
+            // A new selection (an object, a release, a context) shows the Details panel.
+            cx.observe_global::<kubyl_resources::selection::ResourceSelection>(|this, cx| {
+                let key = kubyl_resources::selection::ResourceSelection::global(cx)
+                    .primary()
+                    .map(|s| format!("{:?}", s.target));
+                // Only the focused view publishes: the selection belongs to the active tab.
+                this.selection_tab = key.as_ref().and_then(|_| this.active_tab_id(cx));
+                this.selection_changed(key, cx);
+            }),
+            cx.observe_global::<kubyl_core::Inspector>(|this, cx| {
+                let key = kubyl_core::Inspector::current(cx).map(|d| d.title.to_string());
+                this.selection_changed(key, cx);
+            }),
             // Tabs follow when their cluster's id changes (grouped contexts).
             cx.observe_global_in::<kubyl_core::ClusterIds>(window, |this, window, cx| {
                 for pane in this.center.panes() {
@@ -167,6 +230,7 @@ impl Workspace {
                 bottom: layout.bottom_dock,
             },
             body_state: cx.new(|_| ResizableState::default()),
+            main_state: cx.new(|_| ResizableState::default()),
             center_state: cx.new(|_| ResizableState::default()),
             status_left,
             status_right,
@@ -178,6 +242,9 @@ impl Workspace {
             menu_bar: (!cfg!(target_os = "macos"))
                 .then(|| gpui_component::menu::AppMenuBar::new(cx)),
             _subscriptions: subscriptions,
+            last_selection: None,
+            selection_tab: None,
+            active_tab: None,
         };
         focus_pane(&this.active_pane, window, cx);
         this
@@ -288,6 +355,133 @@ impl Workspace {
             .update(cx, |pane, cx| pane.add_item(item, true, window, cx));
     }
 
+    /// The scope card, the pickers and recent scopes change the active tab's scope only: a list
+    /// re-scopes its namespaces or moves to the other cluster in place; a tab of one object opens
+    /// the cluster's Overview next to it; a tab without a scope (Welcome, Settings) just makes
+    /// the cluster the one new tabs open in.
+    fn scope_active_tab(
+        &mut self,
+        action: &ScopeActiveTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = ConnectionManager::try_global(cx) else {
+            return;
+        };
+        let cluster = action.cluster.clone();
+        let pane = self.active_pane.clone();
+        let item = pane.read(cx).active_item().map(|i| i.boxed_clone());
+        let request = item.as_ref().and_then(|i| i.view_request(cx));
+        let target = request.as_ref().and_then(|r| r.target.clone());
+        let tab_cluster = target
+            .as_ref()
+            .map(|t| t.cluster.clone())
+            .filter(|c| !c.as_str().is_empty());
+        let scoped = item.as_ref().and_then(|i| i.scope_namespaces(cx));
+
+        if tab_cluster.as_ref() == Some(&cluster) {
+            let Some(namespaces) = action.namespaces.clone() else {
+                return;
+            };
+            match (&item, scoped) {
+                (Some(item), Some(_)) => {
+                    item.set_scope_namespaces(namespaces, window, cx);
+                    self.followed_tab = None;
+                    self.follow_active_tab(cx);
+                }
+                // Overview, Nodes, one object: the namespace new tabs start in.
+                _ => set_shown_namespace(namespaces, cx),
+            }
+            cx.notify();
+            return;
+        }
+
+        let namespaces = action.namespaces.clone().unwrap_or_else(|| {
+            manager
+                .read(cx)
+                .initial_namespace(&cluster)
+                .into_iter()
+                .collect()
+        });
+        let movable = target.filter(|t| t.name.is_none() && tab_cluster.is_some());
+        match (request, movable) {
+            // A list or a cluster view: the same view in the other cluster, in place.
+            (Some(request), Some(mut target)) => {
+                target.cluster = cluster;
+                target.namespace = match namespaces.as_slice() {
+                    [one] => Some(one.clone()),
+                    _ => None,
+                };
+                let request = ViewRequest::for_resource(request.kind, target);
+                let new = build_view(&request, window, cx);
+                if new.scope_namespaces(cx).is_some() {
+                    new.set_scope_namespaces(namespaces, window, cx);
+                }
+                pane.update(cx, |pane, cx| pane.replace_active(new, window, cx));
+                self.followed_tab = None;
+                self.follow_active_tab(cx);
+            }
+            // One object of another cluster, or Welcome: the cluster's Overview, next to the
+            // object or in Welcome's place.
+            (Some(request), None)
+                if tab_cluster.is_some() || request.kind == kubyl_core::ViewKind::Welcome =>
+            {
+                show_scope(&cluster, &namespaces, cx);
+                let overview = ViewRequest::for_resource(
+                    kubyl_core::ViewKind::Overview,
+                    kubyl_core::ResourceRef::list(cluster, kubyl_core::Gvr::new("", "", ""), None),
+                );
+                if request.kind == kubyl_core::ViewKind::Welcome {
+                    let new = build_view(&overview, window, cx);
+                    pane.update(cx, |pane, cx| pane.replace_active(new, window, cx));
+                } else {
+                    self.open(&overview, window, cx);
+                }
+            }
+            // A tab without a scope (Settings): the cluster new tabs open in.
+            _ => show_scope(&cluster, &namespaces, cx),
+        }
+        cx.notify();
+    }
+
+    /// Picking a cluster while the pane only shows Welcome lands on that cluster's Overview:
+    /// Welcome is for setting up, not for a connected cluster.
+    fn active_context_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if ActiveContext::follows_tab(cx)
+            || !kubyl_core::ViewRegistry::is_registered(cx, &kubyl_core::ViewKind::Overview)
+        {
+            return;
+        }
+        let Some(cluster) = ActiveContext::global(cx)
+            .cluster
+            .as_ref()
+            .map(|c| c.id.clone())
+        else {
+            return;
+        };
+        let pane = self.active_pane.clone();
+        let items = pane.read(cx).items();
+        let only_welcome = !items.is_empty()
+            && items.iter().all(|item| {
+                item.view_request(cx).map(|r| r.kind) == Some(kubyl_core::ViewKind::Welcome)
+            });
+        if !only_welcome {
+            return;
+        }
+        let count = items.len();
+        let request = ViewRequest::for_resource(
+            kubyl_core::ViewKind::Overview,
+            kubyl_core::ResourceRef::list(cluster, kubyl_core::Gvr::new("", "", ""), None),
+        );
+        self.open(&request, window, cx);
+        pane.update(cx, |pane, cx| {
+            for index in (0..count).rev() {
+                pane.close(index, window, cx);
+            }
+        });
+    }
+
     fn show_new_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new: Vec<_> = NotificationCenter::global(cx)
             .since(self.toasts_shown)
@@ -326,6 +520,54 @@ impl Workspace {
         }
         self.save_layout(window, cx);
         cx.notify();
+    }
+
+    fn active_tab_id(&self, cx: &App) -> Option<gpui::EntityId> {
+        self.active_pane
+            .read(cx)
+            .active_item()
+            .map(|item| item.entity_id())
+    }
+
+    /// Another tab became active: its selection, not the previous tab's, drives the Details
+    /// panel and the actions. A view publishes its own again when it takes focus.
+    fn active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_tab_id(cx);
+        if active == self.active_tab {
+            return;
+        }
+        self.active_tab = active;
+        if self.selection_tab.is_none() || self.selection_tab == active {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let stale = this
+                .read_with(cx, |ws, _| {
+                    ws.selection_tab.is_some() && ws.selection_tab != ws.active_tab
+                })
+                .unwrap_or(false);
+            if stale {
+                use kubyl_resources::selection::ResourceSelection;
+                let caps = ResourceSelection::global(cx).caps.clone();
+                ResourceSelection::set(
+                    cx,
+                    ResourceSelection {
+                        items: Vec::new(),
+                        caps,
+                    },
+                );
+            }
+        });
+    }
+
+    fn selection_changed(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        if key.is_none() || key == self.last_selection {
+            return;
+        }
+        self.last_selection = key;
+        self.right_dock
+            .update(cx, |dock, cx| dock.follow_selection("details", cx));
     }
 
     /// Shows the dock holding the panel `id`, activates the panel and focuses it.
@@ -369,13 +611,18 @@ impl Workspace {
     fn sync_dock_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = Self::rem_scale(window);
         let body = self.body_state.read(cx).sizes().clone();
-        if let [sidebar, _, right] = body.as_slice() {
-            if self.docks.sidebar.visible && *sidebar > px(0.0) {
-                self.docks.sidebar.size = f32::from(*sidebar) / scale;
-            }
-            if self.docks.right.visible && *right > px(0.0) {
-                self.docks.right.size = f32::from(*right) / scale;
-            }
+        if let [sidebar, _] = body.as_slice()
+            && self.docks.sidebar.visible
+            && *sidebar > px(0.0)
+        {
+            self.docks.sidebar.size = f32::from(*sidebar) / scale;
+        }
+        let main = self.main_state.read(cx).sizes().clone();
+        if let [_, right] = main.as_slice()
+            && self.docks.right.visible
+            && *right > px(0.0)
+        {
+            self.docks.right.size = f32::from(*right) / scale;
         }
         let center = self.center_state.read(cx).sizes().clone();
         if let [_, bottom] = center.as_slice()
@@ -403,40 +650,27 @@ impl Workspace {
     fn render_status_bar(&self, cx: &mut Context<Self>) -> StatusBar {
         let colors = cx.colors().clone();
         let context = ActiveContext::global(cx).clone();
-        let cluster = match &context.cluster {
+        let connection = match &context.cluster {
             Some(cluster) => div()
                 .flex()
                 .items_center()
                 .gap(u(5.0))
-                .text_color(colors.text)
                 .child(StatusDot::new(if cluster.connected {
                     colors.green
                 } else {
                     colors.red
                 }))
-                .child(cluster.name.clone())
+                .child(if cluster.connected {
+                    "Connected"
+                } else {
+                    "Disconnected"
+                })
                 .into_any_element(),
             None => StatusBarText::new("No cluster")
                 .icon(IconName::ShipWheel, None)
                 .into_any_element(),
         };
-        let mut bar = StatusBar::new()
-            .left(
-                IconButton::new("toggle-sidebar", IconName::Columns)
-                    .icon_size(13.0)
-                    .toggled(self.docks.sidebar.visible)
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleLeftDock), cx)),
-            )
-            .left(cluster)
-            .left(
-                StatusBarText::new(
-                    context
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| SharedString::new_static("all namespaces")),
-                )
-                .icon(IconName::Folder, None),
-            );
+        let mut bar = StatusBar::new().left(connection);
         for item in &self.status_left {
             bar = bar.left(item.clone());
         }
@@ -449,23 +683,61 @@ impl Workspace {
                 .toggled(self.docks.bottom.visible)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleBottomDock), cx)),
         )
-        .right(
-            IconButton::new("toggle-right-dock", IconName::PanelRight)
-                .icon_size(13.0)
-                .toggled(self.docks.right.visible)
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleRightDock), cx)),
-        )
-        .right(
-            div()
-                .font_family(kubyl_ui::fonts::MONO)
-                .text_size(u(11.5))
-                .child("kube-rs · GPUI"),
-        )
     }
 
-    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The toolbar above the panes: the active tab's title, the scope as subtitle, ⌘K, the bell
+    /// and the dock toggles.
+    fn render_toolbar(&self, unread: usize, cx: &mut Context<Self>) -> WindowToolbar {
+        let context = ActiveContext::global(cx).clone();
+        let title = self
+            .active_pane
+            .read(cx)
+            .active_item()
+            .map(|item| item.title(cx))
+            .unwrap_or_else(|| SharedString::new_static("Kubyl"));
+        let subtitle = context.cluster.as_ref().map(|cluster| {
+            let namespace = context.namespace.as_deref().unwrap_or("all namespaces");
+            SharedString::from(format!("{} · {namespace}", cluster.name))
+        });
+        WindowToolbar::new(title)
+            .subtitle(subtitle)
+            .unread(unread)
+            .menu_bar(self.menu_bar.clone())
+            .inset_traffic_lights(!self.docks.sidebar.visible)
+            .end_child(
+                IconButton::new("toggle-sidebar", IconName::Columns)
+                    .icon_size(14.0)
+                    .toggled(self.docks.sidebar.visible)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleLeftDock), cx)),
+            )
+            .end_child(
+                IconButton::new("toggle-right-dock", IconName::PanelRight)
+                    .icon_size(14.0)
+                    .toggled(self.docks.right.visible)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleRightDock), cx)
+                    }),
+            )
+    }
+
+    fn render_body(
+        &mut self,
+        toolbar: WindowToolbar,
+        status_bar: StatusBar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let main_column = |content: AnyElement| {
+            v_flex()
+                .size_full()
+                .min_w_0()
+                .child(toolbar)
+                .child(div().flex_1().min_h_0().flex().child(content))
+                .child(status_bar)
+        };
         if let Some(zoomed) = self.zoomed.as_ref().and_then(|z| z.upgrade()) {
-            return div().flex_1().min_h_0().child(zoomed).into_any_element();
+            return main_column(div().size_full().child(zoomed).into_any_element())
+                .into_any_element();
         }
         let scale = Self::rem_scale(window);
         let size = |dock: &DockLayout| -> Pixels { px(dock.size * scale) };
@@ -486,6 +758,18 @@ impl Workspace {
                     .visible(self.docks.bottom.visible)
                     .child(self.bottom_dock.clone()),
             );
+        let main = h_resizable("workspace-main")
+            .with_state(&self.main_state)
+            .on_resize(on_resize.clone())
+            .child(resizable_panel().child(center))
+            .child(
+                resizable_panel()
+                    .size(size(&self.docks.right))
+                    .size_range(px(220.0 * scale)..px(720.0 * scale))
+                    .flex_none()
+                    .visible(self.docks.right.visible)
+                    .child(self.right_dock.clone()),
+            );
         h_resizable("workspace-body")
             .with_state(&self.body_state)
             .on_resize(on_resize)
@@ -497,15 +781,7 @@ impl Workspace {
                     .visible(self.docks.sidebar.visible)
                     .child(self.sidebar.clone()),
             )
-            .child(resizable_panel().child(center))
-            .child(
-                resizable_panel()
-                    .size(size(&self.docks.right))
-                    .size_range(px(220.0 * scale)..px(720.0 * scale))
-                    .flex_none()
-                    .visible(self.docks.right.visible)
-                    .child(self.right_dock.clone()),
-            )
+            .child(resizable_panel().child(main_column(main.into_any_element())))
             .into_any_element()
     }
 
@@ -598,13 +874,60 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         kubyl_ui::apply_zoom(window, cx);
+        // Publish the active tab's view (the sidebar highlights it).
+        let active = self
+            .active_pane
+            .read(cx)
+            .active_item()
+            .and_then(|item| item.view_request(cx));
+        if kubyl_core::ActiveView::get(cx) != active.as_ref() {
+            cx.defer(move |cx| cx.set_global(kubyl_core::ActiveView(active)));
+        }
+        // Panes showing different scopes name theirs in the tab bar.
+        let panes = self.center.panes();
+        let keys: Vec<_> = panes
+            .iter()
+            .filter_map(|pane| {
+                pane.read(cx)
+                    .active_item()
+                    .and_then(|item| pane::scope_key(item, cx))
+            })
+            .collect();
+        let differ = |part: fn(&(kubyl_core::ClusterId, String)) -> &str| {
+            keys.iter().any(|k| part(k) != part(&keys[0]))
+        };
+        let (clusters, namespaces) = if panes.len() > 1 && !keys.is_empty() {
+            (differ(|k| k.0.as_str()), differ(|k| k.1.as_str()))
+        } else {
+            (false, false)
+        };
+        let mixed = pane::MixedScopes {
+            active: (clusters || namespaces).then(|| self.active_pane.entity_id()),
+            focused: (panes.len() > 1).then(|| self.active_pane.entity_id()),
+            clusters,
+            namespaces,
+        };
+        if cx.try_global::<pane::MixedScopes>() != Some(&mixed) {
+            cx.defer(move |cx| cx.set_global(mixed));
+        }
+        // And its namespaces (the scope card and the namespace picker show them).
+        let namespaces = kubyl_core::TabNamespaces(
+            self.active_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.scope_namespaces(cx)),
+        );
+        if cx.try_global::<kubyl_core::TabNamespaces>() != Some(&namespaces) {
+            cx.defer(move |cx| cx.set_global(namespaces));
+        }
+        self.active_tab_changed(cx);
         let colors = cx.colors().clone();
-        let context = ActiveContext::global(cx).clone();
         let unread = NotificationCenter::global(cx)
             .latest_id()
             .saturating_sub(self.history_seen) as usize;
-        let body = self.render_body(window, cx);
+        let toolbar = self.render_toolbar(unread, cx);
         let status_bar = self.render_status_bar(cx);
+        let body = self.render_body(toolbar, status_bar, window, cx);
         let overlay = self.render_overlay(cx);
 
         v_flex()
@@ -635,6 +958,9 @@ impl Render for Workspace {
                 this.activate_dock_panel(&action.0, window, cx)
             }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, action: &ScopeActiveTab, window, cx| {
+                this.scope_active_tab(action, window, cx)
+            }))
             .on_action(|_: &ZoomIn, _, cx| kubyl_ui::zoom(cx, Some(1.0)))
             .on_action(|_: &ZoomOut, _, cx| kubyl_ui::zoom(cx, Some(-1.0)))
             .on_action(|_: &ResetZoom, _, cx| kubyl_ui::zoom(cx, None))
@@ -693,15 +1019,7 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .child(kubyl_ui::SelectionFrame)
-            .child(
-                TitleBar::new()
-                    .cluster(context.cluster.clone())
-                    .namespace(context.namespace.clone())
-                    .unread(unread)
-                    .menu_bar(self.menu_bar.clone()),
-            )
             .child(div().flex_1().min_h_0().flex().child(body))
-            .child(status_bar)
             .children(overlay)
     }
 }
@@ -724,12 +1042,7 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext, layout: WorkspaceLayout) -> gpui::WindowHandle<Workspace> {
-        cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| Workspace::new(layout, window, cx))
-            })
-            .unwrap()
-        })
+        cx.add_window(|window, cx| Workspace::new(layout, window, cx))
     }
 
     #[gpui::test]

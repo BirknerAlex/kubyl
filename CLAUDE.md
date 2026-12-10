@@ -1,9 +1,9 @@
 # Kubyl
 
-Native Kubernetes desktop client (macOS, Windows, Linux) in Rust on GPUI, styled like Zed.
+Native Kubernetes desktop client (macOS, Windows, Linux) in Rust on GPUI, with its own design system (Graphite and Paper themes, Indigo accent).
 
 - Plans: start with `plans/README.md` (architecture, conventions, crate ownership), then the phase file you were given. Keep its checkboxes, **Status** line and **Handoff log** current.
-- Mockups: https://claude.ai/artifact/VfLbzAtjsCjQJgVM1cEW4H (source: `design/mockups/generate.py`). New UI must match its board.
+- Mockups: `design/mockups/` (open `index.html`; source: `01-pods.html` and `build.py`). New UI must match them; screens without a mockup follow the patterns of the closest one. Design rules: "Design system" in `plans/README.md`.
 - Logo and icons: `assets/logo/` (regenerate with `python3 assets/logo/generate.py`, needs `rsvg-convert`).
 - Never depend on GPL crates from Zed (`editor`, `workspace`, `terminal_view`…). `cargo deny check` enforces this.
 - No network or blocking calls on the UI thread. Kube work runs on the Tokio runtime from `kubyl_core`.

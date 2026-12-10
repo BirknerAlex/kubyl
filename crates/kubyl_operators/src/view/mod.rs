@@ -11,27 +11,27 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
-    IntoElement, KeyBinding, Render, ScrollStrategy, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window, actions, div, prelude::*,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
+    KeyBinding, Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    Window, actions, div, prelude::*,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use kubyl_core::Tone;
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
     ActionRegistry, ActionSpec, ActiveContext, ClusterId, Gvr, ResourceRef, TabView, ViewKind,
     ViewRegistry, ViewRequest,
 };
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{ActiveColors, Colors, IconName, Segment, Segmented, fonts, sizes, u, v_flex};
 
 use crate::service::{Availability, Olm, OlmLease, Snapshot};
-use crate::widgets;
 use kubyl_helm::releases::ReleasesView;
 use kubyl_helm::service::Helm;
 
 pub(crate) use installed::Instances;
 
-/// `ViewKind::Custom` of the Helm Releases sidebar row: it opens the Operators tab on its Helm
+/// `ViewKind::Custom` of the Helm releases sidebar row: it opens the Operators tab on its Helm
 /// releases sub-tab.
 pub const HELM_KIND: &str = "helm_releases";
 
@@ -112,11 +112,11 @@ impl SubTab {
 
     fn placeholder(self) -> &'static str {
         match self {
-            SubTab::Installed => "Filter operators",
-            SubTab::Plans => "Filter install plans",
-            SubTab::Subscriptions => "Filter subscriptions",
-            SubTab::Helm => "Filter releases, charts, namespaces",
-            SubTab::Extensions => "Filter extensions",
+            SubTab::Installed => "Filter operators…",
+            SubTab::Plans => "Filter install plans…",
+            SubTab::Subscriptions => "Filter subscriptions…",
+            SubTab::Helm => "Filter releases…",
+            SubTab::Extensions => "Filter extensions…",
         }
     }
 
@@ -161,7 +161,7 @@ pub(crate) fn init(cx: &mut App) {
             cx.new(|cx| OperatorsView::new(cluster, window, cx)),
         ))
     });
-    // The Helm Releases row: the Operators tab on Helm releases (an open one switches).
+    // The Helm releases row: the Operators tab on Helm releases (an open one switches).
     ViewRegistry::register(
         cx,
         ViewKind::Custom(HELM_KIND.into()),
@@ -370,7 +370,7 @@ pub struct OperatorsView {
 
 impl OperatorsView {
     pub fn new(cluster: ClusterId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter operators"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter operators…"));
         let mut subscriptions = vec![cx.subscribe_in(
             &filter,
             window,
@@ -522,6 +522,10 @@ impl OperatorsView {
 
     pub(crate) fn set_tab(&mut self, tab: SubTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
+            // The release details live in the dock: leaving Helm hands the panel back.
+            if self.tab == SubTab::Helm {
+                self.helm.update(cx, |helm, cx| helm.hide_details(cx));
+            }
             self.tab = tab;
             self.keys.clear();
             self.scroll = UniformListScrollHandle::new();
@@ -572,31 +576,15 @@ impl OperatorsView {
             .min_w_0()
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The view bar, in the order every view uses: the sub-tab switcher (its counts), Helm's
+    /// status chips, the filter (it shrinks first), then the buttons.
+    fn render_toolbar(&self, switcher: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
-        let summary = self.summary(cx);
         let focused = false;
-        let input = h_flex()
+        let input = kubyl_ui::filter_field(focused, &colors)
             .id("operators-filter")
-            .flex_none()
-            .w(u(230.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.5))
-            .child(
-                Icon::new(IconName::Search)
-                    .size(12.0)
-                    .color(colors.text_dim),
-            )
+            .flex_1()
+            .min_w(u(120.0))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.filter)
@@ -607,121 +595,45 @@ impl OperatorsView {
         let cluster = self.cluster.clone();
         let helm = self.tab == SubTab::Helm;
         let show_hub = !helm && self.has_olm(cx) && self.snapshot(cx).is_some_and(|s| s.v0);
-        h_flex()
-            .flex_none()
-            .h(u(40.0))
-            .px(u(12.0))
-            .gap(u(8.0))
+        let chips = helm.then(|| self.helm.update(cx, |helm, cx| helm.status_chips(cx)));
+        kubyl_ui::view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(
-                Icon::new(if helm {
-                    IconName::Anchor
-                } else {
-                    IconName::Blocks
-                })
-                .size(14.0)
-                .color(colors.accent),
-            )
-            .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(
-                if self.tab == SubTab::Helm {
-                    "Helm releases"
-                } else {
-                    "Operators"
-                },
-            ))
-            .child(div().text_color(colors.text_dim).child("·"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.text_dim)
-                    .child(summary),
-            )
+            .child(div().flex_none().child(switcher))
+            .when_some(chips, |this, chips| {
+                this.child(kubyl_ui::vsep(&colors)).child(chips)
+            })
+            .child(kubyl_ui::vsep(&colors))
             .child(input)
             .when(helm, |this| {
                 let cluster = self.cluster.clone();
                 this.child(
-                    kubyl_ui::Button::new("browse-charts")
-                        .primary()
-                        .icon(IconName::Store)
-                        .label("Browse charts")
-                        .on_click(move |_, window, cx| {
-                            kubyl_helm::charts::open(&cluster, window, cx)
-                        }),
+                    div().flex_none().child(
+                        kubyl_ui::Button::new("browse-charts")
+                            .icon(IconName::Store)
+                            .label("Browse charts")
+                            .on_click(move |_, window, cx| {
+                                kubyl_helm::charts::open(&cluster, window, cx)
+                            }),
+                    ),
                 )
             })
             .when(show_hub, |this| {
                 this.child(
-                    kubyl_ui::Button::new("browse-operatorhub")
-                        .primary()
-                        .icon(IconName::Store)
-                        .label("Browse OperatorHub")
-                        .on_click(move |_, window, cx| crate::hub::open(&cluster, window, cx)),
+                    div().flex_none().child(
+                        kubyl_ui::Button::new("browse-operatorhub")
+                            .primary()
+                            .icon(IconName::Store)
+                            .label("Browse OperatorHub")
+                            .on_click(move |_, window, cx| crate::hub::open(&cluster, window, cx)),
+                    ),
                 )
             })
             .into_any_element()
     }
 
-    fn summary(&self, cx: &App) -> String {
-        if self.tab == SubTab::Helm {
-            return kubyl_helm::releases::summary(&self.cluster, cx);
-        }
-        let Some(snapshot) = self.snapshot(cx) else {
-            return String::new();
-        };
-        let version = match (snapshot.v0, snapshot.v1) {
-            (true, true) => "OLM v0 and v1",
-            (true, false) => "OLM v0",
-            (false, true) => "OLM v1",
-            (false, false) => "no OLM",
-        };
-        match self.tab {
-            SubTab::Installed => {
-                let counts = crate::olm::join::Counts::of(&snapshot.operators);
-                let mut parts = vec![
-                    version.to_string(),
-                    format!("{} installed", counts.installed),
-                ];
-                if counts.waiting > 0 {
-                    parts.push(format!("{} waiting for approval", counts.waiting));
-                }
-                if counts.failing > 0 {
-                    parts.push(format!("{} failing", counts.failing));
-                }
-                parts.join(" · ")
-            }
-            SubTab::Plans => format!(
-                "{version} · {} install plans · {} waiting",
-                snapshot.plans.len(),
-                snapshot.pending_plans()
-            ),
-            SubTab::Subscriptions => {
-                let failing = snapshot
-                    .subscriptions
-                    .iter()
-                    .filter(|s| s.failure().is_some())
-                    .count();
-                let mut text =
-                    format!("{version} · {} subscriptions", snapshot.subscriptions.len());
-                if failing > 0 {
-                    text.push_str(&format!(" · {failing} failing"));
-                }
-                text
-            }
-            SubTab::Extensions => format!(
-                "{} ClusterExtensions · {} ClusterCatalogs",
-                snapshot.extensions.len(),
-                snapshot.cluster_catalogs.len()
-            ),
-            SubTab::Helm => unreachable!(),
-        }
-    }
-
+    /// The sub-tabs as a segmented control, like the Alerts / Silences / Rules switcher.
     fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
         let snapshot = self.snapshot(cx);
         let has_olm = self.has_olm(cx);
         let helm_count = Helm::global(cx)
@@ -732,9 +644,14 @@ impl OperatorsView {
                    tab: SubTab,
                    icon: IconName,
                    label: &'static str,
-                   badge: Option<(String, Option<gpui::Hsla>)>,
+                   badge: Option<(String, Tone)>,
                    cx: &mut Context<Self>| {
-            widgets::sub_tab(id, icon, label, badge, self.tab == tab, &colors)
+            Segment::new(id, label)
+                .icon(icon)
+                .when_some(badge, |this, (count, tone)| {
+                    this.count(count).count_tone(tone)
+                })
+                .selected(self.tab == tab)
                 .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
                 .into_any_element()
         };
@@ -744,10 +661,19 @@ impl OperatorsView {
             SubTab::Installed,
             IconName::Blocks,
             "Installed",
-            snapshot
-                .as_ref()
-                .filter(|s| s.v0 && !s.loading)
-                .map(|s| (s.operators.len().to_string(), None)),
+            // The count says what needs a look: red with failing operators, amber while
+            // one waits for approval.
+            snapshot.as_ref().filter(|s| s.v0 && !s.loading).map(|s| {
+                let counts = crate::olm::join::Counts::of(&s.operators);
+                let tone = if counts.failing > 0 {
+                    Tone::Bad
+                } else if counts.waiting > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Neutral
+                };
+                (counts.installed.to_string(), tone)
+            }),
             cx,
         ));
         if has_olm && v0 {
@@ -757,7 +683,7 @@ impl OperatorsView {
                 SubTab::Plans,
                 IconName::ListChecks,
                 "Install plans",
-                (pending > 0).then(|| (format!("{pending} pending"), Some(colors.yellow))),
+                (pending > 0).then(|| (format!("{pending} pending"), Tone::Warning)),
                 cx,
             ));
             tabs.push(tab(
@@ -765,10 +691,11 @@ impl OperatorsView {
                 SubTab::Subscriptions,
                 IconName::List,
                 "Subscriptions",
-                snapshot
-                    .as_ref()
-                    .filter(|s| !s.loading)
-                    .map(|s| (s.subscriptions.len().to_string(), None)),
+                snapshot.as_ref().filter(|s| !s.loading).map(|s| {
+                    let failing = s.subscriptions.iter().any(|s| s.failure().is_some());
+                    let tone = if failing { Tone::Bad } else { Tone::Neutral };
+                    (s.subscriptions.len().to_string(), tone)
+                }),
                 cx,
             ));
         }
@@ -777,7 +704,7 @@ impl OperatorsView {
             SubTab::Helm,
             IconName::Anchor,
             "Helm releases",
-            helm_count.map(|n| (n.to_string(), None)),
+            helm_count.map(|n| (n.to_string(), Tone::Neutral)),
             cx,
         ));
         if snapshot.as_ref().is_some_and(|s| s.v1) {
@@ -788,7 +715,7 @@ impl OperatorsView {
                 "Extensions",
                 snapshot
                     .as_ref()
-                    .map(|s| (s.extensions.len().to_string(), None)),
+                    .map(|s| (s.extensions.len().to_string(), Tone::Neutral)),
                 cx,
             ));
         }
@@ -801,15 +728,7 @@ impl OperatorsView {
         if !valid && snapshot.is_some() {
             self.clone_tab_reset(window, cx);
         }
-        h_flex()
-            .flex_none()
-            .h(u(34.0))
-            .px(u(8.0))
-            .gap(u(2.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .children(tabs)
-            .into_any_element()
+        Segmented::new().children(tabs).into_any_element()
     }
 
     fn clone_tab_reset(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -995,9 +914,9 @@ impl Focusable for OperatorsView {
 
 impl TabView for OperatorsView {
     fn tab_title(&self, cx: &App) -> SharedString {
-        // Like the toolbar: the Helm releases sub-tab is the Helm Releases row's tab.
+        // Like the toolbar: the Helm releases sub-tab is the Helm releases row's tab.
         let base = if self.tab == SubTab::Helm {
-            "Helm Releases"
+            "Helm releases"
         } else {
             "Operators"
         };
@@ -1037,8 +956,8 @@ impl Render for OperatorsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.check_pending(window, cx);
         let colors: Colors = cx.colors().clone();
-        let toolbar = self.render_toolbar(cx);
         let tabs = self.render_tabs(window, cx);
+        let toolbar = self.render_toolbar(tabs, cx);
         let availability = self.availability(cx);
         let blocking = self
             .tab
@@ -1073,7 +992,6 @@ impl Render for OperatorsView {
             .text_size(u(sizes::UI_FONT))
             .map(|this| self.bind_actions(this, cx))
             .child(toolbar)
-            .child(tabs)
             .child(div().flex_1().min_h_0().flex().child(body))
             .child(kubyl_ui::KeyHints::new(hints))
     }

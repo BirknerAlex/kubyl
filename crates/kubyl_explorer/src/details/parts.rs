@@ -1,9 +1,9 @@
-//! Building blocks of the resource-view sections (phase 24): labelled rows, cards, CEL blocks,
-//! state labels and links, with selectable text whose ids come from the call site.
+//! Building blocks of the resource-view sections (phase 24): labelled rows, item boxes, CEL
+//! blocks and links, with selectable text whose ids come from the call site.
 
 use gpui::{ElementId, IntoElement, SharedString, div, prelude::*};
-use kubyl_core::{ResourceRef, Tone};
-use kubyl_ui::{Colors, Selectable, StatusDot, fonts, h_flex, tone_color, u, v_flex};
+use kubyl_core::ResourceRef;
+use kubyl_ui::{Colors, Selectable, fonts, h_flex, u, v_flex};
 
 use super::link;
 
@@ -52,7 +52,8 @@ pub(super) fn mono_at(ix: usize, value: impl Into<SharedString>, color: gpui::Hs
         .child(Selectable::new(id, value))
 }
 
-/// A label and a value element, aligned like the details' key/value rows.
+/// A label and a value element inside an item's box ([`card`]); a group of facts on its own
+/// is a [`kubyl_ui::KvList`].
 pub(super) fn kv_row(
     label: impl Into<SharedString>,
     width: f32,
@@ -69,7 +70,7 @@ pub(super) fn kv_row(
             div()
                 .flex_none()
                 .w(u(width))
-                .text_color(colors.text_dim)
+                .text_color(colors.text_faint)
                 .child(Selectable::new(
                     ElementId::Name(format!("kv-{label}").into()),
                     label,
@@ -109,21 +110,6 @@ pub(super) fn cel(id: impl Into<ElementId>, expression: &str, colors: &Colors) -
         .child(Selectable::new(id, expression.to_string()))
 }
 
-/// A state with its tone's dot and color.
-pub(super) fn state(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    tone: Tone,
-    colors: &Colors,
-) -> impl IntoElement {
-    let color = tone_color(tone, colors);
-    h_flex()
-        .flex_none()
-        .gap(u(5.0))
-        .child(StatusDot::new(color))
-        .child(div().text_color(color).child(Selectable::new(id, label)))
-}
-
 /// A monospace link to an object.
 pub(super) fn mono_link(
     id: impl Into<SharedString>,
@@ -139,10 +125,10 @@ pub(super) fn mono_link(
         .child(link(id, label, target, colors))
 }
 
-/// A dimmed line for "nothing here".
+/// An inline note for "nothing here": one 12 px `text-3` line (never inside a card).
 #[track_caller]
 pub(super) fn empty(message: impl Into<SharedString>, colors: &Colors) -> gpui::Div {
-    text(message, colors.text_dim).text_size(u(12.0))
+    text(message, colors.text_faint).text_size(u(12.0))
 }
 
 /// A section's list.

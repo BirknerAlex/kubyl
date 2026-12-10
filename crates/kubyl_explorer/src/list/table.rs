@@ -6,20 +6,20 @@ use gpui::{
     AnyElement, Context, ElementId, Focusable as _, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, SharedString, Window, div, prelude::*, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use kubyl_core::Tone;
 use kubyl_core::{ActionRegistry, Align, CellButton, CellValue, ColumnDef, ColumnWidth};
-use kubyl_kube::ConnectionManager;
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconName, KeyHints, ProgressBar, StatusPill, fonts, h_flex,
-    sizes, tone_color, u, v_flex,
+    ActiveColors, Colors, EmptyState, FilterChip, Icon, IconName, KeyHints, LiveIndicator,
+    ProgressBar, StatusPill, dropdown_button, filter_field, fonts, h_flex, sizes, tone_color,
+    truncate_middle, u, v_flex,
 };
 
 use super::{
     CopySelection, ExtendNext, ExtendPrevious, FILTER_CONTEXT, FocusFilter, FocusTable,
-    OpenSelected, PAGE, Resize, ResourceListView, SelectAll, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrevious, SetFilter, ToggleMark, ToggleWide,
+    OpenSelected, PAGE, PodBucket, Resize, ResourceListView, SelectAll, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SetFilter, ToggleMark, ToggleWide,
 };
 
 const ROW_HEIGHT: f32 = 32.0;
@@ -31,7 +31,8 @@ pub(super) fn render(
     cx: &mut Context<ResourceListView>,
 ) -> impl IntoElement {
     let colors = cx.colors().clone();
-    let columns = view.visible_columns();
+    view.no_metrics = view.metrics_unavailable(cx);
+    let columns = shown_columns(view, window);
     let hints = view.hints(cx);
     let toolbar = render_toolbar(view, window, cx);
     let header = render_header(view, &columns, cx);
@@ -40,18 +41,13 @@ pub(super) fn render(
     let focus = view.focus.clone();
 
     let body = match empty {
-        Some(message) => div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(colors.text_dim)
-            .child(message)
-            .into_any_element(),
+        Some(message) => EmptyState::new(message).into_any_element(),
         None => uniform_list(
             "rows",
             view.rows.len(),
-            cx.processor(move |this, range: Range<usize>, _, cx| render_rows(this, range, cx)),
+            cx.processor(move |this, range: Range<usize>, window, cx| {
+                render_rows(this, range, window, cx)
+            }),
         )
         .flex_1()
         .track_scroll(&view.scroll)
@@ -62,7 +58,7 @@ pub(super) fn render(
     let weak = cx.entity().downgrade();
     let table = v_flex()
         .id("resource-table")
-        .key_context(view.key_context())
+        .key_context(view.key_context(cx))
         .track_focus(&focus)
         .flex_1()
         .min_h_0()
@@ -190,7 +186,6 @@ fn render_toolbar(
     let colors = cx.colors().clone();
     let total = view.rows.len();
     let (live_label, live_tone) = view.status_summary(cx);
-    let live_color = tone_color(live_tone, &colors);
     let filter_focused = view
         .filter_input
         .read(cx)
@@ -211,7 +206,8 @@ fn render_toolbar(
         )
         .child("·")
         .child(format!("{total} {}", view.namespace_label()))
-        .when(view.failing > 0, |this| {
+        // Pods count their failing ones on the Failing chip.
+        .when(view.failing > 0 && !view.shows_pods(), |this| {
             this.child(
                 div()
                     .text_color(colors.red)
@@ -219,29 +215,58 @@ fn render_toolbar(
             )
         });
 
-    let filter = div()
+    // Pods: All · Failing · Pending · Running · Completed, each filtering the rows.
+    let status_chips = view.shows_pods().then(|| {
+        let counts = view.pod_counts;
+        let chip = |id: &'static str,
+                    label: &'static str,
+                    count: usize,
+                    alert: Option<gpui::Hsla>,
+                    filter: Option<PodBucket>,
+                    cx: &mut Context<ResourceListView>| {
+            let alert = alert.filter(|_| count > 0);
+            FilterChip::new(id, label)
+                .count(count)
+                .when_some(alert, |this, color| this.dot(color))
+                .alert(alert)
+                .selected(view.pod_filter == filter)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_pod_filter(filter, window, cx)),
+                )
+        };
+        let mut chips = h_flex()
+            .flex_none()
+            .gap(u(4.0))
+            .child(chip("pods-all", "All", counts.all, None, None, cx));
+        for bucket in PodBucket::ALL {
+            let (id, alert) = match bucket {
+                PodBucket::Failing => ("pods-failing", Some(colors.red)),
+                PodBucket::Pending => ("pods-pending", Some(colors.yellow)),
+                PodBucket::Running => ("pods-running", None),
+                PodBucket::Completed => ("pods-completed", None),
+            };
+            chips = chips.child(chip(
+                id,
+                bucket.label(),
+                counts.get(bucket),
+                alert,
+                Some(bucket),
+                cx,
+            ));
+        }
+        chips
+    });
+
+    // UI font for the placeholder and the query, like every filter field.
+    let filter = filter_field(filter_focused, &colors)
         .key_context(FILTER_CONTEXT)
         .on_action(cx.listener(|this, _: &FocusTable, window, cx| this.focus.focus(window, cx)))
-        .flex_none()
         .w(u(300.0))
-        .h(u(sizes::CONTROL))
-        .px(u(8.0))
-        .flex()
-        .items_center()
-        .gap(u(7.0))
-        .rounded(u(5.0))
-        .bg(colors.input_background)
-        .border_1()
-        .border_color(if view.filter_error.is_some() {
-            colors.red
-        } else if filter_focused {
-            colors.accent
-        } else {
-            colors.border
+        .min_w(u(90.0))
+        .flex_shrink(1.0)
+        .when(view.filter_error.is_some(), |this| {
+            this.border_color(colors.red)
         })
-        .font_family(fonts::MONO)
-        .text_size(u(12.0))
-        .child(Icon::new(IconName::Funnel).size(12.0))
         .child(
             div()
                 .flex_1()
@@ -249,103 +274,11 @@ fn render_toolbar(
                 .child(Input::new(&view.filter_input).appearance(false)),
         );
 
-    let mut chips = h_flex().flex_none().gap(u(4.0));
-    if view.namespaced && view.cluster().is_some() {
-        for namespace in view.namespaces.clone() {
-            let weak = weak.clone();
-            let ns = namespace.clone();
-            chips = chips.child(
-                div()
-                    .id(SharedString::from(format!("ns-chip-{namespace}")))
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        let ns = ns.clone();
-                        weak.update(cx, |this, cx| {
-                            let rest: Vec<String> = this
-                                .namespaces
-                                .iter()
-                                .filter(|n| **n != ns)
-                                .cloned()
-                                .collect();
-                            this.set_namespaces(rest, window, cx);
-                        })
-                        .ok();
-                    })
-                    .child(Chip::new(namespace).selected(true).removable()),
-            );
-        }
-        let available = view
-            .cluster()
-            .and_then(|c| ConnectionManager::try_global(cx).map(|m| m.read(cx).namespaces(c).names))
-            .unwrap_or_default();
-        let selected = view.namespaces.clone();
-        let weak = weak.clone();
-        chips = chips.child(
-            MenuButton::new("add-namespace")
-                .ghost()
-                .compact()
-                .p_0()
-                .child(Chip::new(if selected.is_empty() {
-                    "all namespaces"
-                } else {
-                    "+ namespace"
-                }))
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu.max_h(gpui::px(420.0)).scrollable(true);
-                    let all = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("All namespaces")
-                            .checked(selected.is_empty())
-                            .on_click(move |_, window, cx| {
-                                all.update(cx, |this, cx| {
-                                    this.set_namespaces(Vec::new(), window, cx)
-                                })
-                                .ok();
-                            }),
-                    );
-                    menu = menu.separator();
-                    for namespace in &available {
-                        let weak = weak.clone();
-                        let ns = namespace.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(namespace.clone())
-                                .checked(selected.contains(namespace))
-                                .on_click(move |event, window, cx| {
-                                    let ns = ns.clone();
-                                    let add =
-                                        event.modifiers().secondary() || event.modifiers().shift;
-                                    weak.update(cx, |this, cx| {
-                                        let mut next = if add {
-                                            this.namespaces.clone()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        if let Some(ix) = next.iter().position(|n| *n == ns) {
-                                            next.remove(ix);
-                                        } else {
-                                            next.push(ns);
-                                        }
-                                        next.sort();
-                                        this.set_namespaces(next, window, cx);
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    if available.is_empty() {
-                        menu = menu.label("No namespaces listed (forbidden or not connected)");
-                    } else {
-                        menu = menu.separator().label("⌘/⇧-click to select several");
-                    }
-                    menu
-                }),
-        );
-    }
-
     let column_ids: Vec<(SharedString, SharedString, bool)> = view
         .columns
         .iter()
         .filter(|c| c.id.as_ref() != "name" && (view.prefs.wide || !c.wide))
+        .filter(|c| !(view.no_metrics && matches!(c.id.as_ref(), "cpu" | "memory")))
         .map(|c| {
             let visible = !view.prefs.hidden.iter().any(|h| h == c.id.as_ref());
             (c.id.clone(), c.title.clone(), visible)
@@ -353,58 +286,86 @@ fn render_toolbar(
         .collect();
     let wide = view.prefs.wide;
     let columns_weak = weak.clone();
-    let columns_button = MenuButton::new("columns")
-        .ghost()
-        .compact()
-        .child(Icon::new(IconName::SlidersVertical).size(13.0))
-        .dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.label("Columns");
-            for (id, title, visible) in &column_ids {
-                let weak = columns_weak.clone();
-                let id = id.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(title.clone())
-                        .checked(*visible)
-                        .on_click(move |_, window, cx| {
-                            weak.update(cx, |this, cx| this.toggle_column(&id, window, cx))
-                                .ok();
-                        }),
-                );
-            }
+    let columns_button = dropdown_button(
+        "columns",
+        "Columns",
+        Some(IconName::SlidersVertical),
+        &colors,
+    )
+    .flex_none()
+    .dropdown_menu(move |menu, _, _| {
+        let mut menu = menu.label("Columns");
+        for (id, title, visible) in &column_ids {
             let weak = columns_weak.clone();
-            let export = columns_weak.clone();
-            menu.separator()
-                .item(PopupMenuItem::new("Wide (-o wide)").checked(wide).on_click(
-                    move |_, window, cx| {
-                        weak.update(cx, |this, cx| this.toggle_wide(window, cx))
+            let id = id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(title.clone())
+                    .checked(*visible)
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.toggle_column(&id, window, cx))
                             .ok();
-                    },
-                ))
-                .separator()
-                .item(PopupMenuItem::new("Export CSV…").on_click(move |_, _, cx| {
-                    export.update(cx, |this, cx| this.export_csv(cx)).ok();
-                }))
-        });
+                    }),
+            );
+        }
+        let weak = columns_weak.clone();
+        let export = columns_weak.clone();
+        menu.separator()
+            .item(PopupMenuItem::new("Wide (-o wide)").checked(wide).on_click(
+                move |_, window, cx| {
+                    weak.update(cx, |this, cx| this.toggle_wide(window, cx))
+                        .ok();
+                },
+            ))
+            .separator()
+            .item(PopupMenuItem::new("Export CSV…").on_click(move |_, _, cx| {
+                export.update(cx, |this, cx| this.export_csv(cx)).ok();
+            }))
+    });
 
     h_flex()
         .flex_none()
-        .h(u(sizes::TOOLBAR))
-        .px(u(12.0))
+        .h(u(44.0))
+        .px(u(16.0))
         .gap(u(8.0))
         .border_b_1()
         .border_color(colors.border_variant)
-        .child(crumb)
+        .overflow_hidden()
+        // Pods: the chips carry the counts (the toolbar above names the kind).
+        .when(status_chips.is_none(), |this| this.child(crumb))
+        .children(status_chips)
         .child(div().flex_1())
         .child(filter)
-        .child(chips)
         .child(columns_button)
-        .child(Chip::new(live_label).dot(live_color).text_color(live_color))
+        .child(
+            div().flex_none().child(match live_tone {
+                // Problems keep their color; otherwise the stream's state (`.live`).
+                Tone::Bad | Tone::Warning => {
+                    StatusPill::new(capitalize(&live_label), live_tone).into_any_element()
+                }
+                tone => LiveIndicator::new(tone == Tone::Good)
+                    .label(capitalize(&live_label))
+                    .into_any_element(),
+            }),
+        )
 }
 
-fn column_cell(def: &ColumnDef) -> gpui::Div {
+/// `live` → `Live`.
+fn capitalize(text: &str) -> SharedString {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+        .unwrap_or_default()
+        .into()
+}
+
+/// A column's cell. A narrow table ends in an ellipsis instead of glyphs cut by the row's
+/// edge: the last column gives way first (to nothing), then the other fixed ones.
+fn column_cell(def: &ColumnDef, last: bool) -> gpui::Div {
     let cell = div().min_w_0().overflow_hidden().pr(u(8.0));
     let cell = match def.width {
-        ColumnWidth::Fixed(width) => cell.flex_none().w(u(width)),
+        ColumnWidth::Fixed(width) if last => cell.flex_shrink(1000.0).w(u(width)),
+        ColumnWidth::Fixed(width) => cell.flex_shrink(1.0).w(u(width)),
         ColumnWidth::Flex { weight, min } => {
             cell.flex_basis(u(0.0)).flex_grow(weight).min_w(u(min))
         }
@@ -421,35 +382,39 @@ fn render_header(
     cx: &mut Context<ResourceListView>,
 ) -> impl IntoElement + use<> {
     let colors = cx.colors().clone();
+    let last = columns.len().saturating_sub(1);
     h_flex()
         .flex_none()
         .h(u(sizes::TABLE_HEADER))
-        .px(u(12.0))
+        .px(u(16.0))
         .bg(colors.subheader_background)
         .border_b_1()
         .border_color(colors.border_variant)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
         .whitespace_nowrap()
         .overflow_hidden()
-        .children(columns.iter().map(|def| {
+        .children(columns.iter().enumerate().map(|(ix, def)| {
             let id = def.id.clone();
+            // Problems first isn't Name order: no column claims it then.
             let sorted = match &view.sort {
                 Some((column, ascending)) if *column == def.id => Some(*ascending),
-                None if def.id.as_ref() == "name" => Some(true),
+                None if def.id.as_ref() == "name" && !view.problems_first() => Some(true),
                 _ => None,
             };
             let resizable = matches!(def.width, ColumnWidth::Fixed(_));
             let resize_id = id.clone();
-            column_cell(def)
+            column_cell(def, ix == last)
                 .relative()
                 .child(
                     h_flex()
                         .id(ElementId::Name(format!("sort-{id}").into()))
+                        .min_w_0()
                         .gap(u(3.0))
                         .cursor_pointer()
                         .when(sorted.is_some(), |this| this.text_color(colors.text_muted))
-                        .child(def.title.to_uppercase())
+                        .child(div().min_w_0().truncate().child(def.title.clone()))
                         .when_some(sorted, |this, ascending| {
                             this.child(
                                 Icon::new(if ascending {
@@ -520,10 +485,13 @@ fn drag_resize(
 fn render_rows(
     view: &mut ResourceListView,
     range: Range<usize>,
+    window: &mut Window,
     cx: &mut Context<ResourceListView>,
 ) -> Vec<AnyElement> {
     let colors = cx.colors().clone();
-    let columns = view.visible_columns();
+    let columns = shown_columns(view, window);
+    let last = columns.len().saturating_sub(1);
+    let name_chars = name_chars(view, &columns, window);
     range
         .filter_map(|index| {
             let row = view.rows.get(index)?.clone();
@@ -536,28 +504,23 @@ fn render_rows(
                     .relative()
                     .w_full()
                     .h(u(ROW_HEIGHT))
-                    .px(u(12.0))
+                    .px(u(16.0))
                     .border_b_1()
                     .border_color(colors.row_border)
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_size(u(sizes::UI_FONT))
                     .text_color(colors.text)
-                    .when(marked, |this| this.bg(colors.selection))
+                    .when(marked, |this| this.bg(colors.accent_soft.opacity(0.6)))
                     .map(|this| {
                         if selected {
-                            this.bg(colors.selection).child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .border_1()
-                                    .border_color(colors.accent),
-                            )
+                            this.bg(colors.accent_soft)
                         } else {
                             this.hover(move |s| s.bg(hover))
                         }
                     })
-                    .when(marked && !selected, |this| {
+                    // Selected and marked rows (`tr.sel`): a 2 px accent bar at the left edge.
+                    .when(marked || selected, |this| {
                         this.child(
                             div()
                                 .absolute()
@@ -568,8 +531,17 @@ fn render_rows(
                                 .bg(colors.accent),
                         )
                     })
-                    .children(columns.iter().map(|def| {
-                        let value = view.cell(&row, def, cx);
+                    .children(columns.iter().enumerate().map(|(ix, def)| {
+                        let value = match view.cell(&row, def, cx) {
+                            // Generated names differ at the end: keep it visible.
+                            CellValue::Text(name) if def.id.as_ref() == "name" => {
+                                match name_chars {
+                                    Some(max) => CellValue::Text(truncate_middle(&name, max)),
+                                    None => CellValue::Text(name),
+                                }
+                            }
+                            value => value,
+                        };
                         let element = match value {
                             CellValue::Buttons(buttons) => {
                                 let target = view.row_ref(&row);
@@ -577,7 +549,7 @@ fn render_rows(
                             }
                             value => render_cell(value, def, &colors),
                         };
-                        column_cell(def).child(element)
+                        column_cell(def, ix == last).child(element)
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -601,6 +573,70 @@ fn render_rows(
             )
         })
         .collect()
+}
+
+/// The visible columns that fit the list's width at the last layout: when the fixed widths and
+/// the flex minimums don't fit, whole columns go from the right (Age, Node, Restarts…) before
+/// any header or cell would be cut. Name and Status always stay.
+fn shown_columns(view: &ResourceListView, window: &Window) -> Vec<ColumnDef> {
+    let columns = view.visible_columns();
+    let scale = f32::from(window.rem_size()) / 16.0;
+    let width = f32::from(view.scroll.0.borrow().base_handle.bounds().size.width) / scale;
+    fit_columns(columns, width)
+}
+
+/// See [`shown_columns`]. `width <= 0` (before the first layout) keeps every column.
+fn fit_columns(mut columns: Vec<ColumnDef>, width: f32) -> Vec<ColumnDef> {
+    if width <= 0.0 {
+        return columns;
+    }
+    let needed = |columns: &[ColumnDef]| {
+        32.0 + columns
+            .iter()
+            .map(|c| match c.width {
+                ColumnWidth::Fixed(w) => w,
+                ColumnWidth::Flex { min, .. } => min,
+            })
+            .sum::<f32>()
+    };
+    while needed(&columns) > width {
+        let Some(ix) = columns
+            .iter()
+            .rposition(|c| !matches!(c.id.as_ref(), "name" | "status"))
+        else {
+            break;
+        };
+        columns.remove(ix);
+    }
+    columns
+}
+
+/// About how many mono characters fit the Name column, from the list's width at the last
+/// layout: the flex columns share what the fixed ones leave, by weight. `None` before the first
+/// layout.
+fn name_chars(view: &ResourceListView, columns: &[ColumnDef], window: &Window) -> Option<usize> {
+    let name = columns.iter().find(|c| c.id.as_ref() == "name")?;
+    let scale = f32::from(window.rem_size()) / 16.0;
+    let width = f32::from(view.scroll.0.borrow().base_handle.bounds().size.width) / scale;
+    if width <= 0.0 {
+        return None;
+    }
+    let name_width = match name.width {
+        ColumnWidth::Fixed(width) => width,
+        ColumnWidth::Flex { weight, min } => {
+            let (fixed, weights) =
+                columns
+                    .iter()
+                    .fold((0.0, 0.0), |(fixed, weights), c| match c.width {
+                        ColumnWidth::Fixed(w) => (fixed + w, weights),
+                        ColumnWidth::Flex { weight, .. } => (fixed, weights + weight),
+                    });
+            let free = (width - 32.0 - fixed).max(0.0);
+            (free * weight / weights.max(f32::EPSILON)).max(min)
+        }
+    };
+    // Cell padding, then 12 px mono at about 7.2 px a character.
+    Some((((name_width - 8.0) / 7.2).floor().max(0.0)) as usize)
 }
 
 /// Small buttons in a cell; each dispatches its action for the row's object.
@@ -648,7 +684,7 @@ fn render_buttons(
                 .gap(u(4.0))
                 .h(u(20.0))
                 .px(u(6.0))
-                .rounded(u(4.0))
+                .rounded(u(5.0))
                 .border_1()
                 .border_color(if button.active {
                     colors.accent
@@ -684,6 +720,7 @@ fn render_buttons(
 fn render_cell(value: CellValue, def: &ColumnDef, colors: &Colors) -> AnyElement {
     let text = |content: SharedString| {
         div()
+            .min_w_0()
             .truncate()
             .when(def.mono, |this| {
                 this.font_family(fonts::MONO).text_size(u(12.0))
@@ -717,5 +754,40 @@ fn render_cell(value: CellValue, def: &ColumnDef, colors: &Colors) -> AnyElement
             .text_color(colors.text_faint)
             .child("—")
             .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn col(id: &'static str, width: ColumnWidth) -> ColumnDef {
+        ColumnDef::new(id, id, width)
+    }
+
+    #[test]
+    fn narrow_lists_drop_whole_columns_from_the_right() {
+        let columns = vec![
+            col(
+                "name",
+                ColumnWidth::Flex {
+                    weight: 1.0,
+                    min: 180.0,
+                },
+            ),
+            col("ready", ColumnWidth::Fixed(50.0)),
+            col("status", ColumnWidth::Fixed(138.0)),
+            col("restarts", ColumnWidth::Fixed(72.0)),
+            col("node", ColumnWidth::Fixed(120.0)),
+            col("age", ColumnWidth::Fixed(54.0)),
+        ];
+        let ids = |cols: Vec<ColumnDef>| cols.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(fit_columns(columns.clone(), 0.0)).len(), 6);
+        assert_eq!(ids(fit_columns(columns.clone(), 700.0)).len(), 6);
+        assert_eq!(
+            ids(fit_columns(columns.clone(), 480.0)),
+            ["name", "ready", "status", "restarts"]
+        );
+        assert_eq!(ids(fit_columns(columns, 100.0)), ["name", "status"]);
     }
 }

@@ -94,7 +94,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendPrevious, list),
         KeyBinding::new("shift-k", ExtendPrevious, list),
         KeyBinding::new("enter", OpenSelected, list),
-        KeyBinding::new("secondary-c", CopySelection, list),
+        kubyl_core::keys::binding("secondary-c", CopySelection, list, cx),
         KeyBinding::new("escape", FocusTable, Some(FILTER_CONTEXT)),
         KeyBinding::new("down", FocusTable, Some(FILTER_CONTEXT)),
     ]);
@@ -246,10 +246,16 @@ pub struct ResourceListView {
     columns: Vec<ColumnDef>,
     rows: Vec<rows::Row>,
     failing: usize,
+    /// Pods per status chip (before the chip filter), and the chip that filters the rows.
+    pub(crate) pod_counts: PodCounts,
+    pub(crate) pod_filter: Option<PodBucket>,
+    /// The cluster has no metrics source: the CPU and Memory columns are hidden.
+    pub(crate) no_metrics: bool,
     sort: Option<(SharedString, bool)>,
     sort_cache: HashMap<RowId, (usize, SortKey)>,
     name_keys: HashMap<RowId, Arc<rows::NameKey>>,
-    health: HashMap<RowId, (usize, bool)>,
+    /// Per object version: failing, and the pod's status chip.
+    health: HashMap<RowId, (usize, bool, Option<PodBucket>)>,
     filter_input: Entity<InputState>,
     filter: Filter,
     filter_error: Option<String>,
@@ -416,6 +422,9 @@ impl ResourceListView {
             columns: Vec::new(),
             rows: Vec::new(),
             failing: 0,
+            pod_counts: PodCounts::default(),
+            pod_filter: None,
+            no_metrics: false,
             sort: default_sort,
             sort_cache: HashMap::new(),
             name_keys: HashMap::new(),
@@ -959,24 +968,51 @@ impl ResourceListView {
                 });
             }
         }
-        self.sort_rows(&mut rows, cx);
         let group = self.gvr.group.clone();
+        let pods = self.shows_pods();
         // Health is cached per object version (the Arc changes when the object does).
         let mut health = HashMap::with_capacity(rows.len());
         self.failing = 0;
+        self.pod_counts = PodCounts::default();
         if let Some(kind) = &self.kind {
             for row in &rows {
                 let id = row.id();
                 let pointer = Arc::as_ptr(&row.object) as usize;
-                let failing = match self.health.get(&id) {
-                    Some((cached, failing)) if *cached == pointer => *failing,
-                    _ => kubyl_resources::columns::is_failing(&group, kind, &row.object),
+                let (failing, bucket) = match self.health.get(&id) {
+                    Some((cached, failing, bucket)) if *cached == pointer => (*failing, *bucket),
+                    _ => {
+                        let failing =
+                            kubyl_resources::columns::is_failing(&group, kind, &row.object);
+                        let bucket = pods.then(|| PodBucket::of(&row.object, failing)).flatten();
+                        (failing, bucket)
+                    }
                 };
                 self.failing += failing as usize;
-                health.insert(id, (pointer, failing));
+                self.pod_counts.add(bucket);
+                health.insert(id, (pointer, failing, bucket));
             }
         }
         self.health = health;
+        // A status chip filters pods.
+        if let Some(filter) = self.pod_filter.filter(|_| pods) {
+            rows.retain(|row| {
+                self.health
+                    .get(&row.id())
+                    .is_some_and(|(_, _, bucket)| *bucket == Some(filter))
+            });
+        }
+        self.sort_rows(&mut rows, cx);
+        // Without a chosen sort, problems come first: failing objects lead, then pending pods,
+        // each by name (the sort is stable).
+        if self.problems_first() {
+            rows.sort_by_key(|row| {
+                problem_rank(
+                    self.health
+                        .get(&row.id())
+                        .map(|(_, failing, bucket)| (*failing, *bucket)),
+                )
+            });
+        }
         let mut index = rows::keep_selection(&rows, self.selected.as_ref(), self.selected_index);
         // Like k9s, the cursor starts on the first row.
         if index.is_none() && !self.auto_selected && !rows.is_empty() {
@@ -1173,11 +1209,54 @@ impl ResourceListView {
         kubyl_core::export::save_text(cx, &file, what, text);
     }
 
-    /// Columns shown right now (wide and hidden columns applied).
+    /// The list shows core pods (status chips).
+    pub(crate) fn shows_pods(&self) -> bool {
+        self.gvr.group.is_empty() && self.gvr.resource == "pods"
+    }
+
+    /// Problems lead the rows: no sort was chosen and something fails (or a pod is pending).
+    pub(crate) fn problems_first(&self) -> bool {
+        self.sort.is_none() && (self.failing > 0 || self.pod_counts.get(PodBucket::Pending) > 0)
+    }
+
+    /// Filters the pods by a status chip (`None`: all). Clicking the active chip clears it.
+    pub(crate) fn set_pod_filter(
+        &mut self,
+        filter: Option<PodBucket>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pod_filter = if self.pod_filter == filter {
+            None
+        } else {
+            filter
+        };
+        self.refresh_rows(window, cx);
+    }
+
+    /// No metrics source for any cluster of the table (no provider, or every cluster's
+    /// source is unavailable). Still detecting counts as available, so columns don't flicker.
+    pub(crate) fn metrics_unavailable(&self, cx: &App) -> bool {
+        let Some(provider) = kubyl_resources::metrics::Metrics::provider(cx) else {
+            return true;
+        };
+        let clusters = self.table_clusters();
+        !clusters.is_empty()
+            && clusters.iter().all(|cluster| {
+                matches!(
+                    provider.source_status(cluster, cx),
+                    kubyl_resources::metrics::SourceStatus::Unavailable(_)
+                )
+            })
+    }
+
+    /// Columns shown right now (wide and hidden columns applied, CPU and Memory only with a
+    /// metrics source).
     pub(crate) fn visible_columns(&self) -> Vec<ColumnDef> {
         self.columns
             .iter()
             .filter(|c| self.prefs.wide || !c.wide)
+            .filter(|c| !(self.no_metrics && matches!(c.id.as_ref(), "cpu" | "memory")))
             .filter(|c| {
                 c.id.as_ref() == "name" || !self.prefs.hidden.iter().any(|h| h == c.id.as_ref())
             })
@@ -1239,24 +1318,6 @@ impl ResourceListView {
             return;
         }
         self.namespaces = namespaces;
-        // Keep the title bar in sync when this is the active cluster and one (or all) is selected.
-        if let Some(cluster) = self.cluster().cloned() {
-            let active = ActiveContext::global(cx).clone();
-            if active.cluster.as_ref().map(|c| &c.id) == Some(&cluster)
-                && self.namespaces.len() <= 1
-            {
-                let namespace = self.namespaces.first().cloned().map(SharedString::from);
-                if active.namespace != namespace {
-                    ActiveContext::set(
-                        cx,
-                        ActiveContext {
-                            namespace,
-                            ..active
-                        },
-                    );
-                }
-            }
-        }
         self.update_columns(cx);
         self.sync_sources(window, cx);
     }
@@ -1398,7 +1459,7 @@ impl ResourceListView {
             let anchor = self.anchor.or(self.selected_index).unwrap_or(index);
             self.anchor = Some(anchor);
             self.mark_range(anchor, index);
-        } else if modifiers.secondary() {
+        } else if modifiers.secondary(cx) {
             if let Some(row) = self.rows.get(index) {
                 let id = row.id();
                 if self.marked.is_empty()
@@ -1507,8 +1568,8 @@ impl ResourceListView {
     }
 
     /// The key context of the table: `ResourceList kind=Pod`.
-    fn key_context(&self) -> KeyContext {
-        let mut context = KeyContext::new_with_defaults();
+    fn key_context(&self, cx: &App) -> KeyContext {
+        let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add(CONTEXT);
         if let Some(kind) = &self.kind {
             context.set("kind", kind.clone());
@@ -1538,7 +1599,7 @@ impl ResourceListView {
             .as_ref()
             .map(|m| m.read(cx).caps(&target.cluster))
             .unwrap_or_default();
-        let context = self.key_context();
+        let context = self.key_context(cx);
         let mut hints: Vec<(SharedString, SharedString, Option<AccessQuery>)> =
             ActionRegistry::global(cx)
                 .all()
@@ -1782,6 +1843,20 @@ impl TabView for ResourceListView {
         }
     }
 
+    fn scope_namespaces(&self, _: &App) -> Option<Vec<String>> {
+        (matches!(self.mode, Mode::Cluster(_)) && self.namespaced).then(|| self.namespaces.clone())
+    }
+
+    fn set_scope_namespaces(
+        &mut self,
+        namespaces: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_namespaces(namespaces, window, cx);
+        cx.notify();
+    }
+
     fn tab_context(&self, _: &App) -> Option<TabContext> {
         let Mode::Cluster(cluster) = &self.mode else {
             return None;
@@ -1808,6 +1883,76 @@ impl Render for ResourceListView {
 
 /// The namespaces of a cluster-wide source's rows, for per-row-namespace related watches;
 /// `None` (watch the whole cluster) above [`RELATED_NAMESPACES_MAX`].
+/// The status chips of the pod list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PodBucket {
+    Failing,
+    Pending,
+    Running,
+    Completed,
+}
+
+impl PodBucket {
+    pub(crate) const ALL: [PodBucket; 4] = [
+        PodBucket::Failing,
+        PodBucket::Pending,
+        PodBucket::Running,
+        PodBucket::Completed,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            PodBucket::Failing => "Failing",
+            PodBucket::Pending => "Pending",
+            PodBucket::Running => "Running",
+            PodBucket::Completed => "Completed",
+        }
+    }
+
+    /// The chip of a pod: failing (red status) first, else by phase. Pods in no chip (an
+    /// unknown phase) only count for All.
+    fn of(pod: &serde_json::Value, failing: bool) -> Option<Self> {
+        if failing {
+            return Some(PodBucket::Failing);
+        }
+        match pod["status"]["phase"].as_str().unwrap_or_default() {
+            "Pending" => Some(PodBucket::Pending),
+            "Running" => Some(PodBucket::Running),
+            "Succeeded" => Some(PodBucket::Completed),
+            _ => None,
+        }
+    }
+}
+
+/// How many pods each status chip has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PodCounts {
+    pub(crate) all: usize,
+    by: [usize; 4],
+}
+
+impl PodCounts {
+    fn add(&mut self, bucket: Option<PodBucket>) {
+        self.all += 1;
+        if let Some(bucket) = bucket {
+            self.by[bucket as usize] += 1;
+        }
+    }
+
+    pub(crate) fn get(&self, bucket: PodBucket) -> usize {
+        self.by[bucket as usize]
+    }
+}
+
+/// Where a row goes when problems come first: failing, then pending pods, then the rest.
+fn problem_rank(health: Option<(bool, Option<PodBucket>)>) -> u8 {
+    match health {
+        Some((true, _)) => 0,
+        Some((false, Some(PodBucket::Pending))) => 1,
+        _ => 2,
+    }
+}
+
 fn row_namespaces(source: &Source, cx: &App) -> Option<Vec<String>> {
     distinct_namespaces(
         source
@@ -1849,8 +1994,50 @@ mod tests {
     use super::*;
     use kubyl_core::CellButton;
 
+    #[test]
+    fn problems_rank_failing_then_pending() {
+        let mut ranks = [
+            problem_rank(Some((false, Some(PodBucket::Running)))),
+            problem_rank(Some((false, Some(PodBucket::Pending)))),
+            problem_rank(Some((true, Some(PodBucket::Failing)))),
+            problem_rank(None),
+        ];
+        assert_eq!(ranks, [2, 1, 0, 2]);
+        ranks.sort();
+        assert_eq!(ranks, [0, 1, 2, 2]);
+    }
+
     fn column(id: &str, title: &str) -> ColumnDef {
         ColumnDef::new(id.to_string(), title.to_string(), ColumnWidth::Fixed(80.0))
+    }
+
+    #[test]
+    fn pods_fall_into_status_chips() {
+        let pod = |phase: &str| serde_json::json!({"status": {"phase": phase}});
+        assert_eq!(
+            PodBucket::of(&pod("Running"), true),
+            Some(PodBucket::Failing)
+        );
+        assert_eq!(
+            PodBucket::of(&pod("Running"), false),
+            Some(PodBucket::Running)
+        );
+        assert_eq!(
+            PodBucket::of(&pod("Pending"), false),
+            Some(PodBucket::Pending)
+        );
+        assert_eq!(
+            PodBucket::of(&pod("Succeeded"), false),
+            Some(PodBucket::Completed)
+        );
+        assert_eq!(PodBucket::of(&pod("Unknown"), false), None);
+        let mut counts = PodCounts::default();
+        for bucket in [Some(PodBucket::Failing), Some(PodBucket::Running), None] {
+            counts.add(bucket);
+        }
+        assert_eq!(counts.all, 3);
+        assert_eq!(counts.get(PodBucket::Failing), 1);
+        assert_eq!(counts.get(PodBucket::Pending), 0);
     }
 
     #[test]

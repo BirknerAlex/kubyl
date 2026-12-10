@@ -1148,7 +1148,7 @@ impl WebViewTab {
                 .id(id)
                 .px(u(10.0))
                 .py(u(5.0))
-                .rounded(u(4.0))
+                .rounded(u(6.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.hover))
                 .child(label)
@@ -1668,7 +1668,7 @@ impl WebViewTab {
                         .gap(u(6.0))
                         .px(u(8.0))
                         .h(u(24.0))
-                        .rounded(u(4.0))
+                        .rounded(u(6.0))
                         .border_1()
                         .border_color(colors.border)
                         .child(div().text_color(colors.text).child(download.name.clone()))
@@ -1736,11 +1736,9 @@ fn nav_button(
 /// `svc/kube-prom…-grafana:80`: long names shortened in the middle for the address bar.
 fn short_label(target: &WebTarget) -> String {
     const MAX: usize = 24;
-    let name: Vec<char> = target.name.chars().collect();
-    let name = if name.len() > MAX {
-        let head: String = name[..MAX / 2 - 1].iter().collect();
-        let tail: String = name[name.len() - (MAX / 2 - 1)..].iter().collect();
-        format!("{head}…{tail}")
+    // Longer names keep 11 characters on each side of the `…`.
+    let name = if target.name.chars().count() > MAX {
+        kubyl_ui::truncate_middle(&target.name, MAX - 1).to_string()
     } else {
         target.name.clone()
     };
@@ -1789,7 +1787,13 @@ fn kubyl_shortcuts(window: &Window, cx: &App) -> Vec<Keystroke> {
         let Some(first) = binding.keystrokes().first() else {
             continue;
         };
-        let keystroke = first.inner().clone();
+        // The binding as written (`ctrl-shift-]`), which is what the native key hooks report.
+        // On Windows `inner()` is the layout-mapped form (`ctrl-}`); elsewhere they're equal.
+        let keystroke = Keystroke {
+            modifiers: *first.modifiers(),
+            key: first.key().to_string(),
+            key_char: None,
+        };
         let m = &keystroke.modifiers;
         let function_key = keystroke.key.len() > 1
             && keystroke.key.starts_with('f')

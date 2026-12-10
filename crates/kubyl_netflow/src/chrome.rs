@@ -6,12 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, FontWeight, IntoElement, Render, Task, Window, div,
-    prelude::*,
+    AnyView, App, AppContext as _, Context, IntoElement, Render, Task, Window, div, prelude::*,
 };
 use kubyl_core::{ChromeRegistry, ClusterId, DetailsSection, ResourceRef, ViewKind};
 use kubyl_explorer::catalog::{self, NamespaceView, ViewRow};
-use kubyl_ui::{ActiveColors, IconName, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, IconName, Section, card, h_flex, u};
 
 use crate::filter::FlowFilter;
 use crate::service::FlowService;
@@ -24,7 +23,7 @@ pub(crate) fn init(cx: &mut App) {
         ViewRow {
             id: "network_flows",
             after: "events",
-            label: "Network Flows",
+            label: "Network flows",
             icon: IconName::Waypoints,
             kind: ViewKind::Custom(view::VIEW_KIND.into()),
             visible: Some(Arc::new(|_: &ClusterId, cx: &App| {
@@ -148,13 +147,13 @@ impl Render for FlowsSection {
         let (text, blocked) = match self.summary {
             Some(summary) if summary.flows > 0 => (
                 format!(
-                    "{} in the open Network Flows view",
+                    "{} in the open Network flows view",
                     widgets::plural(summary.flows, "flow", "flows")
                 ),
                 (summary.blocked > 0)
                     .then(|| format!(" · {} blocked", widgets::count(summary.blocked))),
             ),
-            Some(_) => ("No flows in the open Network Flows view.".into(), None),
+            Some(_) => ("No flows in the open Network flows view.".into(), None),
             None => (
                 "See this object's traffic, the policies that allow or block it and its peers."
                     .into(),
@@ -163,47 +162,47 @@ impl Render for FlowsSection {
         };
         let cluster = self.cluster.clone();
         let query = self.query.clone();
-        v_flex()
-            .px(u(14.0))
-            .py(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                div()
-                    .text_size(u(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.text_dim)
-                    .child("NETWORK FLOWS"),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .text_size(u(12.0))
-                    .text_color(colors.text_muted)
-                    .child(text)
-                    .when_some(blocked, |this, blocked| {
-                        this.child(div().text_color(colors.red).child(blocked))
-                    }),
-            )
-            .child(h_flex().child(widgets::button(
-                "details-show-flows",
-                Some(IconName::Waypoints),
-                "Show network flows",
-                false,
-                &colors,
-                move |_, window, cx| {
-                    view::open(
-                        &cluster,
-                        None,
-                        Pending {
-                            tab: Some(Tab::Flows),
-                            query: Some(query.clone()),
-                        },
-                        window,
-                        cx,
+        // Like the other details sections: the label outside (sentence case), the body in a
+        // card.
+        div().mx(u(12.0)).mt(u(12.0)).child(
+            Section::new("details-network-flows", "Network flows").child(
+                card(&colors)
+                    .px(u(12.0))
+                    .py(u(10.0))
+                    .gap(u(8.0))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .text_size(u(12.0))
+                            .text_color(colors.text_muted)
+                            // Shrinks to the card and wraps (a narrow dock cut it off).
+                            .child(div().min_w_0().child(text))
+                            .when_some(blocked, |this, blocked| {
+                                this.child(div().flex_none().text_color(colors.red).child(blocked))
+                            }),
                     )
-                },
-            )))
+                    .child(
+                        h_flex().child(
+                            Button::new("details-show-flows")
+                                .small()
+                                .icon(IconName::Waypoints)
+                                .label("Show network flows")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    view::open(
+                                        &cluster,
+                                        None,
+                                        Pending {
+                                            tab: Some(Tab::Flows),
+                                            query: Some(query.clone()),
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        ),
+                    ),
+            ),
+        )
     }
 }

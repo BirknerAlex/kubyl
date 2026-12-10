@@ -9,11 +9,10 @@ pub mod projects;
 use gpui::{
     App, AppContext as _, IntoElement, KeyBinding, SharedString, Window, actions, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
-use kubyl_core::{ActiveContext, ClusterId, Gvr, ResourceRef, ViewKind, ViewRegistry, ViewRequest};
-use kubyl_kube::ConnectionManager;
+use kubyl_core::{ClusterId, Gvr, ResourceRef, ViewKind, ViewRegistry, ViewRequest};
+use kubyl_ui::{ActiveColors as _, IconName, dropdown_button};
 
 use crate::dialogs;
 use crate::state::{ApiState, ArgoCd};
@@ -116,31 +115,28 @@ pub fn mode_button(
             format!("Signed in to Argo CD {version} as {user}, through {via}.").into()
         }
     };
-    let _ = cx;
     let cluster = cluster.clone();
     match state {
-        ApiState::Connected { .. } => {
+        ApiState::Connected { user, .. } => {
             let sign_out = cluster.clone();
             let forget = cluster.clone();
             let redetect = cluster.clone();
-            MenuButton::new(id)
-                .ghost()
-                .compact()
-                .p_0()
-                .child(chip)
+            let colors = cx.colors();
+            dropdown_button(id, format!("API · {user}"), Some(IconName::Link), colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let sign_out = sign_out.clone();
                     let forget = forget.clone();
                     let redetect = redetect.clone();
                     menu.label(tooltip.clone())
                         .separator()
-                        .item(PopupMenuItem::new("Sign Out").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new("Sign out").on_click(move |_, _, cx| {
                             if let Some(argo) = ArgoCd::try_global(cx) {
                                 argo.update(cx, |argo, cx| argo.sign_out(&sign_out, false, cx));
                             }
                         }))
                         .item(
-                            PopupMenuItem::new("Sign Out and Forget This Install").on_click(
+                            PopupMenuItem::new("Sign out and forget this install").on_click(
                                 move |_, _, cx| {
                                     if let Some(argo) = ArgoCd::try_global(cx) {
                                         argo.update(cx, |argo, cx| {
@@ -151,7 +147,7 @@ pub fn mode_button(
                             ),
                         )
                         .separator()
-                        .item(PopupMenuItem::new("Look for Argo CD Again").on_click(
+                        .item(PopupMenuItem::new("Look for Argo CD again").on_click(
                             move |_, _, cx| {
                                 if let Some(argo) = ArgoCd::try_global(cx) {
                                     argo.update(cx, |argo, cx| argo.redetect(&redetect, cx));
@@ -163,6 +159,7 @@ pub fn mode_button(
         }
         _ => div()
             .id(id)
+            .flex_none()
             .cursor_pointer()
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
@@ -181,17 +178,7 @@ pub fn open_destination(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if let Some(manager) = ConnectionManager::try_global(cx) {
-        manager.update(cx, |m, cx| m.activate(cluster, cx));
-    }
-    let active = ActiveContext::global(cx).clone();
-    ActiveContext::set(
-        cx,
-        ActiveContext {
-            namespace: namespace.clone().map(SharedString::from),
-            ..active
-        },
-    );
+    kubyl_kube::ui::show_scope(cluster, namespace.clone(), cx);
     let request = if ViewRegistry::is_registered(cx, &ViewKind::Overview) {
         ViewRequest::for_resource(
             ViewKind::Overview,

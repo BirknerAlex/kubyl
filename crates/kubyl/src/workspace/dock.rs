@@ -15,6 +15,8 @@ pub struct Dock {
     /// [`kubyl_core::DockPanel::id`] of each entry in `panels` (`None` for the placeholder).
     ids: Vec<Option<&'static str>>,
     active: usize,
+    /// The user picked the active panel with its tab: a new selection doesn't switch away.
+    user_picked: bool,
     focus: FocusHandle,
     close_action: Box<dyn Action>,
 }
@@ -65,6 +67,7 @@ impl Dock {
             panels,
             ids,
             active: 0,
+            user_picked: false,
             focus: cx.focus_handle(),
             close_action,
         }
@@ -76,8 +79,22 @@ impl Dock {
             return false;
         };
         self.active = index;
+        self.user_picked = false;
         cx.notify();
         true
+    }
+
+    /// Shows the panel `id` for a new selection, unless the user picked another panel by hand.
+    pub fn follow_selection(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.user_picked {
+            return;
+        }
+        if let Some(index) = self.ids.iter().position(|i| *i == Some(id))
+            && index != self.active
+        {
+            self.active = index;
+            cx.notify();
+        }
     }
 
     /// Focus handle of the active panel.
@@ -106,9 +123,12 @@ impl Render for Dock {
                     panel.title(cx),
                 )
                 .icon(panel.icon(cx))
+                // Inactive panels are icons (with tooltips) so the side dock never clips a label.
+                .icon_only(self.position == DockPosition::Right && index != self.active)
                 .active(index == self.active)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active = index;
+                    this.user_picked = true;
                     cx.notify();
                 }))
             });
@@ -136,8 +156,8 @@ impl Render for Dock {
             .size_full()
             .bg(colors.panel)
             .map(|this| match self.position {
-                DockPosition::Right => this.border_l_1().border_color(colors.border),
-                DockPosition::Bottom => this.border_t_1().border_color(colors.border),
+                DockPosition::Right => this.border_l_1().border_color(colors.border_variant),
+                DockPosition::Bottom => this.border_t_1().border_color(colors.border_variant),
                 DockPosition::Left => this.border_r_1().border_color(colors.border),
             })
             .child(header)
