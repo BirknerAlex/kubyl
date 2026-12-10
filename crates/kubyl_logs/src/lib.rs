@@ -17,7 +17,7 @@ pub mod line;
 pub mod sessions;
 pub mod view;
 
-pub use kubyl_logs_core::{json, level, ring, search, settings, stream};
+pub use kubyl_logs_core::{histogram, json, level, ring, search, settings, stream, waiting};
 
 use gpui::{App, AppContext as _, Window, actions};
 use kubyl_core::actions::OpenView;
@@ -70,6 +70,21 @@ pub fn open_filtered(
         regex,
         at: std::time::Instant::now(),
     })));
+    window.dispatch_action(
+        Box::new(OpenView(ViewRequest::for_resource(ViewKind::Logs, target))),
+        cx,
+    );
+}
+
+/// Opens the log view of `target` on the previous (crashed) instance of `container` (all
+/// containers when `None`); an open view of `target` switches to it.
+pub fn open_previous(
+    target: ResourceRef,
+    container: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    kubyl_explorer::log_request::request_previous_logs(target.clone(), container, cx);
     window.dispatch_action(
         Box::new(OpenView(ViewRequest::for_resource(ViewKind::Logs, target))),
         cx,

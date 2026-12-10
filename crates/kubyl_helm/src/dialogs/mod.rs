@@ -22,7 +22,7 @@ use gpui_component::WindowExt as _;
 use gpui_component::input::{Input, InputState};
 use kubyl_core::{ClusterId, Notification, NotificationCenter};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
 
 pub use commands::open_helm_commands;
 pub use install::{InstallRequest, open_install};
@@ -128,7 +128,7 @@ pub(crate) fn input_box(
         .px(u(8.0))
         .flex()
         .items_center()
-        .rounded(u(5.0))
+        .rounded(u(sizes::RADIUS))
         .bg(colors.input_background)
         .border_1()
         .border_color(colors.border)
@@ -175,13 +175,13 @@ pub(crate) fn checkbox(
             div()
                 .flex_none()
                 .size(u(14.0))
-                .rounded(u(3.0))
+                .rounded(u(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .map(|this| {
                     if on {
-                        this.bg(colors.accent).child(
+                        this.bg(colors.accent_strong).child(
                             Icon::new(IconName::Check)
                                 .size(10.0)
                                 .color(colors.on_accent),
@@ -314,7 +314,7 @@ pub(crate) fn steps(names: &[&'static str], current: usize, colors: &Colors) -> 
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(u(10.0))
+                        .text_size(u(10.5))
                         .child((i + 1).to_string()),
                 )
                 .child(*name),
@@ -413,7 +413,7 @@ pub(crate) fn operation(id: u64, cx: &App) -> AnyElement {
                 .id("helm-op-output")
                 .h(u(170.0))
                 .p(u(8.0))
-                .rounded(u(5.0))
+                .rounded(u(6.0))
                 .bg(colors.background)
                 .overflow_y_scroll()
                 .font_family(fonts::MONO)

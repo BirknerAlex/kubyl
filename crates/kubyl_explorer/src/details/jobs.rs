@@ -18,7 +18,7 @@ use kubyl_resources::format::{
 use kubyl_ui::{Colors, Selectable, StatusDot, fonts, h_flex, tone_color, u, v_flex};
 use serde_json::Value;
 
-use super::{DetailsContent, Target, kv, link, section};
+use super::{DetailsContent, Target, bare_section, kv, link, section};
 
 /// Jobs shown in the history.
 const SHOWN: usize = 10;
@@ -155,11 +155,7 @@ impl DetailsContent {
             "Active",
             array_at(cronjob, "/status/active").len().to_string(),
         ));
-        let mut out = vec![
-            section("CronJob", colors)
-                .child(kv(rows, colors))
-                .into_any_element(),
-        ];
+        let mut out = vec![bare_section("CronJob").child(kv(rows)).into_any_element()];
 
         let Some(jobs) = &self.related.jobs else {
             return out;

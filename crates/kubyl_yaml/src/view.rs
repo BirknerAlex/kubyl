@@ -1451,9 +1451,8 @@ impl YamlEditor {
             dry_run,
             force: false,
         };
-        let confirm =
-            !dry_run && caps.production && Settings::get::<YamlSettings>(cx).confirm_apply_on_prod;
-        if !confirm {
+        // Production always asks: there is no editor-level override.
+        if dry_run || !caps.production {
             self.execute(cluster, docs, options, text, window, cx);
             return;
         }

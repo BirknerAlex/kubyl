@@ -54,6 +54,11 @@ pub trait SidebarSection: 'static {
     fn order(&self) -> i32 {
         0
     }
+    /// Takes the sidebar's remaining height and scrolls itself (the cluster navigation, which
+    /// keeps its cluster switcher pinned at the bottom). Other sections take their own height.
+    fn fills(&self) -> bool {
+        false
+    }
     fn build(&self, window: &mut Window, cx: &mut App) -> AnyView;
 }
 

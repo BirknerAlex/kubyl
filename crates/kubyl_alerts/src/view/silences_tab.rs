@@ -10,7 +10,10 @@ use gpui::{
 use gpui_component::input::Input;
 use jiff::Timestamp;
 use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Chip, Colors, EmptyState, Icon, IconName, filter_field, fonts, h_flex, u,
+    v_flex, view_bar,
+};
 
 use super::{AlertsView, SilenceEntry, widgets};
 use crate::matchers;
@@ -164,10 +167,12 @@ impl AlertsView {
             .iter()
             .any(|c| self.state(c, cx).is_some_and(|s| s.has_alertmanager()));
         if !has_am {
-            return self.focus_area().child(widgets::empty(
-                "Silences need an Alertmanager. This cluster's alerts come from Prometheus only.",
-                &colors,
-            )).into_any_element();
+            return self
+                .focus_area()
+                .child(EmptyState::new("No Alertmanager").icon(IconName::BellOff).hint(
+                    "Silences need an Alertmanager. This cluster's alerts come from Prometheus only.",
+                ))
+                .into_any_element();
         }
         let focused = self
             .silence_filter
@@ -176,58 +181,37 @@ impl AlertsView {
             .is_focused(window);
         let read_only = self.cluster.as_ref().is_some_and(|c| self.read_only(c, cx));
         let new_cluster = self.cluster.clone();
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(40.0))
-            .px(u(12.0))
-            .gap(u(8.0))
+        let toolbar = view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
             .child(
-                div()
-                    .flex_none()
-                    .w(u(240.0))
-                    .h(u(sizes::CONTROL))
-                    .px(u(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(u(7.0))
-                    .rounded(u(5.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(if focused {
-                        colors.accent
-                    } else {
-                        colors.border
-                    })
-                    .text_size(u(12.0))
-                    .child(Icon::new(IconName::Funnel).size(12.0))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.silence_filter)
-                                .appearance(false)
-                                .text_size(u(12.0)),
-                        ),
+                filter_field(focused, &colors).child(
+                    div().flex_1().min_w_0().text_color(colors.text).child(
+                        Input::new(&self.silence_filter)
+                            .appearance(false)
+                            .text_size(u(12.5)),
                     ),
+                ),
             )
-            .child(div().flex_1())
             .when(!read_only, |this| {
                 this.when_some(new_cluster, |this, cluster| {
                     this.child(
-                        Button::new("new-silence")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label("New silence…")
-                            .on_click(move |_, window, cx| {
-                                crate::silence::open_new(&cluster, window, cx)
-                            }),
+                        div().flex_none().child(
+                            Button::new("new-silence")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label("New silence…")
+                                .on_click(move |_, window, cx| {
+                                    crate::silence::open_new(&cluster, window, cx)
+                                }),
+                        ),
                     )
                 })
             });
         let rows = self.silence_rows(cx);
         let columns = self.silence_columns();
         let body = if rows.is_empty() {
-            widgets::empty("No silences.", &colors)
+            EmptyState::new("No silences.").into_any_element()
         } else {
             let count = rows.len();
             v_flex()
@@ -354,22 +338,15 @@ impl AlertsView {
                 .text_color(colors.text_muted)
                 .child(Self::cluster_name(&entry.cluster, cx))
                 .into_any_element(),
-            "matchers" => h_flex()
-                .gap(u(4.0))
-                .overflow_hidden()
-                .children(silence.matchers.iter().map(|m| {
-                    div()
-                        .flex_none()
-                        .px(u(6.0))
-                        .py(u(1.0))
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.0))
-                        .text_color(colors.text_muted)
-                        .child(format!("{} {} {}", m.name, m.op.symbol(), m.value))
-                }))
-                .into_any_element(),
+            "matchers" => {
+                h_flex()
+                    .gap(u(4.0))
+                    .overflow_hidden()
+                    .children(silence.matchers.iter().map(|m| {
+                        Chip::new(format!("{} {} {}", m.name, m.op.symbol(), m.value)).mono()
+                    }))
+                    .into_any_element()
+            }
             "comment" => div()
                 .truncate()
                 .child(silence.comment.clone())
@@ -432,45 +409,47 @@ impl AlertsView {
                 }
                 if is_expired(silence) {
                     let (cluster, silence) = (entry.cluster.clone(), silence.clone());
-                    return widgets::text_button(
-                        SharedString::from(format!("recreate-{}", entry.silence.id)),
-                        "Recreate…",
-                        colors,
-                        move |_, window, cx| {
-                            crate::silence::open_recreate(&cluster, &silence, window, cx)
-                        },
-                    )
-                    .text_size(u(12.0))
+                    return Button::new(SharedString::from(format!(
+                        "recreate-{}",
+                        entry.silence.id
+                    )))
+                    .ghost()
+                    .small()
+                    .label("Recreate…")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        crate::silence::open_recreate(&cluster, &silence, window, cx)
+                    })
                     .into_any_element();
                 }
                 let extend = |hours: i64| {
                     let (cluster, silence) = (entry.cluster.clone(), entry.silence.clone());
-                    widgets::text_button(
-                        SharedString::from(format!("extend-{hours}-{}", entry.silence.id)),
-                        format!("+{hours}h"),
-                        colors,
-                        move |_, window, cx| {
-                            crate::silence::extend(&cluster, &silence, hours, window, cx)
-                        },
-                    )
-                    .text_size(u(12.0))
+                    Button::new(SharedString::from(format!(
+                        "extend-{hours}-{}",
+                        entry.silence.id
+                    )))
+                    .ghost()
+                    .small()
+                    .label(format!("+{hours}h"))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        crate::silence::extend(&cluster, &silence, hours, window, cx)
+                    })
                 };
                 let one = extend(1);
                 let four = extend(4);
                 let (cluster, silence) = (entry.cluster.clone(), entry.silence.clone());
                 h_flex()
-                    .gap(u(10.0))
+                    .gap(u(2.0))
                     .child(one)
                     .child(four)
                     .child(
-                        div()
-                            .id(SharedString::from(format!("expire-{}", entry.silence.id)))
-                            .cursor_pointer()
-                            .text_size(u(12.0))
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.text_color(colors.red))
-                            .child("Expire…")
+                        Button::new(SharedString::from(format!("expire-{}", entry.silence.id)))
+                            .ghost()
+                            .small()
+                            .label("Expire…")
                             .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
                                 crate::silence::confirm_expire(&cluster, &silence, window, cx)
                             }),
                     )

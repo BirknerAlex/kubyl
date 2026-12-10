@@ -13,13 +13,15 @@ use gpui::{
     IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
 use kubyl_core::{ClusterId, Notification, NotificationCenter, NotificationLevel};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, ProdBadge, dropdown_button, fonts, h_flex, u,
+    v_flex,
+};
 
 use crate::client;
 use crate::matchers::{self, MatchOp, Matcher};
@@ -1133,37 +1135,33 @@ impl SilenceDialog {
         let weak = cx.entity().downgrade();
         let source_picker: AnyElement = if sources.len() > 1 && self.editing.is_none() {
             let current = source_label.clone();
-            MenuButton::new("silence-source")
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(11.5))
-                        .text_color(colors.text_dim)
-                        .child(format!("Alertmanager {current}"))
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (label, _) in &sources {
-                        let weak = weak.clone();
-                        let value = label.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(*label == current)
-                                .on_click(move |_, _, cx| {
-                                    let value = value.clone();
-                                    weak.update(cx, |this, cx| {
-                                        this.source = Some(value);
-                                        cx.notify();
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    menu
-                })
-                .into_any_element()
+            dropdown_button(
+                "silence-source",
+                format!("Alertmanager {current}"),
+                None,
+                &colors,
+            )
+            .flex_none()
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, _) in &sources {
+                    let weak = weak.clone();
+                    let value = label.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*label == current)
+                            .on_click(move |_, _, cx| {
+                                let value = value.clone();
+                                weak.update(cx, |this, cx| {
+                                    this.source = Some(value);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
         } else {
             div()
                 .text_size(u(11.5))
@@ -1321,25 +1319,21 @@ impl SilenceDialog {
                      cx: &mut Context<Self>| {
             let target = input.clone();
             let picker = (!choices.is_empty()).then(|| {
-                MenuButton::new(id)
-                    .ghost()
-                    .compact()
-                    .child(Icon::new(IconName::ChevronDown).size(11.0))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        menu = menu.max_h(px(300.0)).scrollable(true);
-                        for choice in &choices {
-                            let target = target.clone();
-                            let value = choice.clone();
-                            menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
-                                move |_, window, cx| {
-                                    let value = value.clone();
-                                    target
-                                        .update(cx, |input, cx| input.set_value(value, window, cx));
-                                },
-                            ));
-                        }
-                        menu
-                    })
+                // A combobox: the chevron alone, inside the field.
+                dropdown_button(id, "", None, colors).dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.max_h(px(300.0)).scrollable(true);
+                    for choice in &choices {
+                        let target = target.clone();
+                        let value = choice.clone();
+                        menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
+                            move |_, window, cx| {
+                                let value = value.clone();
+                                target.update(cx, |input, cx| input.set_value(value, window, cx));
+                            },
+                        ));
+                    }
+                    menu
+                })
             });
             let _ = cx;
             h_flex()
@@ -1363,19 +1357,9 @@ impl SilenceDialog {
         };
         let op = row.op;
         let weak = cx.entity().downgrade();
-        let op_menu = MenuButton::new(("matcher-op", index))
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .w(u(44.0))
-                    .gap(u(4.0))
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.0))
-                    .child(op.symbol())
-                    .child(div().flex_1())
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let op_menu = dropdown_button(("matcher-op", index), op.symbol(), None, colors)
+            .flex_none()
+            .font_family(fonts::MONO)
             .dropdown_menu(move |mut menu, _, _| {
                 for choice in MatchOp::ALL {
                     let weak = weak.clone();
@@ -1779,7 +1763,7 @@ fn check_box(checked: bool, colors: &Colors) -> impl IntoElement {
         .justify_center()
         .map(|this| {
             if checked {
-                this.bg(colors.accent).child(
+                this.bg(colors.accent_strong).child(
                     Icon::new(IconName::Check)
                         .size(11.0)
                         .color(colors.on_accent),

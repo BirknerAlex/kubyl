@@ -174,7 +174,7 @@ const ALL_ROWS: [&str; 6] = [
     "Kustomizations",
     "HelmReleases",
     "Sources",
-    "Image Automation",
+    "Image automation",
     "Notifications",
 ];
 

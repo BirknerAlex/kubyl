@@ -5,10 +5,12 @@ use gpui::{
     AnyElement, App, Context, Focusable as _, IntoElement, SharedString, Window, div, prelude::*,
     px,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Colors, FilterChip, Icon, IconName, LiveIndicator, dropdown_button, filter_field,
+    fonts, h_flex, u, v_flex, vsep,
+};
 
 use super::{NetworkFlowsView, verdict_counts, widgets};
 use crate::filter::{Field, SeenValues as _};
@@ -23,38 +25,45 @@ pub(super) fn render(
     cx: &mut Context<NetworkFlowsView>,
 ) -> AnyElement {
     let colors = cx.colors().clone();
-    let _ = window;
     let error = view.parse_error.clone();
-    let input = h_flex()
+    let suggestions = (!view.suggestions.is_empty()
+        && view.input.read(cx).focus_handle(cx).is_focused(window))
+    // Deferred: painted over the table below.
+    .then(|| gpui::deferred(suggestions(view, &colors, cx)).with_priority(1));
+    // The filter field (`.q`).
+    let focused = view.input.read(cx).focus_handle(cx).is_focused(window);
+    // Shrinks first; the short placeholder still fits at the minimum.
+    let input = filter_field(focused, &colors)
+        .relative()
         .flex_1()
-        .min_w_0()
-        .h(u(28.0))
-        .pl(u(8.0))
-        .gap(u(6.0))
-        .rounded(u(5.0))
-        .bg(colors.input_background)
-        .border_1()
-        .border_color(if error.is_some() {
-            colors.red
-        } else {
-            colors.border
-        })
-        .child(
-            Icon::new(IconName::Funnel)
-                .size(12.0)
-                .color(colors.text_dim),
-        )
+        .min_w(u(140.0))
+        .when(error.is_some(), |this| this.border_color(colors.red))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(fonts::MONO)
+                .text_color(colors.text)
                 .child(Input::new(&view.input).appearance(false).text_size(u(12.5))),
-        );
+        )
+        .children(suggestions);
+    let single_flows =
+        !matches!(state, FlowState::Ready { capabilities, .. } if !capabilities.single_flows);
+    // Metrics count bytes, not verdicts.
+    let verdicts = if single_flows {
+        verdict_chips(view, state, &colors, cx)
+    } else {
+        Vec::new()
+    };
+    let separator = (!verdicts.is_empty()).then(|| vsep(&colors));
+    // chips │ filter │ scope │ Live: the scope and Live keep their width, Live comes last.
     let top = h_flex()
+        .min_w_0()
         .gap(u(6.0))
+        .children(verdicts)
+        .children(separator)
         .child(input)
-        .child(scope_menu(view, &colors, cx));
+        .child(scope_menu(view, &colors, cx))
+        .children(live_chip(view, state, &colors, cx));
     let mut chips: Vec<AnyElement> = Vec::new();
     if let Some(error) = &error {
         chips.push(
@@ -70,8 +79,6 @@ pub(super) fn render(
         chips.extend(term_chips(view, state, &colors, cx));
     }
     let matched = view.rows.shown.len() + view.rows.pending.len();
-    let single_flows =
-        !matches!(state, FlowState::Ready { capabilities, .. } if !capabilities.single_flows);
     let shown_count = if view.user_filter.is_empty() || !single_flows {
         None
     } else {
@@ -81,41 +88,31 @@ pub(super) fn render(
             widgets::plural(buffered(view, cx), "flow", "flows")
         ))
     };
-    let bottom = h_flex()
-        .gap(u(5.0))
-        .min_h(u(20.0))
-        .overflow_hidden()
-        .children(chips)
-        .when_some(shown_count, |this, text| {
-            this.child(
-                div()
-                    .flex_none()
-                    .ml(u(4.0))
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
-                    .child(text),
-            )
-        })
-        .child(div().flex_1())
-        // Metrics count bytes, not verdicts.
-        .when(single_flows, |this| {
-            this.children(verdict_chips(view, state, &colors, cx))
-        });
-    let suggestions = (!view.suggestions.is_empty()
-        && view.input.read(cx).focus_handle(cx).is_focused(window))
-    // Deferred: painted over the table below.
-    .then(|| gpui::deferred(suggestions(view, &colors, cx)).with_priority(1));
+    let bottom = (!chips.is_empty() || shown_count.is_some()).then(|| {
+        h_flex()
+            .gap(u(5.0))
+            .min_h(u(20.0))
+            .overflow_hidden()
+            .children(chips)
+            .when_some(shown_count, |this, text| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .ml(u(4.0))
+                        .text_size(u(11.5))
+                        .text_color(colors.text_faint)
+                        .child(text),
+                )
+            })
+    });
     v_flex()
         .relative()
         .flex_none()
-        .px(u(12.0))
-        .py(u(7.0))
-        .gap(u(6.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
+        .px(u(14.0))
+        .pb(u(10.0))
+        .gap(u(7.0))
         .child(top)
-        .child(bottom)
-        .children(suggestions)
+        .children(bottom)
         .into_any_element()
 }
 
@@ -157,26 +154,30 @@ fn term_chips(
                 .id(("flow-term", i))
                 .flex_none()
                 .h(u(20.0))
-                .px(u(7.0))
-                .gap(u(5.0))
-                .rounded(u(4.0))
-                .bg(colors.chip_background)
+                .px(u(6.0))
+                .gap(u(4.0))
+                .rounded(u(5.0))
+                .bg(colors.accent_soft)
                 .font_family(fonts::MONO)
                 .text_size(u(11.0))
-                .text_color(colors.text_muted)
+                .text_color(colors.accent)
                 .child(if server {
                     Icon::new(IconName::Zap).size(10.0).color(colors.accent)
                 } else {
                     Icon::new(IconName::Funnel)
                         .size(10.0)
-                        .color(colors.text_dim)
+                        .color(colors.accent.opacity(0.6))
                 })
                 .child(text)
                 .child(
                     div()
                         .id(("flow-term-remove", i))
                         .cursor_pointer()
-                        .child(Icon::new(IconName::X).size(10.0).color(colors.text_dim))
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(10.0)
+                                .color(colors.accent.opacity(0.7)),
+                        )
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             weak.update(cx, |this, cx| {
@@ -201,12 +202,12 @@ fn term_chips(
                 .id(("flow-word", i))
                 .flex_none()
                 .h(u(20.0))
-                .px(u(7.0))
-                .gap(u(5.0))
-                .rounded(u(4.0))
-                .bg(colors.chip_background)
+                .px(u(6.0))
+                .gap(u(4.0))
+                .rounded(u(5.0))
+                .bg(colors.accent_soft)
                 .text_size(u(11.0))
-                .text_color(colors.text_muted)
+                .text_color(colors.accent)
                 .child(
                     Icon::new(IconName::Search)
                         .size(10.0)
@@ -254,8 +255,12 @@ fn verdict_chips(
     );
     // Verdicts the server leaves out have no count here.
     let server = super::rows::SplitFilter::new(&view.pushed);
-    let mut chips: Vec<(Option<Verdict>, SharedString, Option<usize>, bool)> =
-        vec![(None, "All".into(), Some(view.rows.total()), !any_verdict)];
+    let mut chips: Vec<(Option<Verdict>, SharedString, Option<usize>, bool)> = vec![(
+        None,
+        "All verdicts".into(),
+        Some(view.rows.total()),
+        !any_verdict,
+    )];
     for (verdict, count) in verdict_counts(view) {
         // "No reply" only where it happens (NetObserv) or was seen.
         if verdict == Verdict::NoReply && count == 0 && !netobserv {
@@ -273,44 +278,15 @@ fn verdict_chips(
         .into_iter()
         .map(|(verdict, label, count, on)| {
             let weak = cx.entity().downgrade();
-            h_flex()
-                .id(SharedString::from(format!("flow-verdict-{label}")))
-                .flex_none()
-                .h(u(20.0))
-                .px(u(7.0))
-                .gap(u(5.0))
-                .rounded(u(4.0))
-                .cursor_pointer()
-                .text_size(u(11.5))
-                .map(|this| {
-                    if on {
-                        this.bg(colors.chip_selected_background)
-                            .text_color(colors.chip_selected_text)
-                            .border_1()
-                            .border_color(colors.chip_selected_border)
-                    } else {
-                        this.bg(colors.chip_background)
-                            .text_color(colors.text_muted)
-                    }
-                })
+            // Drops stand out (`.chip.err`) until picked.
+            let alarm = verdict == Some(Verdict::Dropped) && count.is_some_and(|n| n > 0);
+            FilterChip::new(SharedString::from(format!("flow-verdict-{label}")), label)
                 .when_some(verdict, |this, v| {
-                    this.child(
-                        div()
-                            .size(u(7.0))
-                            .rounded_full()
-                            .bg(widgets::verdict_color(v, colors)),
-                    )
+                    this.dot(widgets::verdict_color(v, colors))
                 })
-                .child(label)
-                .when_some(count, |this, count| {
-                    this.child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(11.0))
-                            .text_color(colors.text_dim)
-                            .child(widgets::count(count)),
-                    )
-                })
+                .when_some(count, |this, count| this.count(widgets::count(count)))
+                .alert(alarm.then_some(colors.red))
+                .selected(on)
                 .on_click(move |_, _, cx| {
                     weak.update(cx, |this, cx| {
                         let mut filter = this.user_filter.clone();
@@ -352,8 +328,8 @@ fn suggestions(
         .id("flow-suggestions")
         .occlude()
         .absolute()
-        .top(u(42.0))
-        .left(u(12.0))
+        .top(u(32.0))
+        .left(u(0.0))
         .w(u(320.0))
         .p(u(4.0))
         .rounded(u(7.0))
@@ -434,20 +410,6 @@ fn suggestions(
         .into_any_element()
 }
 
-fn dropdown_label(label: String, active: bool, colors: &Colors) -> impl IntoElement {
-    h_flex()
-        .gap(u(4.0))
-        .text_size(u(12.0))
-        .text_color(if active {
-            colors.chip_selected_text
-        } else {
-            colors.text_muted
-        })
-        .child(Icon::new(IconName::Folder).size(12.0))
-        .child(label)
-        .child(Icon::new(IconName::ChevronDown).size(11.0))
-}
-
 /// The namespace scope: the whole cluster, the active namespace, or one seen in the flows.
 fn scope_menu(
     view: &NetworkFlowsView,
@@ -479,10 +441,8 @@ fn scope_menu(
     }
     let title = current.clone().unwrap_or_else(|| "All namespaces".into());
     let weak = cx.entity().downgrade();
-    MenuButton::new("flows-scope")
-        .ghost()
-        .compact()
-        .child(dropdown_label(title, current.is_some(), colors))
+    dropdown_button("flows-scope", title, None, colors)
+        .flex_none()
         .dropdown_menu(move |menu, _, _| {
             let pick = |value: Option<String>| {
                 let weak = weak.clone();
@@ -517,17 +477,10 @@ fn scope_menu(
         .into_any_element()
 }
 
-/// `⌁ Hubble Relay kube-system/hubble-relay · v1.20.2 · 3/3 nodes`, with how it's reached in
-/// the tooltip.
-pub(super) fn backend_chip(
-    view: &NetworkFlowsView,
-    state: &FlowState,
-    colors: &Colors,
-    cx: &App,
-) -> AnyElement {
-    let _ = view;
-    let _ = cx;
-    let (color, text, tooltip): (gpui::Hsla, String, String) = match state {
+/// The flow source in words: `Hubble Relay kube-system/hubble-relay · v1.20.2 · 3/3 nodes`, and
+/// how it's reached (for a tooltip).
+fn backend_summary(state: &FlowState, colors: &Colors) -> (gpui::Hsla, String, String) {
+    match state {
         FlowState::Ready {
             kind,
             status,
@@ -599,29 +552,38 @@ pub(super) fn backend_chip(
             "not connected".into(),
             "The cluster isn't connected".into(),
         ),
-    };
+    }
+}
+
+/// The flow source while it isn't streaming (`Looking for a flow source…`, `Hubble Relay ·
+/// unavailable`), with the details in the tooltip. A ready source is named in the Live
+/// indicator's tooltip instead, so the bar stays quiet.
+pub(super) fn backend_chip(state: &FlowState, colors: &Colors) -> Option<AnyElement> {
+    if matches!(state, FlowState::Ready { .. }) {
+        return None;
+    }
+    let (color, text, tooltip) = backend_summary(state, colors);
     let tooltip: SharedString = tooltip.into();
-    h_flex()
-        .id("flows-backend")
-        .flex_shrink(1.0)
-        .min_w(u(120.0))
-        .h(u(22.0))
-        .px(u(7.0))
-        .gap(u(5.0))
-        .rounded(u(4.0))
-        .bg(colors.chip_background)
-        .text_size(u(11.5))
-        .text_color(if color == colors.red {
-            colors.red
-        } else {
-            colors.text_muted
-        })
-        .child(Icon::new(IconName::Waypoints).size(11.0).color(color))
-        .child(div().min_w_0().truncate().child(text))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-        })
-        .into_any_element()
+    Some(
+        h_flex()
+            .id("flows-backend")
+            .flex_shrink(1.0)
+            .min_w(u(120.0))
+            .h(u(22.0))
+            .gap(u(6.0))
+            .text_size(u(12.0))
+            .text_color(if color == colors.red {
+                colors.red
+            } else {
+                colors.text_faint
+            })
+            .child(Icon::new(IconName::Waypoints).size(11.0).color(color))
+            .child(div().min_w_0().truncate().child(text))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            })
+            .into_any_element(),
+    )
 }
 
 /// "also: NetObserv", a menu that picks another backend (writes settings).
@@ -657,17 +619,8 @@ pub(super) fn other_backends(
     );
     let cluster = view.cluster.clone();
     Some(
-        MenuButton::new("flows-other-backends")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .text_color(colors.text_dim)
-                    .child(label)
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        dropdown_button("flows-other-backends", label, None, colors)
+            .flex_none()
             .dropdown_menu(move |mut menu, _, _| {
                 for kind in &others {
                     let cluster = cluster.clone();
@@ -698,25 +651,26 @@ pub(super) fn live_chip(
     }
     let (status, rate, caught_up) = super::stream_status(view, cx)?;
     let waiting = view.rows.pending.len();
-    let (color, text, tooltip): (gpui::Hsla, String, Option<String>) = if view.paused {
+    let (indicator, tooltip): (LiveIndicator, Option<String>) = if view.paused {
         (
-            colors.yellow,
-            format!("paused · {} new", widgets::count(waiting)),
+            LiveIndicator::new(false).detail(format!("{} new", widgets::count(waiting))),
             None,
         )
     } else if waiting > 0 {
         (
-            colors.yellow,
-            format!("{} new above", widgets::count(waiting)),
+            LiveIndicator::new(true).detail(format!("{} new above", widgets::count(waiting))),
             None,
         )
     } else {
         match status {
-            StreamStatus::Starting => (colors.text_dim, "starting…".into(), None),
-            StreamStatus::Retrying(err) => {
-                (colors.orange, "reconnecting…".into(), Some(err.to_string()))
+            StreamStatus::Starting => (LiveIndicator::new(false).label("Starting…"), None),
+            StreamStatus::Retrying(err) => (
+                LiveIndicator::new(false).label("Reconnecting…"),
+                Some(err.to_string()),
+            ),
+            StreamStatus::Live if !caught_up => {
+                (LiveIndicator::new(false).label("Loading history…"), None)
             }
-            StreamStatus::Live if !caught_up => (colors.accent, "loading history…".into(), None),
             StreamStatus::Live => {
                 let polled =
                     matches!(state, FlowState::Ready { capabilities, .. } if !capabilities.live);
@@ -726,32 +680,27 @@ pub(super) fn live_chip(
                     format!("{rate:.1}")
                 };
                 (
-                    colors.green,
-                    if polled {
-                        format!("polling · {rate} flows/s")
-                    } else {
-                        format!("live · {rate} flows/s")
-                    },
+                    LiveIndicator::new(true)
+                        .label(if polled { "Polling" } else { "Live" })
+                        .detail(format!("{rate} flows/s")),
                     None,
                 )
             }
         }
     };
+    // The source (`Hubble Relay kube-system/hubble-relay · v1.20.2`) lives in the tooltip.
+    let (_, source, via) = backend_summary(state, colors);
+    let tooltip = Some(match tooltip {
+        Some(error) => format!("{source}\n{via}\n{error}"),
+        None => format!("{source}\n{via}"),
+    });
     let weak = cx.entity().downgrade();
     let clickable = view.paused || waiting > 0;
     Some(
-        h_flex()
+        div()
             .id("flows-live")
             .flex_none()
-            .h(u(22.0))
-            .px(u(7.0))
-            .gap(u(5.0))
-            .rounded(u(4.0))
-            .bg(colors.chip_background)
-            .text_size(u(11.5))
-            .text_color(color)
-            .child(div().size(u(7.0)).rounded_full().bg(color))
-            .child(text)
+            .child(indicator)
             .when(clickable, |this| {
                 this.cursor_pointer().on_click(move |_, _, cx| {
                     weak.update(cx, |this, cx| this.show_newest(cx)).ok();
@@ -773,18 +722,31 @@ pub(super) fn more_menu(
     colors: &Colors,
     cx: &mut Context<NetworkFlowsView>,
 ) -> AnyElement {
-    let _ = colors;
     let cluster = view.cluster.clone();
     // A narrow pane has no room for the time range in the header: it's here instead.
     let windows = view.narrow.then(|| (view.window, cx.entity().downgrade()));
-    MenuButton::new("flows-more")
-        .ghost()
-        .compact()
-        .child(Icon::new(IconName::Ellipsis).size(14.0))
+    let dropped_first = view.dropped_first;
+    let order = cx.entity().downgrade();
+    dropdown_button("flows-more", "More", None, colors)
+        .flex_none()
         .dropdown_menu(move |menu, _, _| {
             let look = cluster.clone();
             let again = cluster.clone();
-            let mut menu = menu;
+            let order = order.clone();
+            let mut menu = menu
+                .item(
+                    PopupMenuItem::new("Dropped flows first")
+                        .checked(dropped_first)
+                        .on_click(move |_, _, cx| {
+                            order
+                                .update(cx, |this, cx| {
+                                    this.dropped_first = !this.dropped_first;
+                                    cx.notify();
+                                })
+                                .ok();
+                        }),
+                )
+                .separator();
             if let Some((current, weak)) = &windows {
                 for range in kubyl_charts::TimeRange::ALL {
                     let weak = weak.clone();

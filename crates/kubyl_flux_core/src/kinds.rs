@@ -48,7 +48,7 @@ impl Category {
             Category::Kustomizations => "Kustomizations",
             Category::HelmReleases => "HelmReleases",
             Category::Sources => "Sources",
-            Category::ImageAutomation => "Image Automation",
+            Category::ImageAutomation => "Image automation",
             Category::Notifications => "Notifications",
         }
     }
@@ -192,7 +192,8 @@ impl FluxKind {
             FluxKind::ImageRepository => "ImageRepositories",
             FluxKind::ImagePolicy => "ImagePolicies",
             FluxKind::ImageUpdateAutomation => "ImageUpdateAutomations",
-            FluxKind::Alert => "Alerts",
+            // Not Alertmanager alerts: notification-controller routes.
+            FluxKind::Alert => "Notification alerts",
             FluxKind::Provider => "Providers",
             FluxKind::Receiver => "Receivers",
         }

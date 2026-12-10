@@ -4,6 +4,7 @@ use gpui::{AnyElement, Context, FontWeight, IntoElement, Window, div, prelude::*
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ColumnDef, ColumnWidth, ResourceRef, Tone, ViewKind, ViewRequest};
 use kubyl_ui::{ActiveColors, Button, IconName, fonts, h_flex, tone_color, u, v_flex};
+use kubyl_ui::{EmptyState, Section, StatusPill, card};
 
 use super::{OperatorsView, SubTab};
 use crate::olm::v1::{ClusterCatalog, ClusterExtension, condition_tone};
@@ -21,7 +22,7 @@ impl OperatorsView {
     ) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(snapshot) = self.snapshot(cx) else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let query = self.query(cx);
         let extensions: Vec<ClusterExtension> = snapshot
@@ -101,7 +102,7 @@ impl OperatorsView {
                     widgets::mono(ext.package.clone().unwrap_or_default()),
                     widgets::mono(ext.version.clone().unwrap_or_else(|| "—".into())),
                     widgets::mono(ext.namespace.clone().unwrap_or_default()),
-                    widgets::pill(status, tone, &colors),
+                    StatusPill::new(status, tone).into_any_element(),
                 ];
                 widgets::row(
                     ("ext-row", i),
@@ -137,9 +138,9 @@ impl OperatorsView {
                             .unwrap_or_else(|| "—".into()),
                     ),
                     if catalog.serving() {
-                        widgets::pill("Serving", Tone::Good, &colors)
+                        StatusPill::new("Serving", Tone::Good).into_any_element()
                     } else {
-                        widgets::pill("Not serving", Tone::Warning, &colors)
+                        StatusPill::new("Not serving", Tone::Warning).into_any_element()
                     },
                 ];
                 widgets::row(("catalog-row", i), false, 32.0, &colors)
@@ -162,10 +163,10 @@ impl OperatorsView {
                 None,
                 ext.name.clone(),
             );
-            let mut section = widgets::section(format!("{} · conditions", ext.name), &colors);
+            let mut conditions = card(&colors).px(u(11.0)).py(u(8.0)).gap(u(4.0));
             for condition in &ext.conditions {
                 let tone = condition_tone(condition);
-                section = section.child(widgets::note(
+                conditions = conditions.child(widgets::note(
                     match tone {
                         Tone::Good => IconName::CircleCheck,
                         Tone::Bad | Tone::Warning => IconName::TriangleAlert,
@@ -185,9 +186,11 @@ impl OperatorsView {
                     &colors,
                 ));
             }
-            section
+            Section::new("ext-conditions", format!("{} · conditions", ext.name))
+                .child(conditions)
                 .child(
                     div()
+                        .px(u(4.0))
                         .text_size(u(11.5))
                         .text_color(colors.text_dim)
                         .child(format!(
@@ -248,8 +251,8 @@ impl OperatorsView {
                         vec![div()
                             .px(u(14.0))
                             .py(u(10.0))
-                            .text_size(u(12.5))
-                            .text_color(colors.text_dim)
+                            .text_size(u(12.0))
+                            .text_color(colors.text_faint)
                             .child("No ClusterExtensions.")
                             .into_any_element()]
                     } else {
@@ -261,6 +264,7 @@ impl OperatorsView {
                     .child(div().flex_1())
                     .children(details.map(|d| {
                         div()
+                            .p(u(12.0))
                             .border_t_1()
                             .border_color(colors.border_variant)
                             .child(d)

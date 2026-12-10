@@ -65,6 +65,34 @@ impl ActiveContext {
 
 pub use kubyl_base::types::{TabContext, TabNamespace};
 
+/// The namespaces the active tab shows when it can be re-scoped (empty = all namespaces);
+/// `None` when it has no namespace scope (Overview, Nodes, Settings). The workspace sets it;
+/// the scope card and the namespace picker read it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabNamespaces(pub Option<Vec<String>>);
+
+impl Global for TabNamespaces {}
+
+impl TabNamespaces {
+    pub fn get(cx: &App) -> Option<&[String]> {
+        cx.try_global::<Self>().and_then(|t| t.0.as_deref())
+    }
+}
+
+/// The view of the focused pane's active tab. The workspace sets it; the sidebar highlights the
+/// matching row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveView(pub Option<crate::ViewRequest>);
+
+impl Global for ActiveView {}
+
+impl ActiveView {
+    pub fn get(cx: &App) -> Option<&crate::ViewRequest> {
+        cx.try_global::<Self>().and_then(|v| v.0.as_ref())
+    }
+}
+
 pub(crate) fn init(cx: &mut App) {
     cx.default_global::<ActiveContext>();
+    cx.default_global::<ActiveView>();
 }

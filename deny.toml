@@ -56,6 +56,9 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# gpui-kit (gpui-component, gpui-base, gpui-kit-assets) until its first release on official
+# GPUI 0.3 is on crates.io. Pinned to a commit in Cargo.toml; drop this with the git pins.
+allow-git = ["https://github.com/longbridge/gpui-kit"]
 
 [advisories]
 # Unmaintained crates deep in GPUI's tree are reported but not fatal; vulnerabilities are.

@@ -5,7 +5,7 @@
 <p align="center">
   <strong>Every cluster, two keystrokes away.</strong><br>
   A native Kubernetes desktop client for macOS, Windows and Linux, written in Rust on
-  <a href="https://gpui.rs">GPUI</a> and styled like <a href="https://zed.dev">Zed</a>.
+  <a href="https://gpui.rs">GPUI</a>.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
   <a href="https://github.com/sponsors/BirknerAlex"><img src="https://img.shields.io/github/sponsors/BirknerAlex?label=sponsors" alt="GitHub Sponsors"></a>
 </p>
 
-![Kubyl showing the pods of a namespace with the details panel](design/screenshots/phase-02-pods.png)
+![Kubyl showing the pods of a cluster with the details panel](design/screenshots/01-pods.png)
 
 Kubyl is free for everyone, companies included. It covers what k9s and the Kubernetes Dashboard
 do, plus selected OpenShift console features, in a fast, keyboard-first native window.
@@ -57,12 +57,16 @@ do, plus selected OpenShift console features, in a fast, keyboard-first native w
 
 <table>
   <tr>
-    <td><img src="design/screenshots/phase-03-palette.png" alt="Command palette"></td>
-    <td><img src="design/screenshots/phase-04-yaml.png" alt="YAML editor"></td>
+    <td><img src="design/screenshots/02-overview.png" alt="Cluster overview"></td>
+    <td><img src="design/screenshots/03-palette.png" alt="Command palette"></td>
   </tr>
   <tr>
-    <td><img src="design/screenshots/phase-10-applications.png" alt="Argo CD applications"></td>
-    <td><img src="design/screenshots/phase-16-topology.png" alt="Network flow topology"></td>
+    <td><img src="design/screenshots/04-yaml.png" alt="YAML editor"></td>
+    <td><img src="design/screenshots/05-logs.png" alt="Logs"></td>
+  </tr>
+  <tr>
+    <td><img src="design/screenshots/07-gitops.png" alt="Argo CD applications"></td>
+    <td><img src="design/screenshots/09-network.png" alt="Network flows"></td>
   </tr>
 </table>
 
@@ -101,7 +105,7 @@ Usage, settings and keyboard shortcuts are documented at [kubyl.dev/docs](https:
 
 ## Build from source
 
-You need Rust 1.98 or newer (`rust-toolchain.toml` pins it for rustup).
+You need Rust 1.100 or newer (`rust-toolchain.toml` pins it for rustup).
 
 ```sh
 git clone https://github.com/BirknerAlex/kubyl
@@ -183,8 +187,8 @@ clusters we don't test on, and pull requests all help.
   and `cargo deny`; please make sure it passes.
 - A few hard rules: no network or blocking calls on the UI thread, never log or persist tokens
   or Secret data, and no GPL crates from Zed (`editor`, `workspace`, `terminal_view`, …).
-- New UI should match the [mockups](https://claude.ai/artifact/VfLbzAtjsCjQJgVM1cEW4H)
-  (source: `design/mockups/generate.py`).
+- New UI should match the [mockups](design/mockups/) (open `design/mockups/index.html`;
+  source: `design/mockups/01-pods.html` and `design/mockups/build.py`).
 
 Before your first pull request is merged, you sign the
 [Contributor License Agreement](https://kubyl.dev/cla) once, on kubyl.dev with your GitHub

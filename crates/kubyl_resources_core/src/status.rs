@@ -104,7 +104,20 @@ fn later(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
     }
 }
 
-/// Derives READY/STATUS/RESTARTS like kubectl.
+/// A container that failed again after failing before: it's in a crash loop, even while it
+/// waits for no back-off right now.
+fn crash_looping(spec: &Value, container: &Value, terminated: &Value) -> bool {
+    let failed = |exit: &Value| exit["exitCode"].as_i64().is_some_and(|code| code != 0);
+    str_at(spec, "/restartPolicy") != "Never"
+        && failed(terminated)
+        && container["restartCount"].as_u64().unwrap_or_default() > 0
+        && container
+            .pointer("/lastState/terminated")
+            .is_some_and(failed)
+}
+
+/// Derives READY/STATUS/RESTARTS like kubectl, except that a crash loop stays
+/// `CrashLoopBackOff` between restarts.
 pub fn pod_status(pod: &Value) -> PodStatus {
     let spec = &pod["spec"];
     let status = &pod["status"];
@@ -197,6 +210,12 @@ pub fn pod_status(pod: &Value) -> PodStatus {
             let terminated = container.pointer("/state/terminated");
             if !waiting.is_empty() {
                 reason = waiting.to_string();
+            } else if let Some(terminated) = terminated
+                && crash_looping(spec, container, terminated)
+            {
+                // Between two restarts of a crash loop kubectl shows the exit (`Error`) for a
+                // moment; keep `CrashLoopBackOff` so the status doesn't flicker.
+                reason = "CrashLoopBackOff".into();
             } else if let Some(terminated) = terminated {
                 let why = str_at(terminated, "/reason");
                 reason = if !why.is_empty() {
@@ -566,5 +585,23 @@ mod tests {
         );
         assert_eq!(pod_status(&p).reason, "ContainerCreating");
         assert_eq!(pod_status(&p).tone(), Tone::Info);
+    }
+
+    #[test]
+    fn crash_loop_between_restarts() {
+        let pod = serde_json::json!({
+            "spec": {"containers": [{"name": "app"}]},
+            "status": {"phase": "Running", "containerStatuses": [{
+                "name": "app", "restartCount": 5, "ready": false,
+                "state": {"terminated": {"exitCode": 1, "reason": "Error"}},
+                "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}}
+            }]}
+        });
+        assert_eq!(pod_status(&pod).reason, "CrashLoopBackOff");
+        // A first failure (no earlier one) is still just the exit.
+        let mut first = pod.clone();
+        first["status"]["containerStatuses"][0]["restartCount"] = 0.into();
+        first["status"]["containerStatuses"][0]["lastState"] = serde_json::json!({});
+        assert_eq!(pod_status(&first).reason, "Error");
     }
 }

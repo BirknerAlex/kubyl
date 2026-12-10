@@ -9,6 +9,7 @@ use gpui::{
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ColumnDef, ColumnWidth, ResourceRef, Tone, ViewKind, ViewRequest};
 use kubyl_ui::{ActiveColors, Button, Colors, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{EmptyState, KvList, Pill, Section, StatusPill, card, kv_link, kv_text};
 
 use super::{OperatorsView, SubTab};
 use crate::olm::model::InstallPlan;
@@ -92,7 +93,7 @@ impl OperatorsView {
     pub(crate) fn render_plans(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(snapshot) = self.snapshot(cx) else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let query = self.query(cx);
         let plans: Vec<Arc<InstallPlan>> = snapshot
@@ -128,14 +129,12 @@ impl OperatorsView {
             self.selected.insert(SubTab::Plans, first);
         }
         let body = if self.plan_rows.is_empty() {
-            widgets::empty(
-                if snapshot.plans.is_empty() {
-                    "No install plans."
-                } else {
-                    "No install plans match the filter."
-                },
-                &colors,
-            )
+            EmptyState::new(if snapshot.plans.is_empty() {
+                "No install plans."
+            } else {
+                "No install plans match the filter."
+            })
+            .into_any_element()
         } else {
             let columns = self.plan_columns();
             v_flex()
@@ -263,7 +262,7 @@ impl OperatorsView {
             let key = format!("sub:{}/{sub}", plan.namespace);
             rows.push((
                 "Subscription",
-                widgets::link(
+                kv_link(
                     "plan-subscription",
                     format!("{}/{sub}", plan.namespace),
                     &colors,
@@ -285,15 +284,18 @@ impl OperatorsView {
         }
         rows.push((
             "Approval",
-            widgets::kv_text(format!(
-                "{}{}",
-                plan.approval.label(),
-                if plan.approved { " · approved" } else { "" }
-            )),
+            kv_text(
+                "value",
+                format!(
+                    "{}{}",
+                    plan.approval.label(),
+                    if plan.approved { " · approved" } else { "" }
+                ),
+            ),
         ));
         rows.push((
             "Created",
-            widgets::kv_text(format!("{} ago", widgets::ago(plan.created))),
+            kv_text("value", format!("{} ago", widgets::ago(plan.created))),
         ));
         let yaml_ref = ResourceRef::object(
             cluster.clone(),
@@ -306,14 +308,7 @@ impl OperatorsView {
         let (approve_plan, review_plan) = (plan.clone(), plan.clone());
         let (approve_cluster, review_cluster) = (cluster.clone(), cluster.clone());
         let steps = plan.steps.len();
-        let mut steps_section = widgets::section(
-            if steps == 0 {
-                "Steps".to_string()
-            } else {
-                format!("Steps · {steps} resources")
-            },
-            &colors,
-        );
+        let mut steps_section = card(&colors).px(u(11.0)).py(u(8.0)).gap(u(4.0));
         if plan.unpacking {
             steps_section = steps_section.child(
                 div()
@@ -422,10 +417,16 @@ impl OperatorsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .p(u(12.0))
+                    .gap(u(14.0))
                     .child(
-                        widgets::plain_section(&colors)
-                            .child(widgets::pill(label.to_string(), phase_tone(&plan), &colors))
-                            .child(widgets::kv(rows, &colors))
+                        v_flex()
+                            .gap(u(8.0))
+                            .child(h_flex().child(Pill::new(label.to_string(), phase_tone(&plan))))
+                            .child(
+                                rows.into_iter()
+                                    .fold(KvList::new(), |list, (key, value)| list.row(key, value)),
+                            )
                             .child(
                                 h_flex()
                                     .pt(u(4.0))
@@ -483,7 +484,17 @@ impl OperatorsView {
                                     ),
                             ),
                     )
-                    .child(steps_section),
+                    .child(
+                        Section::new(
+                            "plan-steps",
+                            if steps == 0 {
+                                "Steps".to_string()
+                            } else {
+                                format!("Steps · {steps} resources")
+                            },
+                        )
+                        .child(steps_section),
+                    ),
             )
             .into_any_element()
     }
@@ -508,7 +519,7 @@ fn plan_cell(plan: &InstallPlan, column: &str, colors: &Colors) -> AnyElement {
             })
             .child(plan.approval.label())
             .into_any_element(),
-        "phase" => widgets::pill(plan.phase.clone(), phase_tone(plan), colors),
+        "phase" => StatusPill::new(plan.phase.clone(), phase_tone(plan)).into_any_element(),
         "age" => div()
             .font_family(fonts::MONO)
             .text_size(u(12.0))

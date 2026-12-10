@@ -7,9 +7,12 @@ use gpui::{
     AnyElement, Context, Entity, Focusable as _, FontWeight, IntoElement, Subscription,
     UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{ActiveColors, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, EmptyState, IconName, Section, filter_field, fonts, h_flex, padded_card,
+    u, v_flex, view_bar,
+};
 
 use super::{PrometheusView, widgets};
 use crate::model::{Pool, Targets};
@@ -88,10 +91,11 @@ impl PrometheusView {
         let colors = cx.colors().clone();
         let Some(targets) = self.targets.data.clone() else {
             return match &self.targets.error {
-                Some(error) => {
-                    widgets::empty(format!("Couldn't read the targets: {error}"), &colors)
-                }
-                None => widgets::empty("Loading service discovery…", &colors),
+                Some(error) => EmptyState::new("Couldn't read the targets")
+                    .icon(IconName::TriangleAlert)
+                    .hint(error.to_string())
+                    .into_any_element(),
+                None => EmptyState::new("Loading service discovery…").into_any_element(),
             };
         };
         let filter = self.discovery_tab.filter.read(cx).value().to_string();
@@ -102,23 +106,29 @@ impl PrometheusView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let toolbar = widgets::toolbar(&colors)
-            .child(div().child(format!(
+        let toolbar = view_bar()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .text_size(u(12.0))
+            .text_color(colors.text_muted)
+            .child(
+                filter_field(focused, &colors).child(
+                    div().flex_1().min_w_0().text_color(colors.text).child(
+                        Input::new(&self.discovery_tab.filter)
+                            .appearance(false)
+                            .text_size(u(12.5)),
+                    ),
+                ),
+            )
+            .child(div().flex_none().child(format!(
                 "{} pools · {} active · {} dropped targets",
                 targets.pools().len(),
                 targets.active.len(),
                 targets.dropped_counts.values().sum::<usize>()
-            )))
-            .child(div().flex_1())
-            .child(widgets::filter_box(
-                &self.discovery_tab.filter,
-                240.0,
-                focused,
-                &colors,
-            ));
+            )));
         let cols = columns();
         let list = if pools.is_empty() {
-            widgets::empty("No pools match.", &colors)
+            EmptyState::new("No pools match.").into_any_element()
         } else {
             let count = pools.len();
             let pools = std::sync::Arc::new(pools);
@@ -263,7 +273,9 @@ impl PrometheusView {
                         ),
                 )
                 .child(
-                    widgets::section(format!("Active targets ({})", active.len()), &colors).children(
+                    widgets::sections()
+                .child(
+                    Section::new("active", "Active targets").count(active.len()).child(padded_card(&colors).text_size(u(12.0)).children(
                         active.iter().take(cap).map(|target| {
                             v_flex()
                                 .gap(u(4.0))
@@ -271,7 +283,7 @@ impl PrometheusView {
                                 .child(
                                     h_flex()
                                         .gap(u(8.0))
-                                        .child(widgets::health_label(target.health, &colors))
+                                        .child(widgets::health_label(target.health))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -284,11 +296,11 @@ impl PrometheusView {
                                 .child(label_block("Discovered", &target.discovered, &colors))
                                 .child(label_block("Target", &target.labels, &colors))
                         }),
-                    ),
+                    )),
                 )
                 .when(dropped_total > 0, |this| {
                     this.child(
-                        widgets::section(format!("Dropped targets ({dropped_total})"), &colors)
+                        Section::new("dropped", "Dropped targets").count(dropped_total).child(padded_card(&colors).text_size(u(12.0))
                             .children(dropped.iter().take(cap).map(|d| {
                                 label_block("Discovered", &d.discovered, &colors).pb(u(8.0))
                             }))
@@ -299,24 +311,22 @@ impl PrometheusView {
                                         dropped.len()
                                     ),
                                 ))
-                            }),
+                            })),
                     )
                 })
                 .when(more > 0 && !show_all, |this| {
                     this.child(
-                        div().p(u(14.0)).child(widgets::button(
-                            "pool-show-all",
-                            None,
-                            format!("Show {more} more"),
-                            false,
-                            &colors,
-                            cx.listener(|this, _, _, cx| {
-                                this.discovery_tab.show_all = true;
-                                cx.notify();
-                            }),
-                        )),
+                        div().child(
+                            Button::new("pool-show-all")
+                                .label(format!("Show {more} more"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.discovery_tab.show_all = true;
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                })
+                }),
+                )
                 .into_any_element(),
         )
     }
@@ -342,7 +352,7 @@ fn label_block(
                 .text_color(colors.text_dim)
                 .child("none")
         } else {
-            widgets::chips(labels, colors)
+            widgets::chips(labels)
         })
 }
 

@@ -17,7 +17,10 @@ use kubyl_kube::ConnectionManager;
 use kubyl_kube::kubeconfig::{ContextInfo, SourceKind};
 use kubyl_kube::settings::display_path;
 use kubyl_settings::Settings;
-use kubyl_ui::{ActiveColors, Button, Chip, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, KvList, Pill, fonts, h_flex, kv_mono, kv_text, u,
+    v_flex,
+};
 
 use crate::certs;
 use crate::editor::KubeconfigEditor;
@@ -432,10 +435,6 @@ fn candidate_card(candidate: &CaCandidate, server: &str, colors: &Colors) -> Any
     let (first, second) = fingerprint.split_at(fingerprint.len() / 2 + 1);
     v_flex()
         .gap(u(10.0))
-        .p(u(12.0))
-        .rounded(u(7.0))
-        .border_1()
-        .border_color(colors.border)
         .child(
             h_flex()
                 .gap(u(8.0))
@@ -444,35 +443,43 @@ fn candidate_card(candidate: &CaCandidate, server: &str, colors: &Colors) -> Any
                 .child(div().font_family(fonts::MONO).text_size(u(12.0)).child(server.to_string()))
                 .child(div().text_size(u(12.0)).text_color(colors.yellow).child("· not trusted yet")),
         )
-        .child(widgets::kv(
-            vec![
-                ("Subject", widgets::mono(cert.subject.clone())),
-                (
+        .child(
+            KvList::new()
+                .label_width(90.0)
+                .row("Subject", kv_mono("subject", cert.subject.clone()))
+                .row(
                     "Issuer",
-                    widgets::mono(if cert.self_signed { format!("{} (self-signed)", cert.issuer) } else { cert.issuer.clone() }),
-                ),
-                (
+                    kv_mono(
+                        "issuer",
+                        if cert.self_signed {
+                            format!("{} (self-signed)", cert.issuer)
+                        } else {
+                            cert.issuer.clone()
+                        },
+                    ),
+                )
+                .row(
                     "Valid",
-                    widgets::mono(format!(
-                        "{} → {}",
-                        cert.not_before.strftime("%Y-%m-%d"),
-                        cert.not_after.strftime("%Y-%m-%d")
-                    )),
-                ),
-                ("Source", widgets::text(candidate.origin.label())),
-                (
+                    kv_mono(
+                        "valid",
+                        format!(
+                            "{} → {}",
+                            cert.not_before.strftime("%Y-%m-%d"),
+                            cert.not_after.strftime("%Y-%m-%d")
+                        ),
+                    ),
+                )
+                .row("Source", kv_text("source", candidate.origin.label()))
+                .row(
                     "SHA-256",
                     v_flex()
                         .font_family(fonts::MONO)
                         .text_size(u(11.5))
                         .child(first.trim_end_matches(':').to_string())
-                        .child(second.to_string())
-                        .into_any_element(),
-                ),
-                ("Public key", widgets::mono(cert.spki_hash())),
-            ],
-            colors,
-        ))
+                        .child(second.to_string()),
+                )
+                .row("Public key", kv_mono("spki", cert.spki_hash())),
+        )
         .child(widgets::hint(
             "Trust on first use: compare this fingerprint with the CA your admin gave you, or with `kubectl config view --raw` on a machine you trust (or kubeadm's public key hash). No credentials were sent to this server.",
             colors,
@@ -877,26 +884,28 @@ impl Render for SaveView {
                 &colors,
             ));
         }
-        body = body.child(widgets::kv(
-            vec![
-                ("Backup", widgets::mono(backup_line)),
-                (
+        body = body.child(
+            KvList::new()
+                .label_width(90.0)
+                .row("Backup", kv_mono("backup", backup_line))
+                .row(
                     "Write",
-                    widgets::text(format!("atomic (temp file + rename) · {mode}")),
-                ),
-                (
+                    kv_text("write", format!("atomic (temp file + rename) · {mode}")),
+                )
+                .row(
                     "Checked",
-                    widgets::text(match &self.expected {
-                        Some(hash) if !self.draft => format!(
-                            "unchanged on disk since you opened it (sha256 {}…)",
-                            &hash[..8]
-                        ),
-                        _ => "the file doesn't exist yet".into(),
-                    }),
+                    kv_text(
+                        "checked",
+                        match &self.expected {
+                            Some(hash) if !self.draft => format!(
+                                "unchanged on disk since you opened it (sha256 {}…)",
+                                &hash[..8]
+                            ),
+                            _ => "the file doesn't exist yet".into(),
+                        },
+                    ),
                 ),
-            ],
-            &colors,
-        ));
+        );
         if let Some(error) = &self.error {
             body = body.child(widgets::notice(Severity::Error, error.clone(), &colors));
         }
@@ -940,7 +949,7 @@ impl Render for SaveView {
             .child(header(
                 IconName::Download,
                 format!("Save {}", display_path(&self.path)),
-                Some(Chip::new(chip).into_any_element()),
+                Some(Pill::neutral(chip).into_any_element()),
                 &colors,
             ))
             .child(body)

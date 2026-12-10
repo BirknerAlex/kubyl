@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use gpui::{
-    App, ClipboardItem, ElementId, HighlightStyle, IntoElement, KeyBinding, RenderOnce,
-    SharedString, Window, actions,
+    App, ClipboardItem, ElementId, HighlightStyle, IntoElement, RenderOnce, SharedString, Window,
+    actions,
 };
 use gpui_base::TextSelection;
 
@@ -24,12 +24,18 @@ actions!(
 pub(crate) fn init(cx: &mut App) {
     // Global: inputs, the terminal and the logs bind their own copy in deeper contexts, and the
     // handler passes the keystroke on when nothing is selected (`Ctrl+C` in a shell).
-    cx.bind_keys([KeyBinding::new("secondary-c", CopySelectedText, None)]);
+    cx.bind_keys([kubyl_core::keys::binding(
+        "secondary-c",
+        CopySelectedText,
+        None,
+        cx,
+    )]);
     // Not in the palette: running it from there would start with a press that resets the anchor.
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([kubyl_core::keys::binding(
         "secondary-a",
         SelectAllText,
         Some("Workspace"),
+        cx,
     )]);
 }
 

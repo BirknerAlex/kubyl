@@ -8,11 +8,10 @@ use gpui::{
     SharedString, Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::ResourceRef;
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, IconName, fonts, h_flex, u, v_flex};
 
 use crate::exec::{DebugSpec, PodInfo};
 
@@ -192,50 +191,40 @@ impl Render for DebugDialog {
         } else {
             current.clone().unwrap_or_else(|| "none".into()).into()
         };
-        let target_menu = MenuButton::new("debug-target")
-            .ghost()
-            .compact()
-            .w_full()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(u(6.0))
-                    .child(Icon::new(IconName::Box).size(12.0))
-                    .child(div().flex_1().child(target_label))
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                let none = weak.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("None (no shared processes)")
-                        .checked(current.is_none())
-                        .on_click(move |_, _, cx| {
-                            none.update(cx, |this, cx| {
-                                this.target = None;
-                                cx.notify();
-                            })
-                            .ok();
-                        }),
-                );
-                for name in &containers {
-                    let weak = weak.clone();
-                    let pick = name.clone();
+        let target_menu =
+            kubyl_ui::dropdown_button("debug-target", target_label, Some(IconName::Box), &colors)
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    let none = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(current.as_deref() == Some(name))
+                        PopupMenuItem::new("None (no shared processes)")
+                            .checked(current.is_none())
                             .on_click(move |_, _, cx| {
-                                let pick = pick.clone();
-                                weak.update(cx, |this, cx| {
-                                    this.target = Some(pick);
+                                none.update(cx, |this, cx| {
+                                    this.target = None;
                                     cx.notify();
                                 })
                                 .ok();
                             }),
                     );
-                }
-                menu
-            });
+                    for name in &containers {
+                        let weak = weak.clone();
+                        let pick = name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(current.as_deref() == Some(name))
+                                .on_click(move |_, _, cx| {
+                                    let pick = pick.clone();
+                                    weak.update(cx, |this, cx| {
+                                        this.target = Some(pick);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    menu
+                });
         let pod = self.pod.name.clone().unwrap_or_default();
         v_flex()
             .track_focus(&self.focus)

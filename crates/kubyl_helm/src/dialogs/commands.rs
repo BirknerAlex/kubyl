@@ -69,7 +69,7 @@ impl Render for HelmCommands {
                             .gap(u(10.0))
                             .px(u(10.0))
                             .py(u(6.0))
-                            .rounded(u(5.0))
+                            .rounded(u(kubyl_ui::sizes::RADIUS))
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.hover))
                             .child(

@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
-    IntoElement, Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
+    ListAlignment, ListState, Render, SharedString, Subscription, Task, UniformListScrollHandle,
     Window, div, prelude::*,
 };
 use gpui_component::input::{InputEvent, InputState};
@@ -29,7 +29,10 @@ use kubyl_core::{
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_settings::State;
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, ProdBadge, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, ProdBadge, Segment, Segmented, fonts, h_flex,
+    sizes, u, v_flex, view_bar,
+};
 
 use crate::model::{Alert, Rule, Silence};
 use crate::service::{AlertsService, ClusterAlerts, Pace, Phase};
@@ -178,7 +181,8 @@ pub struct AlertsView {
     pub(crate) silence_filter: Entity<InputState>,
     pub(crate) rules_filter: Entity<InputState>,
     pub(crate) focus: FocusHandle,
-    pub(crate) scroll: UniformListScrollHandle,
+    /// The alert rows (variable height: group headers and alert cards).
+    pub(crate) list: ListState,
     pub(crate) silences_scroll: UniformListScrollHandle,
     pub(crate) rules_scroll: UniformListScrollHandle,
     pub(crate) selected_silence: Option<String>,
@@ -280,7 +284,7 @@ impl AlertsView {
             silence_filter,
             rules_filter,
             focus: cx.focus_handle(),
-            scroll: UniformListScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, gpui::px(400.0)),
             silences_scroll: UniformListScrollHandle::new(),
             rules_scroll: UniformListScrollHandle::new(),
             selected_silence: None,
@@ -421,6 +425,12 @@ impl AlertsView {
             &self.toggled,
             self.resolved_open,
         );
+        // Rows change in place: remeasure them all but stay where the user scrolled to.
+        let top = self.list.logical_scroll_top();
+        self.list.reset(self.rows.len());
+        if top.item_ix < self.rows.len() {
+            self.list.scroll_to(top);
+        }
         if self.selected.is_none() {
             self.selected = self.rows.iter().find_map(|r| self.key_of_row(r));
         }
@@ -504,7 +514,7 @@ impl AlertsView {
     pub(crate) fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(key) = self.rows.get(index).and_then(|r| self.key_of_row(r)) {
             self.selected = Some(key);
-            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            self.list.scroll_to_reveal_item(index);
             self.details_state = details::DetailsState::default();
         }
         cx.notify();
@@ -622,22 +632,20 @@ impl AlertsView {
 
     // ----- Rendering -----
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The view bar (mockup 06): the Alerts / Silences / Rules switcher, the Alertmanager
+    /// sources and their status, the Alertmanager UI, refresh and re-detect.
+    fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
+        let switcher = self.render_tabs(cx);
+        let status = self.cluster.is_some().then(|| self.render_status(cx));
+        let bar = view_bar().child(switcher);
         let Some(cluster) = self.cluster.clone() else {
-            return h_flex()
-                .flex_none()
-                .h(u(44.0))
-                .px(u(16.0))
-                .gap(u(10.0))
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(Icon::new(IconName::Siren).size(15.0).color(colors.accent))
+            return bar
                 .child(
                     div()
-                        .text_size(u(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Alerts in all clusters"),
+                        .text_size(u(12.0))
+                        .text_color(colors.text_faint)
+                        .child("All connected clusters"),
                 )
                 .into_any_element();
         };
@@ -687,11 +695,12 @@ impl AlertsView {
                         .id(("am-source", i))
                         .flex_shrink(1.0)
                         .min_w(u(120.0))
-                        .h(u(22.0))
+                        .h(u(24.0))
                         .px(u(7.0))
                         .gap(u(5.0))
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.border_variant)
                         .text_size(u(11.5))
                         .text_color(color)
                         .child(Icon::new(IconName::Siren).size(11.0).color(color))
@@ -715,11 +724,12 @@ impl AlertsView {
                         .id(("am-locked", i))
                         .flex_shrink(1.0)
                         .min_w(u(120.0))
-                        .h(u(22.0))
+                        .h(u(24.0))
                         .px(u(7.0))
                         .gap(u(5.0))
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.border_variant)
                         .text_color(colors.text_muted)
                         .child(Icon::new(IconName::Lock).size(11.0))
                         .child(
@@ -739,11 +749,12 @@ impl AlertsView {
                     h_flex()
                         .id("rules-source")
                         .flex_none()
-                        .h(u(22.0))
+                        .h(u(24.0))
                         .px(u(7.0))
                         .gap(u(5.0))
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.border_variant)
                         .text_size(u(11.5))
                         .text_color(colors.text_muted)
                         .child(Icon::new(IconName::ListChecks).size(11.0))
@@ -761,73 +772,57 @@ impl AlertsView {
         let ui_cluster = cluster.clone();
         let refresh_cluster = cluster.clone();
         let redetect_cluster = cluster.clone();
-        h_flex()
-            .flex_none()
-            .h(u(44.0))
-            .px(u(16.0))
-            .gap(u(10.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(u(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(Self::cluster_name(&cluster, cx)),
-            )
-            .when(self.production(&cluster, cx), |this| this.child(ProdBadge))
+        // A blocking state (no source, not connected…) has its own "Look again".
+        let blocked = self.blocking_state(cx).is_some();
+        bar.when(self.production(&cluster, cx), |this| this.child(ProdBadge))
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(u(8.0))
+                    .gap(u(6.0))
                     .overflow_hidden()
                     .children(chips),
             )
+            .children(status)
             .when_some(ui, |this, conn| {
                 this.child(
-                    h_flex()
-                        .id("open-am-ui")
-                        .flex_none()
-                        .ml(u(8.0))
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .text_color(colors.text_muted)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(colors.text))
-                        .child(Icon::new(IconName::Globe).size(13.0))
-                        .child("Open Alertmanager UI")
+                    Button::new("open-am-ui")
+                        .icon(IconName::ExternalLink)
+                        .label("Alertmanager")
                         .on_click(move |_, window, cx| {
                             crate::actions::open_alertmanager_ui(&ui_cluster, &conn, window, cx)
                         }),
                 )
             })
-            .child(
-                kubyl_ui::IconButton::new("alerts-refresh", IconName::RefreshCw)
-                    .icon_size(13.0)
-                    .on_click(move |_, _, cx| {
-                        if let Some(service) = AlertsService::global(cx) {
-                            let cluster = refresh_cluster.clone();
-                            service.update(cx, |s, cx| s.refresh_now(&cluster, cx));
-                        }
-                    }),
-            )
-            .child(
-                kubyl_ui::IconButton::new("alerts-redetect", IconName::Search)
-                    .icon_size(13.0)
-                    .on_click(move |_, _, cx| {
-                        if let Some(service) = AlertsService::global(cx) {
-                            let cluster = redetect_cluster.clone();
-                            service.update(cx, |s, cx| s.redetect(&cluster, cx));
-                        }
-                    }),
-            )
+            .when(!blocked, |this| {
+                this.child(
+                    kubyl_ui::IconButton::new("alerts-refresh", IconName::RefreshCw)
+                        .icon_size(13.0)
+                        .tooltip("Refresh")
+                        .on_click(move |_, _, cx| {
+                            if let Some(service) = AlertsService::global(cx) {
+                                let cluster = refresh_cluster.clone();
+                                service.update(cx, |s, cx| s.refresh_now(&cluster, cx));
+                            }
+                        }),
+                )
+                .child(
+                    kubyl_ui::IconButton::new("alerts-redetect", IconName::Search)
+                        .icon_size(13.0)
+                        .tooltip("Look for Alertmanager again")
+                        .on_click(move |_, _, cx| {
+                            if let Some(service) = AlertsService::global(cx) {
+                                let cluster = redetect_cluster.clone();
+                                service.update(cx, |s, cx| s.redetect(&cluster, cx));
+                            }
+                        }),
+                )
+            })
             .into_any_element()
     }
 
+    /// The segmented Alerts / Silences / Rules switcher with counts (mockup `.seg`).
     fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
         let mut firing = 0;
         let mut silences = 0;
         let mut rules = 0;
@@ -852,48 +847,13 @@ impl AlertsView {
                    label: &'static str,
                    count: Option<usize>,
                    cx: &mut Context<Self>| {
-            let active = self.tab == tab;
-            h_flex()
-                .id(id)
-                .h_full()
-                .px(u(10.0))
-                .gap(u(7.0))
-                .cursor_pointer()
-                .text_size(u(13.0))
-                .text_color(if active {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .border_b_2()
-                .border_color(if active {
-                    colors.accent
-                } else {
-                    gpui::transparent_black()
-                })
-                .child(Icon::new(icon).size(13.0))
-                .child(label)
-                .when_some(count, |this, count| {
-                    this.child(
-                        div()
-                            .px(u(6.0))
-                            .rounded(u(4.0))
-                            .bg(colors.chip_background)
-                            .font_family(fonts::MONO)
-                            .text_size(u(11.0))
-                            .text_color(colors.text_muted)
-                            .child(count.to_string()),
-                    )
-                })
+            Segment::new(id, label)
+                .icon(icon)
+                .selected(self.tab == tab)
+                .when_some(count, |this, count| this.count(count.to_string()))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
         };
-        h_flex()
-            .flex_none()
-            .h(u(34.0))
-            .px(u(8.0))
-            .gap(u(4.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
+        Segmented::new()
             .child(tab(
                 "alerts-tab-alerts",
                 Tab::Alerts,
@@ -1012,8 +972,7 @@ impl Render for AlertsView {
                 .update(cx, |input, cx| input.set_value(query, window, cx));
         }
         let colors: Colors = cx.colors().clone();
-        let header = self.render_header(cx);
-        let tabs = self.render_tabs(cx);
+        let header = self.render_view_bar(cx);
         let sign_in = self.render_sign_in(cx);
         let context = self.context();
         let body = match self.tab {
@@ -1024,12 +983,15 @@ impl Render for AlertsView {
         let hints = {
             // A state instead of a list: no list keys.
             let blocked = self.blocking_state(cx).is_some();
+            // Nothing to filter without a source either.
             let mut hints = if blocked {
                 Vec::new()
             } else {
                 self.hints(context, cx)
             };
-            hints.push(("/".into(), "Filter".into()));
+            if !blocked {
+                hints.push(("/".into(), "Filter".into()));
+            }
             hints
         };
         v_flex()
@@ -1041,7 +1003,6 @@ impl Render for AlertsView {
             .text_size(u(sizes::UI_FONT))
             .map(|this| crate::actions::bind_view_actions(this, cx))
             .child(header)
-            .child(tabs)
             .children(sign_in)
             .child(div().flex_1().min_h_0().flex().child(body))
             .child(kubyl_ui::KeyHints::new(hints))
@@ -1164,7 +1125,8 @@ mod tests {
         let view = slot.borrow().clone().unwrap();
         cx.run_until_parked();
         view.update(cx, |view, cx| {
-            assert_eq!(view.rows.len(), 5000);
+            // Grouped by severity: three headers above the alerts.
+            assert_eq!(view.rows.len(), 5003);
             let index = view
                 .rows
                 .iter()
@@ -1193,7 +1155,7 @@ mod tests {
         service.update(cx, |s, cx| s.insert_for_test(&cluster, changed, cx));
         cx.run_until_parked();
         view.update(cx, |view, _| {
-            assert_eq!(view.rows.len(), 5200);
+            assert_eq!(view.rows.len(), 5203);
             assert_eq!(view.selected.as_ref().map(|k| k.1.as_str()), Some("fp2500"));
             let index = view.selected_index().unwrap();
             let shown = rows::alert_of(&view.rows[index], &view.alerts, &view.resolved).unwrap();

@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     SharedString, Subscription, Window, div, prelude::*,
 };
 use kubyl_core::{ActiveContext, DockPanel, DockPosition, TabHandle, TabView};
+use kubyl_resources::format::seconds_since;
 use kubyl_ui::{ActiveColors, IconName, h_flex, u, v_flex};
 
 use super::feed::EventsFeed;
@@ -17,6 +18,8 @@ use super::ui;
 pub const PANEL_ID: &str = "events";
 /// Rows rendered at most (the Events view shows everything).
 const MAX_ROWS: usize = 200;
+/// Events newer than this go under "Last 15 minutes".
+const RECENT_SECONDS: i64 = 15 * 60;
 
 pub struct EventsDock;
 
@@ -56,7 +59,11 @@ impl EventsPanel {
         ];
         let mut this = Self {
             feed,
-            filter: Filter::default(),
+            // Warnings only by default (mockup 02); the chips switch to all or normal.
+            filter: Filter {
+                warnings: Some(true),
+                ..Filter::default()
+            },
             picked: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -122,13 +129,25 @@ impl Render for EventsPanel {
             })
             .ok();
         });
-        let visible: Vec<_> = rows
+        // Grouped by time like the mockup: the last 15 minutes, then earlier.
+        let mut visible: Vec<AnyElement> = Vec::new();
+        let mut group = None;
+        for (i, row) in rows
             .iter()
             .filter(|r| self.filter.matches(r))
             .take(MAX_ROWS)
             .enumerate()
-            .map(|(i, row)| ui::event_item(i, row, &self.feed, now, &colors))
-            .collect();
+        {
+            let recent = row
+                .last
+                .is_some_and(|t| seconds_since(t, now) < RECENT_SECONDS);
+            if group != Some(recent) {
+                group = Some(recent);
+                let label = if recent { "Last 15 minutes" } else { "Earlier" };
+                visible.push(ui::group_heading(label, &colors).into_any_element());
+            }
+            visible.push(ui::event_item(i, row, &self.feed, now, &colors).into_any_element());
+        }
         let empty = visible.is_empty();
         v_flex()
             .track_focus(&self.focus)
@@ -142,27 +161,49 @@ impl Render for EventsPanel {
                     .py(u(8.0))
                     .border_b_1()
                     .border_color(colors.border_variant)
-                    .child(ui::type_chips(&rows, &self.filter, on_type, &colors))
-                    .child(ui::namespace_chip(&self.feed, on_namespace, cx))
-                    .child(div().flex_1())
-                    .child(ui::live_indicator(&status, &colors))
-                    .child(ui::pause_button(&self.feed, cx))
-                    .child(ui::ask_button(&self.feed, &self.filter, cx)),
+                    // The chips give way first (they scroll); the namespace picker, the stream
+                    // controls and Live keep their size and stay last.
+                    .child(
+                        h_flex()
+                            .id("events-filters")
+                            .flex_1()
+                            .min_w_0()
+                            .gap(u(4.0))
+                            .overflow_x_scroll()
+                            .child(ui::type_chips(&rows, &self.filter, on_type, &colors)),
+                    )
+                    .child(ui::namespace_chip(&self.feed, on_namespace, &colors, cx))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(u(4.0))
+                            .child(ui::ask_button(&self.feed, &self.filter, cx))
+                            .child(ui::pause_button(&self.feed, cx))
+                            .child(ui::live_indicator(&status)),
+                    ),
             )
             .child(
                 div()
                     .id("events-stream")
                     .flex_1()
                     .min_h_0()
+                    .py(u(4.0))
                     .overflow_y_scroll()
                     .children(visible)
+                    // An inline empty: one centred 12 px text-3 line.
                     .when(empty, |this| {
                         this.child(
                             div()
-                                .p(u(14.0))
+                                .w_full()
+                                .py(u(16.0))
+                                .text_center()
                                 .text_size(u(12.0))
                                 .text_color(colors.text_dim)
-                                .child("No events."),
+                                .child(if self.filter.warnings == Some(true) {
+                                    "No warnings"
+                                } else {
+                                    "No events"
+                                }),
                         )
                     }),
             )

@@ -8,13 +8,15 @@ use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement,
     SharedString, Subscription, Window, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::{Notification, NotificationCenter};
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::settings::{ColorTag, ColorTagExt as _};
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, KvList, Pill, Section, Toggle, dropdown_button,
+    fonts, h_flex, kv_link, kv_mono, sizes, switch_row, u, v_flex,
+};
 use serde_json::{Map, Value, json};
 
 use crate::certs;
@@ -510,7 +512,12 @@ impl KubeconfigEditor {
             )
             .when(production, |this| this.child(kubyl_ui::ProdBadge))
             .when(current, |this| {
-                this.child(kubyl_ui::Chip::new("current-context").text_color(colors.accent))
+                this.child(
+                    Pill::neutral("current-context")
+                        .color(colors.accent)
+                        .no_dot()
+                        .mono(),
+                )
             })
             .child(div().flex_1())
             .child({
@@ -552,10 +559,7 @@ impl KubeconfigEditor {
             .when(entry.kind == Kind::Context, |this| {
                 let name = entry.name.clone();
                 this.child(
-                    MenuButton::new("kc-context-more")
-                        .ghost()
-                        .compact()
-                        .child(Icon::new(IconName::Ellipsis).size(14.0))
+                    kubyl_ui::dropdown_icon_button("kc-context-more", IconName::Ellipsis, colors)
                         .dropdown_menu(move |menu, _, _| {
                             let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                             let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
@@ -635,39 +639,26 @@ impl KubeconfigEditor {
                 Kind::Cluster => "cluster",
                 _ => "user",
             };
-            MenuButton::new(id)
-                .outline()
-                .w_full()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(u(6.0))
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.5))
-                        .child(div().flex_1().truncate().child(label))
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    for name in &names {
-                        let weak = weak.clone();
-                        let name = name.clone();
-                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                            move |_, window, cx| {
-                                let name = name.clone();
-                                weak.update(cx, |this, cx| {
-                                    this.change_body(window, cx, |b| {
-                                        model::set_str(b, &[key], &name)
-                                    })
-                                })
-                                .ok();
-                            },
-                        ));
-                    }
-                    if kind == Kind::User {
-                        let weak = weak.clone();
-                        menu = menu.separator().item(
-                            PopupMenuItem::new("No user (anonymous)").on_click(
+            dropdown_button(id, label, None, colors).dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for name in &names {
+                    let weak = weak.clone();
+                    let name = name.clone();
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                        move |_, window, cx| {
+                            let name = name.clone();
+                            weak.update(cx, |this, cx| {
+                                this.change_body(window, cx, |b| model::set_str(b, &[key], &name))
+                            })
+                            .ok();
+                        },
+                    ));
+                }
+                if kind == Kind::User {
+                    let weak = weak.clone();
+                    menu =
+                        menu.separator()
+                            .item(PopupMenuItem::new("No user (anonymous)").on_click(
                                 move |_, window, cx| {
                                     weak.update(cx, |this, cx| {
                                         this.change_body(window, cx, |b| {
@@ -676,15 +667,14 @@ impl KubeconfigEditor {
                                     })
                                     .ok();
                                 },
-                            ),
-                        );
-                    }
-                    menu
-                })
+                            ));
+                }
+                menu
+            })
         };
         let edit_link =
             |id: &'static str, kind: Kind, name: String, weak: gpui::WeakEntity<Self>| {
-                widgets::link(
+                kv_link(
                     id,
                     format!("Edit {}", kind.label()),
                     colors,
@@ -711,10 +701,8 @@ impl KubeconfigEditor {
         };
         let ns_picker = (!namespaces.is_empty()).then(|| {
             let weak = weak.clone();
-            MenuButton::new("kc-ns-pick")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::ChevronDown).size(11.0))
+            dropdown_button("kc-ns-pick", "Pick", None, colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for ns in &namespaces {
@@ -737,7 +725,7 @@ impl KubeconfigEditor {
         });
         let current = self.doc.current_context() == Some(entry.name.as_str());
         let name = entry.name.clone();
-        let card = widgets::card("Context", None, colors)
+        let card = kubyl_ui::padded_card(colors)
             .child(widgets::row(
                 "Cluster",
                 h_flex()
@@ -801,14 +789,10 @@ impl KubeconfigEditor {
                     colors,
                 )
             }))
-            .child(widgets::option_row(
-                "kc-current",
+            .child(switch_row(
                 "Current context",
-                "kubectl uses it when no --context is given",
-                current,
-                true,
-                colors,
-                {
+                Some("kubectl uses it when no --context is given".into()),
+                Toggle::new("kc-current", current).on_click({
                     let weak = weak.clone();
                     move |_, window, cx| {
                         let name = name.clone();
@@ -823,11 +807,12 @@ impl KubeconfigEditor {
                         })
                         .ok();
                     }
-                },
+                }),
+                colors,
             ));
         v_flex()
             .gap(u(14.0))
-            .child(card)
+            .child(Section::new("kc-context-card", "Context").child(card))
             .child(self.render_overrides(entry, colors, cx))
             .into_any_element()
     }
@@ -839,17 +824,15 @@ impl KubeconfigEditor {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card = widgets::card(
-            "Kubyl overrides",
-            Some("settings.json (not written to the kubeconfig)"),
-            colors,
-        );
+        let card = kubyl_ui::padded_card(colors);
+        let section = Section::new("kc-overrides", "Kubyl overrides")
+            .trailing("settings.json (not written to the kubeconfig)");
         let Some(id) = self.cluster_id(&entry.name, cx) else {
-            return card
-                .child(widgets::hint(
+            return section
+                .child(card.child(widgets::hint(
                     "Save the file to set a display name, color, production and read-only for this context.",
                     colors,
-                ))
+                )))
                 .into_any_element();
         };
         let manager = ConnectionManager::global(cx);
@@ -887,33 +870,36 @@ impl KubeconfigEditor {
                 });
             }
         };
-        card.children(self.form.inputs.get("display-name").map(|state| {
-            widgets::row(
-                "Display name",
-                widgets::text_input(state, false, false, colors),
+        let card = card
+            .children(self.form.inputs.get("display-name").map(|state| {
+                widgets::row(
+                    "Display name",
+                    widgets::text_input(state, false, false, colors),
+                    colors,
+                )
+            }))
+            .child(widgets::row("Color", swatches, colors))
+            .child(switch_row(
+                "Production cluster",
+                Some("Red accent in title bar, typed confirmation for delete / scale to 0".into()),
+                Toggle::new("kc-prod", settings.production).on_click(toggle_setting(
+                    "production",
+                    settings.production,
+                    id.clone(),
+                )),
                 colors,
-            )
-        }))
-        .child(widgets::row("Color", swatches, colors))
-        .child(widgets::option_row(
-            "kc-prod",
-            "Production cluster",
-            "Red accent in title bar, typed confirmation for delete / scale to 0",
-            settings.production,
-            true,
-            colors,
-            toggle_setting("production", settings.production, id.clone()),
-        ))
-        .child(widgets::option_row(
-            "kc-ro",
-            "Read-only mode",
-            "Block all mutating requests from this app",
-            settings.read_only,
-            true,
-            colors,
-            toggle_setting("read_only", settings.read_only, id.clone()),
-        ))
-        .into_any_element()
+            ))
+            .child(switch_row(
+                "Read-only mode",
+                Some("Block all mutating requests from this app".into()),
+                Toggle::new("kc-ro", settings.read_only).on_click(toggle_setting(
+                    "read_only",
+                    settings.read_only,
+                    id.clone(),
+                )),
+                colors,
+            ));
+        section.child(card).into_any_element()
     }
 
     // ----- Cluster -----
@@ -945,26 +931,20 @@ impl KubeconfigEditor {
         ];
         let seg = {
             let weak = weak.clone();
-            widgets::segmented(
-                "kc-ca-mode",
-                options,
-                mode,
-                colors,
-                move |mode, window, cx| {
-                    let mode = *mode;
-                    weak.update(cx, |this, cx| {
+            widgets::segmented("kc-ca-mode", options, mode, move |mode, window, cx| {
+                let mode = *mode;
+                weak.update(cx, |this, cx| {
+                    this.form.modes.insert("ca", mode);
+                    if mode == PemMode::System {
+                        this.change_body(window, cx, |b| {
+                            PemSource::None.write(b, model::CA_FILE, model::CA_DATA)
+                        });
                         this.form.modes.insert("ca", mode);
-                        if mode == PemMode::System {
-                            this.change_body(window, cx, |b| {
-                                PemSource::None.write(b, model::CA_FILE, model::CA_DATA)
-                            });
-                            this.form.modes.insert("ca", mode);
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                },
-            )
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
         };
         let server = model::get_str(body, &["server"]);
         let fetch = {
@@ -1010,19 +990,12 @@ impl KubeconfigEditor {
                 ca_block = ca_block.child(cert_card(cert, colors));
             }
         }
-        let card = widgets::card("Cluster", None, colors)
+        let card = kubyl_ui::padded_card(colors)
             .children(self.input_row("server", "Server URL", true, colors))
             .child(widgets::row_with_hint("Certificate authority", ca_block, None, colors))
             .children(self.input_row("tls-server-name", "TLS server name", true, colors))
             .children(self.input_row("proxy-url", "Proxy URL", true, colors))
-            .child(widgets::option_row(
-                "kc-insecure",
-                "Skip TLS verification",
-                "Insecure: anyone on the network path can read your credentials",
-                insecure,
-                true,
-                colors,
-                {
+            .child(switch_row("Skip TLS verification", Some("Insecure: anyone on the network path can read your credentials".into()), Toggle::new("kc-insecure", insecure).on_click({
                     let weak = weak.clone();
                     move |_, window, cx| {
                         weak.update(cx, |this, cx| {
@@ -1030,8 +1003,7 @@ impl KubeconfigEditor {
                         })
                         .ok();
                     }
-                },
-            ))
+                }), colors))
             .when(insecure, |this| {
                 this.child(widgets::notice(
                     Severity::Error,
@@ -1039,24 +1011,16 @@ impl KubeconfigEditor {
                     colors,
                 ))
             })
-            .child(widgets::option_row(
-                "kc-compression",
-                "Disable compression",
-                "Don't ask the API server for compressed responses",
-                no_compression,
-                true,
-                colors,
-                move |_, window, cx| {
+            .child(switch_row("Disable compression", Some("Don't ask the API server for compressed responses".into()), Toggle::new("kc-compression", no_compression).on_click(move |_, window, cx| {
                     weak.update(cx, |this, cx| {
                         this.change_body(window, cx, |b| model::set_bool(b, &["disable-compression"], !no_compression))
                     })
                     .ok();
-                },
-            ));
+                }), colors));
         let used = self.doc.used_by(Kind::Cluster, &entry.name);
         v_flex()
             .gap(u(14.0))
-            .child(card)
+            .child(Section::new("kc-cluster-card", "Cluster").child(card))
             .when(!used.is_empty(), |this| {
                 this.child(widgets::hint(
                     format!("Used by {}", used.join(", ")),
@@ -1080,15 +1044,8 @@ impl KubeconfigEditor {
         let kind = AuthKind::detect(body);
         let kind_picker = {
             let weak = weak.clone();
-            MenuButton::new("kc-auth-kind")
-                .outline()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .child(kind.label())
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button("kc-auth-kind", kind.label(), None, colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for choice in AuthKind::CHOICES {
@@ -1107,7 +1064,7 @@ impl KubeconfigEditor {
                     menu
                 })
         };
-        let mut card = widgets::card("User", None, colors).child(widgets::row(
+        let mut card = kubyl_ui::padded_card(colors).child(widgets::row(
             "Authentication",
             kind_picker,
             colors,
@@ -1177,9 +1134,12 @@ impl KubeconfigEditor {
                 if !extra.is_empty() {
                     card = card.child(widgets::row_with_hint(
                         "Extra parameters",
-                        v_flex()
-                            .gap(u(2.0))
-                            .children(extra.into_iter().map(widgets::mono)),
+                        v_flex().gap(u(2.0)).children(
+                            extra
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, line)| kv_mono(("kc-extra", ix), line)),
+                        ),
                         Some(widgets::hint("Edit them in the YAML tab.", colors)),
                         colors,
                     ));
@@ -1211,7 +1171,7 @@ impl KubeconfigEditor {
         let used = self.doc.used_by(Kind::User, &entry.name);
         v_flex()
             .gap(u(14.0))
-            .child(card)
+            .child(Section::new("kc-user-card", "User").child(card))
             .when(!used.is_empty(), |this| {
                 this.child(widgets::hint(
                     format!("Used by {}", used.join(", ")),
@@ -1247,7 +1207,6 @@ impl KubeconfigEditor {
                         (PemMode::Pem, "Inline".into(), Some(IconName::Code)),
                     ],
                     mode,
-                    colors,
                     move |mode, _, cx| {
                         let mode = *mode;
                         weak.update(cx, |this, cx| {
@@ -1328,15 +1287,8 @@ impl KubeconfigEditor {
         let weak = cx.entity().downgrade();
         let presets = {
             let weak = weak.clone();
-            MenuButton::new("kc-exec-preset")
-                .ghost()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .child("Presets")
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button("kc-exec-preset", "Presets", None, colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for preset in ExecPreset::ALL {
@@ -1363,36 +1315,34 @@ impl KubeconfigEditor {
                       choices: &'static [&'static str],
                       path: &'static [&'static str],
                       weak: gpui::WeakEntity<Self>| {
-            MenuButton::new(id)
-                .outline()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .child(if value.is_empty() {
-                            "(not set)".to_string()
-                        } else {
-                            value.clone()
-                        })
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    for c in choices {
-                        let weak = weak.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(if c.is_empty() { "(not set)" } else { c })
-                                .on_click(move |_, window, cx| {
-                                    weak.update(cx, |this, cx| {
-                                        this.change_body(window, cx, |b| model::set_str(b, path, c))
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    menu
-                })
+            dropdown_button(
+                id,
+                if value.is_empty() {
+                    "(not set)".to_string()
+                } else {
+                    value.clone()
+                },
+                None,
+                colors,
+            )
+            .flex_none()
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for c in choices {
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if c.is_empty() { "(not set)" } else { c }).on_click(
+                            move |_, window, cx| {
+                                weak.update(cx, |this, cx| {
+                                    this.change_body(window, cx, |b| model::set_str(b, path, c))
+                                })
+                                .ok();
+                            },
+                        ),
+                    );
+                }
+                menu
+            })
         };
         let env_rows = v_flex()
             .gap(u(6.0))
@@ -1451,7 +1401,7 @@ impl KubeconfigEditor {
                 self.form.areas.get("exec-args").map(|s| {
                     div()
                         .h(u(96.0))
-                        .rounded(u(5.0))
+                        .rounded(u(sizes::RADIUS))
                         .border_1()
                         .border_color(colors.border)
                         .bg(colors.input_background)
@@ -1480,20 +1430,12 @@ impl KubeconfigEditor {
                 choice("kc-exec-interactive", interactive, &["", "Never", "IfAvailable", "Always"], &["exec", "interactiveMode"], weak.clone()),
                 colors,
             ))
-            .child(widgets::option_row(
-                "kc-exec-cluster-info",
-                "Provide cluster info",
-                "Pass the server and CA to the plugin (KUBERNETES_EXEC_INFO)",
-                cluster_info,
-                true,
-                colors,
-                move |_, window, cx| {
+            .child(switch_row("Provide cluster info", Some("Pass the server and CA to the plugin (KUBERNETES_EXEC_INFO)".into()), Toggle::new("kc-exec-cluster-info", cluster_info).on_click(move |_, window, cx| {
                     weak.update(cx, |this, cx| {
                         this.change_body(window, cx, |b| model::set_bool(b, &["exec", "provideClusterInfo"], !cluster_info))
                     })
                     .ok();
-                },
-            ))
+                }), colors))
             .children(self.input_row("exec-hint", "Install hint", false, colors))
             .child(widgets::hint(
                 "Kubyl runs a plugin from unsaved edits only after you saw its command, arguments and environment and agreed.",
@@ -1527,12 +1469,12 @@ impl KubeconfigEditor {
             .filter(|(_, p)| p.severity != Severity::Info)
             .count();
         // Only notes (certificate expiry and the like): no "Problems · 0".
-        let title = if count == 0 {
-            "Notes".to_string()
+        let section = if count == 0 {
+            Section::new("kc-problems", "Notes")
         } else {
-            format!("Problems · {count}")
+            Section::new("kc-problems", "Problems").count(count)
         };
-        let mut card = widgets::card(title, None, colors);
+        let mut card = kubyl_ui::padded_card(colors);
         for (owner, problem) in found {
             let (color, icon) = widgets::severity_style(problem.severity, colors);
             card = card.child(
@@ -1559,7 +1501,7 @@ impl KubeconfigEditor {
                     ),
             );
         }
-        Some(card.into_any_element())
+        Some(section.child(card).into_any_element())
     }
 
     /// "Last test": the context's last result, if it was tested.
@@ -1588,16 +1530,16 @@ impl KubeconfigEditor {
                 .gap(u(10.0))
                 .px(u(14.0))
                 .py(u(10.0))
-                .rounded(u(8.0))
+                .rounded(u(sizes::RADIUS_CARD))
                 .border_1()
-                .border_color(colors.border)
+                .border_color(colors.border_variant)
                 .bg(colors.panel)
                 .child(
                     div()
                         .text_size(u(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_dim)
-                        .child(format!("LAST TEST · {}", when.to_uppercase())),
+                        .text_color(colors.text_faint)
+                        .child(format!("Last test · {when}")),
                 )
                 .child(crate::panel::badge(&report, colors))
                 .child(
@@ -1608,7 +1550,7 @@ impl KubeconfigEditor {
                         .text_size(u(12.5))
                         .child(report.summary()),
                 )
-                .child(widgets::link(
+                .child(kv_link(
                     "kc-last-test",
                     "Details",
                     colors,
@@ -1636,7 +1578,7 @@ fn title_case(word: &str) -> String {
 fn pem_area(state: &Entity<TextareaState>, colors: &Colors) -> AnyElement {
     div()
         .h(u(110.0))
-        .rounded(u(5.0))
+        .rounded(u(sizes::RADIUS))
         .border_1()
         .border_color(colors.border)
         .bg(colors.input_background)
@@ -1662,33 +1604,22 @@ pub fn cert_card(cert: &certs::CertInfo, colors: &Colors) -> AnyElement {
     } else {
         (colors.text, format!("until {}", cert.not_after_date()))
     };
-    div()
-        .p(u(10.0))
-        .rounded(u(6.0))
-        .border_1()
-        .border_color(colors.border_variant)
-        .child(widgets::kv(
-            vec![
-                ("Subject", widgets::mono(cert.subject.clone())),
-                (
-                    "Issuer",
-                    widgets::mono(if cert.self_signed {
-                        format!("{} (self-signed)", cert.issuer)
-                    } else {
-                        cert.issuer.clone()
-                    }),
-                ),
-                (
-                    "Valid",
-                    div()
-                        .text_color(validity_color)
-                        .child(validity)
-                        .into_any_element(),
-                ),
-                ("SHA-256", widgets::mono(cert.fingerprint())),
-            ],
-            colors,
-        ))
+    KvList::new()
+        .label_width(90.0)
+        .row("Subject", kv_mono("subject", cert.subject.clone()))
+        .row(
+            "Issuer",
+            kv_mono(
+                "issuer",
+                if cert.self_signed {
+                    format!("{} (self-signed)", cert.issuer)
+                } else {
+                    cert.issuer.clone()
+                },
+            ),
+        )
+        .row("Valid", div().text_color(validity_color).child(validity))
+        .row("SHA-256", kv_mono("sha256", cert.fingerprint()))
         .into_any_element()
 }
 

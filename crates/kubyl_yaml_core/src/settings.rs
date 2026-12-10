@@ -12,9 +12,6 @@ pub struct YamlSettings {
     pub validate: bool,
     /// Hide `metadata.managedFields` (a code lens names the managers).
     pub hide_managed_fields: bool,
-    /// Ask for confirmation (with the diff summary and the object's name typed) before applying
-    /// to clusters marked as production.
-    pub confirm_apply_on_prod: bool,
     /// Show the diff side by side instead of unified.
     pub side_by_side_diff: bool,
 }
@@ -24,7 +21,6 @@ impl Default for YamlSettings {
         Self {
             validate: true,
             hide_managed_fields: true,
-            confirm_apply_on_prod: true,
             side_by_side_diff: false,
         }
     }

@@ -5,14 +5,14 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, FontWeight, Global, IntoElement, Render,
-    SharedString, Subscription, Task, Window, div, prelude::*,
+    AnyView, App, AppContext as _, Context, Entity, Global, IntoElement, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*,
 };
 use kubyl_charts::{
     ChartData, ChartKind, LineChart, Series, TimeRange, TimeRangePicker, series_color,
 };
 use kubyl_core::{ClusterId, DetailsSection, ResourceRef};
-use kubyl_ui::{ActiveColors, Colors, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Colors, Section, card, fonts, h_flex, u, v_flex};
 
 use crate::panels::{self, PanelDef};
 use crate::service::{MetricsService, RangeKey, RangeState, Source};
@@ -279,41 +279,36 @@ impl Render for MetricsSection {
             }
             Source::Unknown | Source::Detecting => Some("Looking for Prometheus…".into()),
         };
-        v_flex()
-            .px(u(14.0))
-            .py(u(12.0))
-            .gap(u(10.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(11.0))
-                    .text_color(colors.text_dim)
-                    .child(
+        let range_picker = source.has_history().then(|| {
+            TimeRangePicker::new("details-range", range)
+                .compact()
+                .on_change(|range, _, cx| cx.set_global(DetailsRange(range)))
+        });
+        let charts = source.has_history() && !visible.is_empty();
+        // Like the other details sections: the label outside, the charts in a card; with no
+        // charts, one inline text-3 line.
+        div().mx(u(12.0)).mt(u(12.0)).child(
+            Section::new("details-metrics", "Metrics")
+                .count(format!("last {}", range.label()))
+                .when_some(range_picker, |this, picker| this.trailing(picker))
+                .when_some(hint, |this, hint| {
+                    this.child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("METRICS · LAST {}", range.label().to_uppercase())),
+                            .px(u(4.0))
+                            .text_size(u(12.0))
+                            .text_color(colors.text_faint)
+                            .child(hint),
                     )
-                    .child(div().flex_1())
-                    .when(source.has_history(), |this| {
-                        this.child(
-                            TimeRangePicker::new("details-range", range)
-                                .compact()
-                                .on_change(|range, _, cx| cx.set_global(DetailsRange(range))),
-                        )
-                    }),
-            )
-            .when_some(hint, |this, hint| {
-                this.child(
-                    div()
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child(hint),
-                )
-            })
-            .when(source.has_history(), |this| {
-                this.children(visible.iter().map(|p| self.panel(p, &colors)))
-            })
+                })
+                .when(charts, |this| {
+                    this.child(
+                        card(&colors)
+                            .px(u(12.0))
+                            .py(u(10.0))
+                            .gap(u(10.0))
+                            .children(visible.iter().map(|p| self.panel(p, &colors))),
+                    )
+                }),
+        )
     }
 }

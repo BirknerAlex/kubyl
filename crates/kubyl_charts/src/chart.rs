@@ -174,7 +174,7 @@ impl LineChart {
             .gap(u(3.0))
             .px(u(8.0))
             .py(u(6.0))
-            .rounded(u(5.0))
+            .rounded(u(6.0))
             .border_1()
             .border_color(colors.border)
             .bg(colors.elevated)

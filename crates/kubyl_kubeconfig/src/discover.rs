@@ -355,7 +355,6 @@ impl Render for DiscoverView {
                     .map(|p| (*p, SharedString::from(p.label()), Some(IconName::Cloud)))
                     .collect(),
                 provider,
-                &colors,
                 move |p, _, cx| {
                     let p = *p;
                     weak.update(cx, |this, cx| {

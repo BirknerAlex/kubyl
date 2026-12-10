@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::{AnyElement, App, FontWeight, IntoElement, SharedString, Window, div, prelude::*};
-use kubyl_ui::{Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{Button, Chip, Colors, Icon, IconName, Section, card, fonts, h_flex, u, v_flex};
 
 use crate::conntest::{Fix, Report, Status, StepKind};
 use crate::state::SignInState;
@@ -34,7 +34,7 @@ pub fn report(
     handlers: &Handlers,
     colors: &Colors,
 ) -> AnyElement {
-    let mut steps = v_flex().gap(u(10.0));
+    let mut steps: Vec<AnyElement> = Vec::new();
     let skipped: Vec<&'static str> = report
         .steps
         .iter()
@@ -45,7 +45,7 @@ pub fn report(
         if step.status == Status::Skipped && step.lines.iter().any(|l| l.starts_with("Skipped")) {
             continue;
         }
-        steps = steps.child(step_row(id, step, report, sign_in, handlers, colors));
+        steps.push(step_row(id, step, report, sign_in, handlers, colors));
     }
     if !skipped.is_empty() {
         let why = report
@@ -54,10 +54,10 @@ pub fn report(
             .find(|s| s.status == Status::Skipped)
             .and_then(|s| s.lines.first().cloned())
             .unwrap_or_default();
-        steps = steps.child(
+        steps.push(
             h_flex()
                 .items_start()
-                .gap(u(10.0))
+                .gap(u(9.0))
                 .child(widgets::status_icon(Status::Skipped, colors))
                 .child(
                     v_flex()
@@ -74,9 +74,20 @@ pub fn report(
                                 .text_color(colors.text_faint)
                                 .child(skipped.join(" · ")),
                         ),
-                ),
+                )
+                .into_any_element(),
         );
     }
+    // `.card` of `.step` rows.
+    let count = steps.len();
+    let line = colors.border_variant;
+    let steps = card(colors).children(steps.into_iter().enumerate().map(move |(i, step)| {
+        div()
+            .px(u(11.0))
+            .py(u(8.0))
+            .when(i + 1 < count, |this| this.border_b_1().border_color(line))
+            .child(step)
+    }));
     let header = h_flex()
         .gap(u(8.0))
         .child(
@@ -145,8 +156,9 @@ fn step_row(
             .child(
                 div()
                     .flex_1()
+                    .pt(u(2.0))
                     .text_size(u(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .when(dim, |this| this.text_color(colors.text_faint))
                     .child(step.kind.title()),
             )
@@ -155,8 +167,9 @@ fn step_row(
                     .filter(|_| step.kind != StepKind::Latency)
                     .map(|ms| {
                         div()
+                            .pt(u(2.0))
                             .text_size(u(11.5))
-                            .text_color(colors.text_dim)
+                            .text_color(colors.text_faint)
                             .child(if ms >= 1000 {
                                 format!("{:.1} s", ms as f64 / 1000.0)
                             } else {
@@ -229,7 +242,7 @@ fn step_row(
     }
     h_flex()
         .items_start()
-        .gap(u(10.0))
+        .gap(u(9.0))
         .child(widgets::status_icon(step.status, colors))
         .child(body)
         .into_any_element()
@@ -350,31 +363,15 @@ fn fix_row(
 fn namespaces(id: &str, names: &[String], handlers: &Handlers, colors: &Colors) -> AnyElement {
     let shown: Vec<String> = names.iter().take(12).cloned().collect();
     let more = names.len().saturating_sub(shown.len());
-    v_flex()
-        .gap(u(8.0))
-        .p(u(10.0))
-        .rounded(u(6.0))
-        .border_1()
-        .border_color(colors.border_variant)
+    Section::new(SharedString::from(format!("{id}-namespaces")), "Namespaces")
+        .count(names.len())
+        .when(handlers.namespace.is_some(), |this| {
+            this.trailing("click one: use as default")
+        })
         .child(
-            h_flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(u(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_dim)
-                        .child(format!("NAMESPACES · {}", names.len())),
-                )
-                .children(handlers.namespace.as_ref().map(|_| {
-                    div()
-                        .text_size(u(11.0))
-                        .text_color(colors.text_dim)
-                        .child("click one: use as default")
-                })),
-        )
-        .child(
-            h_flex()
+            card(colors)
+                .p(u(10.0))
+                .flex_row()
                 .flex_wrap()
                 .gap(u(6.0))
                 .children(shown.into_iter().enumerate().map(|(ix, name)| {
@@ -382,23 +379,15 @@ fn namespaces(id: &str, names: &[String], handlers: &Handlers, colors: &Colors) 
                     let value = name.clone();
                     div()
                         .id(SharedString::from(format!("{id}-ns-{ix}")))
-                        .px(u(7.0))
-                        .h(u(20.0))
-                        .flex()
-                        .items_center()
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
-                        .text_size(u(11.5))
-                        .text_color(colors.text_muted)
                         .when(on_click.is_some(), |this| {
-                            this.cursor_pointer().hover(|s| s.bg(colors.hover))
+                            this.cursor_pointer().hover(|s| s.opacity(0.8))
                         })
                         .on_click(move |_, window, cx| {
                             if let Some(f) = &on_click {
                                 f(&value, window, cx);
                             }
                         })
-                        .child(name)
+                        .child(Chip::new(name))
                 }))
                 .when(more > 0, |this| {
                     this.child(

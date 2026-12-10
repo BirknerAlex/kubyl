@@ -1,4 +1,4 @@
-use gpui::{App, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
+use gpui::{App, IntoElement, RenderOnce, SharedString, Window, div, prelude::*};
 use gpui_component::h_flex;
 
 use crate::{ActiveColors, fonts, sizes, u};
@@ -84,20 +84,22 @@ impl RenderOnce for Kbd {
         let colors = cx.colors();
         div()
             .flex_none()
-            .px(u(5.0))
+            .px(u(4.0))
             .rounded(u(4.0))
             .border_1()
+            .border_b_2()
             .border_color(colors.border)
             .bg(colors.kbd_background)
             .font_family(fonts::MONO)
-            .text_size(u(11.0))
-            .line_height(u(15.0))
-            .text_color(colors.text_muted)
+            .text_size(u(10.5))
+            .line_height(u(14.0))
+            .text_color(colors.text_dim)
             .child(self.label)
     }
 }
 
-/// The k9s-style key-hint bar under list views (`.hints`): `l Logs  s Shell  d Describe`.
+/// The key-hint bar under list views: keycaps in `text-3`, never the accent. Hints that don't fit
+/// are cut whole at the right edge, so order them by importance.
 #[derive(IntoElement, Default)]
 pub struct KeyHints {
     hints: Vec<(SharedString, SharedString)>,
@@ -114,11 +116,15 @@ impl KeyHints {
 impl RenderOnce for KeyHints {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
+        // One line: the hints wrap, and the overflow hides every hint that would start a
+        // second line, so a hint is either shown whole or not at all.
+        let line = sizes::KEY_HINTS - 1.0;
         h_flex()
             .flex_none()
+            .flex_wrap()
+            .content_start()
             .h(u(sizes::KEY_HINTS))
-            .px(u(12.0))
-            .gap(u(14.0))
+            .pl(u(12.0))
             .overflow_hidden()
             .border_t_1()
             .border_color(colors.border_variant)
@@ -127,23 +133,54 @@ impl RenderOnce for KeyHints {
             .text_color(colors.text_dim)
             .whitespace_nowrap()
             .children(self.hints.into_iter().map(|(key, label)| {
+                let destructive = is_destructive(&label);
                 h_flex()
+                    .flex_none()
+                    .h(u(line))
+                    .mr(u(14.0))
                     .gap(u(5.0))
+                    .child(Kbd::keystroke(&key))
                     .child(
                         div()
-                            .font_family(fonts::MONO)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.accent)
-                            .child(format_keystroke(&key)),
+                            .when(destructive, |this| this.text_color(colors.red))
+                            .child(label),
                     )
-                    .child(label)
             }))
     }
 }
 
+/// Hints that destroy or interrupt something (delete, kill, uninstall…) are drawn in red.
+fn is_destructive(label: &str) -> bool {
+    const WORDS: [&str; 7] = [
+        "delete",
+        "kill",
+        "uninstall",
+        "drain",
+        "expire",
+        "evict",
+        "remove",
+    ];
+    let first = label
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('…')
+        .to_lowercase();
+    WORDS.contains(&first.as_str())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_chord;
+    use super::{format_chord, is_destructive};
+
+    #[test]
+    fn destructive_hints() {
+        assert!(is_destructive("Delete…"));
+        assert!(is_destructive("Kill"));
+        assert!(is_destructive("Uninstall…"));
+        assert!(!is_destructive("Logs"));
+        assert!(!is_destructive("Describe"));
+    }
 
     #[test]
     fn formats_keystrokes_per_platform() {

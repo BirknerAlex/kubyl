@@ -608,8 +608,7 @@ pub async fn discover(
             }
             Some(urls) => discover::from_prometheus(urls, &gathered.slices, &gathered.services),
             None if prometheus.is_none() => {
-                out.notes
-                    .push("Prometheus: none found (phase 07's discovery)".into());
+                out.notes.push("Prometheus: none found".into());
                 Vec::new()
             }
             None => Vec::new(),

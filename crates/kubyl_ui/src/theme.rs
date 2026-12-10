@@ -1,57 +1,92 @@
 use gpui::{App, Global, Hsla, px, rgb, rgba};
 
-/// Font families. Both are bundled (see `assets/fonts`).
+/// Font families. IBM Plex is bundled (see `assets/fonts`); macOS uses its system UI font.
 pub mod fonts {
+    /// The UI font: SF Pro on macOS, IBM Plex Sans elsewhere.
+    #[cfg(target_os = "macos")]
+    pub const UI: &str = ".SystemUIFont";
+    #[cfg(not(target_os = "macos"))]
     pub const UI: &str = "IBM Plex Sans";
+    /// Names, values and code.
     pub const MONO: &str = "IBM Plex Mono";
 }
 
 /// Fixed chrome sizes from the mockups, in unscaled pixels (wrap with [`crate::u`]).
 pub mod sizes {
     pub const TITLE_BAR: f32 = 38.0;
-    pub const TAB_BAR: f32 = 34.0;
-    pub const STATUS_BAR: f32 = 28.0;
+    /// A view's toolbar: title, subtitle, view switchers, the ⌘K field.
+    pub const VIEW_TOOLBAR: f32 = 52.0;
+    pub const TAB_BAR: f32 = 32.0;
+    pub const STATUS_BAR: f32 = 26.0;
     pub const KEY_HINTS: f32 = 28.0;
     pub const PANEL_HEADER: f32 = 34.0;
     pub const SECTION_HEADER: f32 = 24.0;
-    pub const TREE_ROW: f32 = 23.0;
-    pub const TABLE_HEADER: f32 = 28.0;
-    pub const TABLE_ROW: f32 = 30.0;
+    pub const TREE_ROW: f32 = 28.0;
+    pub const TABLE_HEADER: f32 = 30.0;
+    pub const TABLE_ROW: f32 = 32.0;
     pub const TOOLBAR: f32 = 40.0;
-    pub const CONTROL: f32 = 26.0;
-    pub const SIDEBAR_WIDTH: f32 = 268.0;
+    /// A view's filter row under the toolbar: chips │ filter │ live.
+    pub const VIEW_BAR: f32 = 42.0;
+    pub const CONTROL: f32 = 28.0;
+    pub const SIDEBAR_WIDTH: f32 = 236.0;
     pub const RIGHT_DOCK_WIDTH: f32 = 340.0;
     pub const BOTTOM_DOCK_HEIGHT: f32 = 260.0;
+    /// Gap between the window edge and the floating sidebar.
+    pub const SIDEBAR_INSET: f32 = 8.0;
+    /// Corner radii: controls, cards and panels, the window and the palette.
+    pub const RADIUS: f32 = 7.0;
+    pub const RADIUS_CARD: f32 = 10.0;
+    pub const RADIUS_PANEL: f32 = 12.0;
+    pub const RADIUS_WINDOW: f32 = 14.0;
     /// Default UI font size; zoom is relative to it.
     pub const UI_FONT: f32 = 13.0;
     pub const SMALL_FONT: f32 = 12.0;
     pub const LABEL_FONT: f32 = 11.0;
 }
 
-/// Color tokens. Names follow the mockup CSS variables.
+/// Color tokens. Names follow the mockup CSS variables (`design/mockups/01-pods.html`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Colors {
-    /// Editor/content background (`--bg`).
+    /// Window and content background (`--win`).
     pub background: Hsla,
-    /// Sidebar, tab bar, status bar, docks (`--panel`).
+    /// Docks, the inspector, popovers (`--surface`).
     pub panel: Hsla,
-    /// Title bar (`--elev`).
+    /// Group rows, inputs, cards inside panels (`--surface-2`).
+    pub surface: Hsla,
+    /// Floating things: palette, menus, graph nodes (`--raised`).
     pub elevated: Hsla,
+    /// The floating sidebar (`--side`).
+    pub sidebar: Hsla,
+    pub sidebar_border: Hsla,
+    /// Strong lines: control borders, splitters (`--line-strong`).
     pub border: Hsla,
-    /// Subtle separators inside panels (`--bv`).
+    /// Subtle separators inside panels (`--line`).
     pub border_variant: Hsla,
     pub text: Hsla,
     pub text_muted: Hsla,
     pub text_dim: Hsla,
     pub text_faint: Hsla,
+    /// Indigo: selection, focus, links. Never a status color.
     pub accent: Hsla,
+    /// Fills behind white text (primary buttons, the selected palette row).
+    pub accent_strong: Hsla,
+    /// Selected rows, active chips, tokens.
+    pub accent_soft: Hsla,
     pub green: Hsla,
+    pub green_soft: Hsla,
     pub red: Hsla,
+    pub red_soft: Hsla,
     pub yellow: Hsla,
+    pub yellow_soft: Hsla,
+    /// Completed, idle, unknown.
+    pub grey: Hsla,
+    pub grey_soft: Hsla,
     pub purple: Hsla,
     pub cyan: Hsla,
     pub orange: Hsla,
-    /// Selected row background (`--sel`).
+    /// Production clusters.
+    pub prod: Hsla,
+    /// Selected row background (`--accent-soft`).
     pub selection: Hsla,
     /// Hovered row/button background (`--hover`).
     pub hover: Hsla,
@@ -74,6 +109,10 @@ pub struct Colors {
     pub on_accent: Hsla,
     pub window_border: Hsla,
     pub modal_backdrop: Hsla,
+    /// YAML/JSON syntax: keys, strings, numbers.
+    pub syntax_key: Hsla,
+    pub syntax_string: Hsla,
+    pub syntax_number: Hsla,
 }
 
 fn c(hex: u32) -> Hsla {
@@ -85,85 +124,113 @@ fn ca(hex_with_alpha: u32) -> Hsla {
 }
 
 impl Colors {
-    /// One Dark, as in the mockups.
-    pub fn one_dark() -> Self {
+    /// Graphite, the dark theme.
+    pub fn graphite() -> Self {
         Self {
-            background: c(0x282c33),
-            panel: c(0x2f343e),
-            elevated: c(0x3b414d),
-            border: c(0x464b57),
-            border_variant: c(0x363c46),
-            text: c(0xdce0e5),
-            text_muted: c(0xa9afbc),
-            text_dim: c(0x959aa6),
-            text_faint: c(0x5d636f),
-            accent: c(0x74ade8),
-            green: c(0xa1c181),
-            red: c(0xd07277),
-            yellow: c(0xdec184),
-            purple: c(0xb477cf),
-            cyan: c(0x6eb4bf),
-            orange: c(0xbf956a),
-            selection: c(0x363c48),
-            hover: c(0x343944),
-            title_bar_hover: c(0x454b58),
-            input_background: c(0x2b3038),
-            button_background: c(0x343944),
-            kbd_background: c(0x343944),
-            chip_background: c(0x353a45),
-            chip_selected_background: c(0x2d3b4d),
-            chip_selected_text: c(0xa8cdf3),
-            chip_selected_border: c(0x3f5a78),
-            subheader_background: c(0x2a2e36),
-            row_border: c(0x2e333b),
-            bar_track: c(0x3a3f4a),
-            error_row_background: c(0x3a2e31),
-            avatar_background: c(0x4a6a8a),
-            avatar_text: c(0xe8f0f8),
-            on_accent: c(0x1b1e24),
-            window_border: c(0x4b5160),
-            modal_backdrop: ca(0x0f11148c),
+            background: c(0x17181c),
+            panel: c(0x1c1d22),
+            surface: c(0x222329),
+            elevated: c(0x26272e),
+            sidebar: c(0x202127),
+            sidebar_border: ca(0xffffff12),
+            border: ca(0xffffff1c),
+            border_variant: ca(0xffffff11),
+            text: c(0xececf1),
+            text_muted: c(0xa4a6b3),
+            text_dim: c(0x8f91a0),
+            text_faint: c(0x6e7080),
+            accent: c(0x8b8cff),
+            accent_strong: c(0x6062e6),
+            accent_soft: ca(0x8b8cff24),
+            green: c(0x4fcf8d),
+            green_soft: ca(0x4fcf8d1f),
+            red: c(0xff6b6b),
+            red_soft: ca(0xff6b6b1f),
+            yellow: c(0xf2b84b),
+            yellow_soft: ca(0xf2b84b21),
+            grey: c(0x8a8d9b),
+            grey_soft: ca(0x8a8d9b21),
+            purple: c(0xd38bf0),
+            cyan: c(0x5cc8d6),
+            orange: c(0xff8a4c),
+            prod: c(0xff8a4c),
+            selection: ca(0x8b8cff24),
+            hover: ca(0xffffff0b),
+            title_bar_hover: ca(0xffffff14),
+            input_background: c(0x222329),
+            button_background: c(0x222329),
+            kbd_background: ca(0xffffff0b),
+            chip_background: ca(0xffffff0b),
+            chip_selected_background: ca(0x8b8cff24),
+            chip_selected_text: c(0xb4b6ff),
+            chip_selected_border: ca(0x8b8cff61),
+            subheader_background: c(0x17181c),
+            row_border: ca(0xffffff11),
+            bar_track: ca(0xffffff1c),
+            error_row_background: ca(0xff6b6b1a),
+            avatar_background: c(0x6062e6),
+            avatar_text: c(0xffffff),
+            on_accent: c(0xffffff),
+            window_border: ca(0xffffff14),
+            modal_backdrop: ca(0x08080c73),
+            syntax_key: c(0xb4b6ff),
+            syntax_string: c(0x7dd3a8),
+            syntax_number: c(0xf2b84b),
         }
     }
 
-    /// One Light. A stub until a light mockup exists.
-    pub fn one_light() -> Self {
+    /// Paper, the light theme.
+    pub fn paper() -> Self {
         Self {
-            background: c(0xfafafa),
-            panel: c(0xf0f0f1),
-            elevated: c(0xe5e5e6),
-            border: c(0xc9c9ca),
-            border_variant: c(0xdcdcdd),
-            text: c(0x242529),
-            text_muted: c(0x58585a),
-            text_dim: c(0x6f6f73),
-            text_faint: c(0xa1a1a3),
-            accent: c(0x3b72d8),
-            green: c(0x669f59),
-            red: c(0xd36151),
-            yellow: c(0xb8860b),
-            purple: c(0x9d52c0),
-            cyan: c(0x3a8ea0),
-            orange: c(0xb5762f),
-            selection: c(0xdce7fa),
-            hover: c(0xe8e8e9),
-            title_bar_hover: c(0xd7d7d9),
+            background: c(0xffffff),
+            panel: c(0xffffff),
+            surface: c(0xf6f6f9),
+            elevated: c(0xffffff),
+            sidebar: c(0xf4f4f8),
+            sidebar_border: ca(0x0000000f),
+            border: ca(0x0000001c),
+            border_variant: ca(0x00000011),
+            text: c(0x1b1c21),
+            text_muted: c(0x5d606e),
+            text_dim: c(0x686b79),
+            text_faint: c(0x7d808c),
+            accent: c(0x5b5df0),
+            accent_strong: c(0x4d4fe3),
+            accent_soft: ca(0x5b5df01a),
+            green: c(0x16834a),
+            green_soft: ca(0x16834a1a),
+            red: c(0xcf2f35),
+            red_soft: ca(0xcf2f3517),
+            yellow: c(0x9a6200),
+            yellow_soft: ca(0x9a62001a),
+            grey: c(0x717482),
+            grey_soft: ca(0x7174821f),
+            purple: c(0xa347c9),
+            cyan: c(0x1b8a9a),
+            orange: c(0xc4501b),
+            prod: c(0xc4501b),
+            selection: ca(0x5b5df01a),
+            hover: ca(0x00000009),
+            title_bar_hover: ca(0x00000012),
             input_background: c(0xffffff),
-            button_background: c(0xffffff),
-            kbd_background: c(0xf3f3f4),
-            chip_background: c(0xe6e6e8),
-            chip_selected_background: c(0xdce7fa),
-            chip_selected_text: c(0x2a5cb8),
-            chip_selected_border: c(0xa9c2ee),
-            subheader_background: c(0xf3f3f4),
-            row_border: c(0xe6e6e8),
-            bar_track: c(0xdcdcdd),
-            error_row_background: c(0xfbe7e5),
-            avatar_background: c(0x6f8fb0),
+            button_background: c(0xf6f6f9),
+            kbd_background: ca(0x00000009),
+            chip_background: ca(0x00000009),
+            chip_selected_background: ca(0x5b5df01a),
+            chip_selected_text: c(0x4d4fe3),
+            chip_selected_border: ca(0x5b5df059),
+            subheader_background: c(0xffffff),
+            row_border: ca(0x00000011),
+            bar_track: ca(0x0000001c),
+            error_row_background: ca(0xcf2f3512),
+            avatar_background: c(0x5b5df0),
             avatar_text: c(0xffffff),
             on_accent: c(0xffffff),
-            window_border: c(0xc0c0c2),
-            modal_backdrop: ca(0x0000004d),
+            window_border: ca(0x0000001f),
+            modal_backdrop: ca(0xf0f0f88c),
+            syntax_key: c(0x4d4fe3),
+            syntax_string: c(0x1f8a52),
+            syntax_number: c(0xb86e00),
         }
     }
 }
@@ -181,14 +248,14 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            colors: Colors::one_dark(),
+            colors: Colors::graphite(),
         }
     }
 
     pub fn light() -> Self {
         Self {
             dark: false,
-            colors: Colors::one_light(),
+            colors: Colors::paper(),
         }
     }
 
@@ -224,8 +291,8 @@ fn style_components(colors: &Colors, cx: &mut App) {
     theme.mono_font_family = fonts::MONO.into();
     theme.font_size = px(sizes::UI_FONT);
     theme.mono_font_size = px(sizes::SMALL_FONT);
-    theme.radius = px(5.0);
-    theme.radius_lg = px(8.0);
+    theme.radius = px(sizes::RADIUS);
+    theme.radius_lg = px(sizes::RADIUS_CARD);
     theme.shadow = true;
     theme.focus_ring = false;
 
@@ -242,13 +309,13 @@ fn style_components(colors: &Colors, cx: &mut App) {
     t.ring = colors.accent;
     t.caret = colors.accent;
     t.selection = colors.accent.opacity(0.3);
-    t.muted = colors.chip_background;
+    t.muted = colors.surface;
     t.muted_foreground = colors.text_dim;
     t.accent = colors.hover;
     t.accent_foreground = colors.text;
-    t.primary = colors.accent;
-    t.primary_hover = colors.accent.opacity(0.9);
-    t.primary_active = colors.accent.opacity(0.8);
+    t.primary = colors.accent_strong;
+    t.primary_hover = colors.accent_strong.opacity(0.9);
+    t.primary_active = colors.accent_strong.opacity(0.8);
     t.primary_foreground = colors.on_accent;
     t.secondary = colors.button_background;
     t.secondary_hover = colors.hover;
@@ -261,7 +328,7 @@ fn style_components(colors: &Colors, cx: &mut App) {
     t.info = colors.accent;
     t.link = colors.accent;
     t.link_hover = colors.accent.opacity(0.85);
-    t.popover = colors.panel;
+    t.popover = colors.elevated;
     t.popover_foreground = colors.text;
     t.list = colors.panel;
     t.list_hover = colors.hover;
@@ -269,28 +336,28 @@ fn style_components(colors: &Colors, cx: &mut App) {
     t.list_active_border = colors.accent;
     t.table = colors.background;
     t.table_head = colors.subheader_background;
-    t.table_head_foreground = colors.text_dim;
+    t.table_head_foreground = colors.text_faint;
     t.table_hover = colors.hover;
     t.table_active = colors.selection;
     t.table_active_border = colors.accent;
     t.table_row_border = colors.row_border;
-    t.tab_bar = colors.panel;
+    t.tab_bar = colors.background;
     t.tab = transparent;
-    t.tab_active = colors.background;
+    t.tab_active = colors.elevated;
     t.tab_foreground = colors.text_dim;
     t.tab_active_foreground = colors.text;
-    t.title_bar = colors.elevated;
-    t.title_bar_border = colors.border;
-    t.status_bar = colors.panel;
-    t.status_bar_border = colors.border;
-    t.sidebar = colors.panel;
-    t.sidebar_border = colors.border;
+    t.title_bar = colors.background;
+    t.title_bar_border = colors.border_variant;
+    t.status_bar = colors.background;
+    t.status_bar_border = colors.border_variant;
+    t.sidebar = colors.sidebar;
+    t.sidebar_border = colors.sidebar_border;
     t.sidebar_foreground = colors.text_muted;
-    t.sidebar_accent = colors.selection;
+    t.sidebar_accent = colors.accent_soft;
     t.sidebar_accent_foreground = colors.text;
     t.scrollbar = transparent;
-    t.scrollbar_thumb = colors.border.opacity(0.8);
-    t.scrollbar_thumb_hover = colors.border;
+    t.scrollbar_thumb = colors.border;
+    t.scrollbar_thumb_hover = colors.text_faint;
     t.overlay = colors.modal_backdrop;
     t.window_border = colors.window_border;
     t.progress_bar = colors.accent;
@@ -317,8 +384,7 @@ pub fn to_hex(color: Hsla) -> String {
     )
 }
 
-/// Code editor colors (YAML editor, board 3): One Dark syntax, gutter and active line on our
-/// tokens. Built through serde because gpui-component only exposes the Zed theme format.
+/// Code editor colors (YAML editor, mockup 04): syntax, gutter and active line on our tokens. Built through serde because gpui-component only exposes the Zed theme format.
 fn editor_theme(
     colors: &Colors,
     dark: bool,
@@ -330,22 +396,22 @@ fn editor_theme(
         "name": "Kubyl",
         "appearance": if dark { "dark" } else { "light" },
         "style": {
-            "editor.background": c(colors.background),
+            "editor.background": c(colors.panel),
             "editor.foreground": c(colors.text),
-            "editor.gutter.background": c(colors.background),
-            "editor.active_line.background": c(colors.panel),
+            "editor.gutter.background": c(colors.panel),
+            "editor.active_line.background": c(colors.hover),
             "editor.line_number": c(colors.text_faint),
             "editor.active_line_number": c(colors.text),
             "editor.invisible": c(colors.text_faint),
             "syntax": {
-                "property": style(colors.red),
-                "attribute": style(colors.red),
-                "string": style(colors.green),
-                "string.special": style(colors.green),
-                "number": style(colors.orange),
-                "boolean": style(colors.orange),
-                "constant": style(colors.orange),
-                "constant.builtin": style(colors.orange),
+                "property": style(colors.syntax_key),
+                "attribute": style(colors.syntax_key),
+                "string": style(colors.syntax_string),
+                "string.special": style(colors.syntax_string),
+                "number": style(colors.syntax_number),
+                "boolean": style(colors.syntax_number),
+                "constant": style(colors.syntax_number),
+                "constant.builtin": style(colors.syntax_number),
                 "comment": comment,
                 "punctuation": style(colors.text_muted),
                 "punctuation.delimiter": style(colors.text_muted),
@@ -367,20 +433,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_tokens_match_the_mockup() {
-        let colors = Colors::one_dark();
-        assert_eq!(to_hex(colors.background), "#282c33");
-        assert_eq!(to_hex(colors.panel), "#2f343e");
-        assert_eq!(to_hex(colors.elevated), "#3b414d");
-        assert_eq!(to_hex(colors.border), "#464b57");
-        assert_eq!(to_hex(colors.text), "#dce0e5");
-        assert_eq!(to_hex(colors.text_muted), "#a9afbc");
-        assert_eq!(to_hex(colors.accent), "#74ade8");
-        assert_eq!(to_hex(colors.green), "#a1c181");
-        assert_eq!(to_hex(colors.red), "#d07277");
-        assert_eq!(to_hex(colors.yellow), "#dec184");
-        assert_eq!(to_hex(colors.purple), "#b477cf");
-        assert_eq!(to_hex(colors.cyan), "#6eb4bf");
-        assert_eq!(to_hex(colors.orange), "#bf956a");
+    fn tokens_match_the_mockup() {
+        let dark = Colors::graphite();
+        assert_eq!(to_hex(dark.background), "#17181c");
+        assert_eq!(to_hex(dark.panel), "#1c1d22");
+        assert_eq!(to_hex(dark.surface), "#222329");
+        assert_eq!(to_hex(dark.elevated), "#26272e");
+        assert_eq!(to_hex(dark.text), "#ececf1");
+        assert_eq!(to_hex(dark.text_muted), "#a4a6b3");
+        assert_eq!(to_hex(dark.text_faint), "#6e7080");
+        assert_eq!(to_hex(dark.accent), "#8b8cff");
+        assert_eq!(to_hex(dark.green), "#4fcf8d");
+        assert_eq!(to_hex(dark.red), "#ff6b6b");
+        assert_eq!(to_hex(dark.yellow), "#f2b84b");
+        let light = Colors::paper();
+        assert_eq!(to_hex(light.background), "#ffffff");
+        assert_eq!(to_hex(light.text), "#1b1c21");
+        assert_eq!(to_hex(light.accent), "#5b5df0");
+    }
+
+    /// The accent is never a status color.
+    #[test]
+    fn accent_differs_from_status_colors() {
+        for colors in [Colors::graphite(), Colors::paper()] {
+            for status in [
+                colors.green,
+                colors.red,
+                colors.yellow,
+                colors.grey,
+                colors.prod,
+            ] {
+                assert_ne!(to_hex(colors.accent), to_hex(status));
+            }
+        }
+    }
+    /// WCAG contrast of `fg` drawn over `bg` (which sits on `base`).
+    fn contrast(fg: Hsla, bg: Hsla, base: Hsla) -> f32 {
+        fn blend(top: Hsla, under: [f32; 3]) -> [f32; 3] {
+            let c = top.to_rgb();
+            [
+                c.r * c.a + under[0] * (1.0 - c.a),
+                c.g * c.a + under[1] * (1.0 - c.a),
+                c.b * c.a + under[2] * (1.0 - c.a),
+            ]
+        }
+        fn lum(c: [f32; 3]) -> f32 {
+            let f = |v: f32| {
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        }
+        let b = base.to_rgb();
+        let back = blend(bg, [b.r, b.g, b.b]);
+        let (a, b) = (lum(blend(fg, back)), lum(back));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Body text keeps 4.5:1 and secondary text, status colors and tinted badges 3:1 on every
+    /// surface; white text keeps 4.5:1 on the primary button.
+    #[test]
+    fn tokens_meet_contrast() {
+        for colors in [Colors::graphite(), Colors::paper()] {
+            let base = colors.panel;
+            for surface in [
+                colors.background,
+                colors.panel,
+                colors.surface,
+                colors.sidebar,
+            ] {
+                for (fg, min) in [
+                    (colors.text, 4.5),
+                    (colors.text_muted, 4.5),
+                    (colors.text_dim, 3.5),
+                    (colors.text_faint, 3.0),
+                    (colors.green, 3.0),
+                    (colors.red, 3.0),
+                    (colors.yellow, 3.0),
+                    (colors.accent, 3.0),
+                ] {
+                    let ratio = contrast(fg, surface, base);
+                    assert!(
+                        ratio >= min,
+                        "{} on {}: {ratio:.2}",
+                        to_hex(fg),
+                        to_hex(surface)
+                    );
+                }
+            }
+            for (fg, soft) in [
+                (colors.green, colors.green_soft),
+                (colors.red, colors.red_soft),
+                (colors.yellow, colors.yellow_soft),
+                (colors.accent, colors.accent_soft),
+            ] {
+                let ratio = contrast(fg, soft, base);
+                assert!(ratio >= 3.0, "{} on its tint: {ratio:.2}", to_hex(fg));
+            }
+            let ratio = contrast(colors.on_accent, colors.accent_strong, base);
+            assert!(ratio >= 4.5, "white on accent_strong: {ratio:.2}");
+        }
     }
 }

@@ -8,8 +8,10 @@
 //! - [`registry`]: extension points that feature crates register into from their `init(cx)`.
 //! - [`context`]: the active cluster/namespace shown in the window chrome.
 //! - [`actions`]: app-wide actions that several crates dispatch or handle.
+//! - [`inspector`]: [`Inspector`], custom details (not a Kubernetes object) for the Details panel.
 //! - [`forwards`]: the port-forwards running now, for crates that show them.
 //! - [`cluster_ids`]: resolving cluster ids that may be out of date (grouped contexts).
+//! - [`keys`]: key bindings and keystrokes with `secondary-` (cmd on macOS, ctrl elsewhere).
 
 pub mod actions;
 pub mod cluster_ids;
@@ -17,6 +19,8 @@ pub mod context;
 pub mod export;
 pub mod forwards;
 pub mod host;
+pub mod inspector;
+pub mod keys;
 pub mod notify;
 pub mod registry;
 pub mod runtime;
@@ -24,7 +28,10 @@ pub mod runtime;
 pub use kubyl_base::{csv, error, notice, types};
 
 pub use cluster_ids::ClusterIds;
-pub use context::{ActiveContext, ClusterBadge, TabContext, TabNamespace};
+pub use context::{
+    ActiveContext, ActiveView, ClusterBadge, TabContext, TabNamespace, TabNamespaces,
+};
+pub use inspector::{CustomDetails, Inspector};
 pub use kubyl_base::{Error, Notice, Result};
 pub use notify::{
     Notification, NotificationAction, NotificationCenter, NotificationLevel, NotifyResultExt,
@@ -50,5 +57,6 @@ pub fn init(cx: &mut App) {
     registry::init(cx);
     notify::init(cx);
     context::init(cx);
+    inspector::init(cx);
     forwards::ActiveForwards::init(cx);
 }

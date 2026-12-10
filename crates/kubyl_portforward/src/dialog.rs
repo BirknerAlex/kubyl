@@ -470,7 +470,7 @@ impl Render for ForwardDialog {
                     .child(
                         Button::new("start")
                             .primary()
-                            .label("Start Forward")
+                            .label("Start forward")
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             )

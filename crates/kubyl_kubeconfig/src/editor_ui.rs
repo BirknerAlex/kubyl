@@ -6,14 +6,14 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, Render, SharedString, Window, div, prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::Editor;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::settings::display_path;
 use kubyl_settings::Settings;
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, Icon, IconName, KeyHints, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Button, Colors, Icon, IconName, KeyHints, Pill, fonts, h_flex, sizes, u, v_flex,
+    view_bar,
 };
 
 use crate::editor::{
@@ -65,7 +65,6 @@ impl KubeconfigEditor {
                     (Tab::Yaml, "YAML".into(), Some(IconName::Code)),
                 ],
                 tab,
-                &colors,
                 move |tab, window, cx| {
                     let tab = *tab;
                     weak.update(cx, |this, cx| this.set_tab(tab, window, cx))
@@ -79,11 +78,8 @@ impl KubeconfigEditor {
             let can_opt_in = !owned && settings.allow_external_edits && !self.is_draft();
             let backups = self.dirs.backups.clone();
             let opted_in = !owned && editable;
-            MenuButton::new("kc-more")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::Ellipsis).size(14.0))
-                .dropdown_menu(move |menu, _, _| {
+            kubyl_ui::dropdown_icon_button("kc-more", IconName::Ellipsis, &colors).dropdown_menu(
+                move |menu, _, _| {
                     let mut menu = menu;
                     let w = weak.clone();
                     menu = menu.item(
@@ -135,16 +131,18 @@ impl KubeconfigEditor {
                                 open::that_detached(dir).ok();
                             },
                         ))
-                })
+                },
+            )
         };
-        h_flex()
-            .h(u(40.0))
-            .flex_none()
-            .px(u(12.0))
-            .gap(u(8.0))
+        // The view bar: the file, its state, the Form/YAML switch and the actions.
+        view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(Icon::new(IconName::File).size(14.0).color(colors.text_dim))
+            .child(
+                Icon::new(IconName::File)
+                    .size(13.0)
+                    .color(colors.text_faint),
+            )
             .child(
                 div()
                     .font_family(fonts::MONO)
@@ -153,10 +151,10 @@ impl KubeconfigEditor {
                     .truncate()
                     .child(display_path(&self.path)),
             )
-            .child(Chip::new(badge).dot(badge_color))
-            .children(changes.map(|c| Chip::new(c).selected(true)))
+            .child(Pill::new(badge, kubyl_core::Tone::Neutral).color(badge_color))
+            .children(changes.map(|c| Pill::neutral(c).color(colors.accent).no_dot()))
             .child(div().flex_1())
-            .child(div().w(u(170.0)).child(seg))
+            .child(seg)
             .child({
                 let weak = weak.clone();
                 Button::new("kc-test")
@@ -300,8 +298,8 @@ impl KubeconfigEditor {
                         div()
                             .text_size(u(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_dim)
-                            .child(kind.title().to_uppercase()),
+                            .text_color(colors.text_faint)
+                            .child(kind.title()),
                     )
                     .child(
                         div()
@@ -345,19 +343,25 @@ impl KubeconfigEditor {
                             "kc-row-{}-{name}",
                             kind.label()
                         )))
-                        .h(u(26.0))
+                        .relative()
+                        .h(u(28.0))
                         .px(u(10.0))
                         .gap(u(7.0))
                         .cursor_pointer()
                         .map(|this| {
                             if selected {
-                                this.bg(colors.selection)
-                                    .border_1()
-                                    .border_color(colors.accent)
+                                // Accent-soft with the 2 px accent bar, as table rows.
+                                this.bg(colors.accent_soft).child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(u(2.0))
+                                        .bg(colors.accent),
+                                )
                             } else {
-                                this.border_1()
-                                    .border_color(gpui::transparent_black())
-                                    .hover(|s| s.bg(colors.hover))
+                                this.hover(|s| s.bg(colors.hover))
                             }
                         })
                         .on_click(move |_, window, cx| {
@@ -408,7 +412,7 @@ impl KubeconfigEditor {
             .h_full()
             .bg(colors.panel)
             .border_r_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .child(
                 div()
                     .p(u(8.0))
@@ -428,7 +432,7 @@ impl KubeconfigEditor {
                     .border_t_1()
                     .border_color(colors.border_variant)
                     .text_size(u(11.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child(format!(
                         "Comments and key order are kept. Backups: {}",
                         display_path(&self.dirs.backups)

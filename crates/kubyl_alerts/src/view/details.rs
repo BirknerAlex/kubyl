@@ -7,13 +7,13 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, Modifiers, SharedString, Window, div, prelude::*,
     px,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
 use kubyl_core::{ClusterId, spawn_kube};
 use kubyl_metrics::prometheus::RangeSeries;
 use kubyl_ui::{
-    ActiveColors, Button, Colors, Icon, IconName, Selectable, fonts, h_flex, u, v_flex,
+    ActiveColors, Button, Chip, Colors, Icon, IconName, KvList, QuickAction, Section, Selectable,
+    dropdown_button, fonts, h_flex, kv_link, padded_card, quick_actions, u, v_flex,
 };
 use serde_json::Value;
 
@@ -332,43 +332,105 @@ impl AlertsView {
             }
             _ => None,
         };
+        let state_word = match alert.state {
+            AlertState::Silenced => "silenced".to_string(),
+            AlertState::Inhibited => "inhibited".to_string(),
+            AlertState::Resolved => format!("resolved {} ago", widgets::ago(alert.ends_at, now)),
+            AlertState::Pending => format!("pending for {}", widgets::ago(alert.since(), now)),
+            _ => format!("firing for {}", widgets::ago(alert.since(), now)),
+        };
+        let kicker = format!(
+            "{} · {state_word}",
+            super::alerts_tab::capitalize(alert.severity.label())
+        );
+        let header_summary = alert.summary().to_string();
+        let close = cx.listener(|this, _, _, cx| {
+            this.details_open = false;
+            cx.notify();
+        });
+        // Quick actions (mockup `.act` tiles): open the affected object, the runbook.
+        let open_target = alert.target.clone().map(|target| {
+            let cluster = cluster.clone();
+            let label = format!(
+                "Open {}",
+                super::alerts_tab::capitalize(target.kind.short())
+            );
+            (label, target_icon(target.kind), cluster, target)
+        });
+        let runbook_url = alert.runbook_url().map(str::to_string);
+        let tiles = (open_target.is_some() || runbook_url.is_some()).then(|| {
+            quick_actions()
+                .when_some(open_target, |this, (label, icon, cluster, target)| {
+                    this.child(
+                        QuickAction::new("details-open-target", icon, label).on_click(
+                            move |_, window, cx| {
+                                crate::actions::open_target(&cluster, &target, false, window, cx)
+                            },
+                        ),
+                    )
+                })
+                .when_some(runbook_url, |this, url| {
+                    this.child(
+                        QuickAction::new("details-runbook", IconName::ExternalLink, "Runbook")
+                            .on_click(move |_, _, cx| widgets::open_url(&url, cx)),
+                    )
+                })
+        });
         let title = v_flex()
             .px(u(14.0))
-            .py(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                div()
-                    .font_family(fonts::MONO)
-                    .text_size(u(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(Selectable::new("name", alert.name.clone())),
-            )
+            .pt(u(12.0))
+            .pb(u(4.0))
+            .gap(u(6.0))
             .child(
                 h_flex()
-                    .gap(u(10.0))
-                    .text_size(u(12.0))
-                    .child(widgets::severity_pill_as(
-                        &alert.severity,
-                        &colors,
-                        Some("severity".into()),
+                    .gap(u(6.0))
+                    .text_size(u(11.5))
+                    .text_color(colors.text_faint)
+                    .child(widgets::severity_square(
+                        widgets::severity_color(&alert.severity, &colors),
+                        8.0,
                     ))
-                    .child(widgets::state_label_as(
-                        alert.state,
-                        true,
-                        &colors,
-                        Some("state".into()),
-                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(Selectable::new("state", kicker)),
+                    )
                     .when_some(fired, |this, fired| {
                         this.child(
                             div()
-                                .text_color(colors.text_dim)
-                                .child(Selectable::new("fired", fired)),
+                                .flex_none()
+                                .child(Selectable::new("fired", format!("· {fired}"))),
                         )
-                    }),
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        kubyl_ui::IconButton::new("details-close", IconName::X)
+                            .icon_size(12.0)
+                            .on_click(close),
+                    ),
             )
-            .child(self.render_detail_actions(&entry, can_silence, cx));
+            .child(
+                div()
+                    .text_size(u(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(Selectable::new("name", alert.name.clone())),
+            )
+            .when(!header_summary.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(u(12.5))
+                        .text_color(colors.text_muted)
+                        .whitespace_normal()
+                        .child(Selectable::new("summary", header_summary.clone())),
+                )
+            })
+            .children(tiles.map(|tiles| tiles.mt(u(6.0))))
+            .child(
+                div()
+                    .mt(u(4.0))
+                    .child(self.render_detail_actions(&entry, can_silence, cx)),
+            );
 
         // Times.
         let mut times: Vec<(&'static str, AnyElement)> = Vec::new();
@@ -435,14 +497,11 @@ impl AlertsView {
                 h_flex()
                     .flex_wrap()
                     .gap(u(4.0))
-                    .children(alert.receivers.iter().enumerate().map(|(ix, r)| {
-                        div()
-                            .px(u(6.0))
-                            .rounded(u(4.0))
-                            .bg(colors.chip_background)
-                            .text_size(u(11.5))
-                            .child(Selectable::new(("receiver", ix as u64), r.clone()))
-                    }))
+                    .children(
+                        alert.receivers.iter().enumerate().map(|(ix, r)| {
+                            Chip::new(r.clone()).selectable_as(("receiver", ix as u64))
+                        }),
+                    )
                     .into_any_element(),
             ));
         }
@@ -462,17 +521,18 @@ impl AlertsView {
                 .child(Selectable::new("value", alert.source.clone()))
                 .into_any_element(),
         ));
-        let times = v_flex()
-            .px(u(14.0))
-            .py(u(12.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(widgets::kv(times, &colors));
+        let times = Section::new("section-details", "Details").child(
+            times
+                .into_iter()
+                .fold(KvList::new().label_width(104.0), |list, (key, value)| {
+                    list.row(key, value)
+                }),
+        );
 
         // Summary and description.
-        let summary = alert.summary().to_string();
         let description = alert.description().map(str::to_string);
-        let summary_section = (!summary.is_empty() || description.is_some()).then(|| {
+        // The summary is in the header; this section holds the description.
+        let summary_section = description.is_some().then(|| {
             let open = self.details_state.description_open;
             let long = description
                 .as_ref()
@@ -481,41 +541,37 @@ impl AlertsView {
                 (Some(d), true) => Some(format!("{}…", d.chars().take(240).collect::<String>())),
                 (d, _) => d.clone(),
             };
-            widgets::section("Summary", &colors)
-                .when(!summary.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(Selectable::new("summary", summary.clone())),
-                    )
-                })
-                .when_some(shown, |this, text| {
-                    this.child(
-                        div()
-                            .text_size(u(12.0))
-                            .text_color(colors.text_muted)
-                            .whitespace_normal()
-                            .child(Selectable::new("description", text)),
-                    )
-                })
-                .when(long, |this| {
-                    this.child(widgets::text_button(
-                        "description-more",
-                        if open { "Less" } else { "More" },
-                        &colors,
-                        {
-                            let weak = cx.entity().downgrade();
-                            move |_, _, cx| {
-                                weak.update(cx, |this, cx| {
-                                    this.details_state.description_open =
-                                        !this.details_state.description_open;
-                                    cx.notify();
-                                })
-                                .ok();
-                            }
-                        },
-                    ))
-                })
+            Section::new("section-description", "Description").child(
+                padded_card(&colors)
+                    .text_size(u(12.0))
+                    .when_some(shown, |this, text| {
+                        this.child(
+                            div()
+                                .text_size(u(12.0))
+                                .text_color(colors.text_muted)
+                                .whitespace_normal()
+                                .child(Selectable::new("description", text)),
+                        )
+                    })
+                    .when(long, |this| {
+                        this.child(kv_link(
+                            "description-more",
+                            if open { "Less" } else { "More" },
+                            &colors,
+                            {
+                                let weak = cx.entity().downgrade();
+                                move |_, _, cx| {
+                                    weak.update(cx, |this, cx| {
+                                        this.details_state.description_open =
+                                            !this.details_state.description_open;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }
+                            },
+                        ))
+                    }),
+            )
         });
 
         // Target.
@@ -545,130 +601,135 @@ impl AlertsView {
                 _ => None,
             };
             let gone = check == TargetCheck::NotFound;
-            widgets::section("Target", &colors)
-                .child(
-                    h_flex()
-                        .gap(u(8.0))
-                        .items_start()
-                        .child(
-                            Icon::new(target_icon(target.kind))
-                                .size(13.0)
-                                .color(colors.accent),
-                        )
-                        .child(div().flex_1().min_w_0().child(if gone {
-                            div()
-                                .font_family(fonts::MONO)
-                                .text_size(u(12.0))
-                                .text_color(colors.text_dim)
-                                .line_through()
-                                .whitespace_normal()
-                                .child(Selectable::new("target-gone", target.label()))
-                                .into_any_element()
-                        } else {
-                            widgets::detail_link(
-                                "details-target",
-                                target.label(),
-                                &colors,
-                                move |_, window, cx| {
-                                    crate::actions::open_target(
-                                        &open_cluster,
-                                        &open,
-                                        false,
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            )
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .whitespace_normal()
-                            .into_any_element()
-                        }))
-                        .when_some(status, |this, (status, color)| {
-                            this.child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap(u(5.0))
-                                    .text_size(u(12.0))
-                                    .text_color(color)
-                                    .child(kubyl_ui::StatusDot::new(color))
-                                    .child(Selectable::new("target-status", status)),
-                            )
-                        }),
-                )
-                .when(!gone, |this| {
-                    this.child(
+            Section::new("section-target", "Target").child(
+                padded_card(&colors)
+                    .text_size(u(12.0))
+                    .child(
                         h_flex()
-                            .gap(u(14.0))
-                            .text_size(u(12.0))
-                            .when(target.kind == crate::model::TargetKind::Pod, |this| {
-                                this.child(
-                                    h_flex()
-                                        .id("details-logs")
-                                        .gap(u(5.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(colors.text))
-                                        .text_color(colors.text_muted)
-                                        .child(Icon::new(IconName::List).size(12.0))
-                                        .child("Logs")
-                                        .on_click(move |_, window, cx| {
-                                            crate::actions::open_target(
-                                                &logs_cluster,
-                                                &logs,
-                                                true,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                )
-                            })
+                            .gap(u(8.0))
+                            .items_start()
                             .child(
+                                Icon::new(target_icon(target.kind))
+                                    .size(13.0)
+                                    .color(colors.accent),
+                            )
+                            .child(div().flex_1().min_w_0().child(if gone {
                                 div()
-                                    .id("details-object")
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(colors.text))
-                                    .text_color(colors.text_muted)
-                                    .child("Details")
-                                    .on_click(move |_, window, cx| {
+                                    .font_family(fonts::MONO)
+                                    .text_size(u(12.0))
+                                    .text_color(colors.text_dim)
+                                    .line_through()
+                                    .whitespace_normal()
+                                    .child(Selectable::new("target-gone", target.label()))
+                                    .into_any_element()
+                            } else {
+                                widgets::detail_link(
+                                    "details-target",
+                                    target.label(),
+                                    &colors,
+                                    move |_, window, cx| {
                                         crate::actions::open_target(
-                                            &details_cluster,
-                                            &details,
+                                            &open_cluster,
+                                            &open,
                                             false,
                                             window,
                                             cx,
                                         )
-                                    }),
-                            ),
+                                    },
+                                )
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.0))
+                                .whitespace_normal()
+                                .into_any_element()
+                            }))
+                            .when_some(status, |this, (status, color)| {
+                                this.child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap(u(5.0))
+                                        .text_size(u(12.0))
+                                        .text_color(color)
+                                        .child(kubyl_ui::StatusDot::new(color))
+                                        .child(Selectable::new("target-status", status)),
+                                )
+                            }),
                     )
-                })
+                    .when(!gone, |this| {
+                        this.child(
+                            h_flex()
+                                .gap(u(6.0))
+                                .when(target.kind == crate::model::TargetKind::Pod, |this| {
+                                    this.child(
+                                        Button::new("details-logs")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::List)
+                                            .label("Logs")
+                                            .on_click(move |_, window, cx| {
+                                                crate::actions::open_target(
+                                                    &logs_cluster,
+                                                    &logs,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("details-object")
+                                        .ghost()
+                                        .small()
+                                        .label("Details")
+                                        .on_click(move |_, window, cx| {
+                                            crate::actions::open_target(
+                                                &details_cluster,
+                                                &details,
+                                                false,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            )
         });
 
         // Labels.
-        let labels =
-            widgets::section("Labels", &colors).child(h_flex().flex_wrap().gap(u(5.0)).children(
-                alert.labels.iter().enumerate().map(|(i, (k, v))| {
-                    let (name, value) = (k.clone(), v.clone());
-                    div()
-                        .id(("label-chip", i))
-                        .cursor_pointer()
-                        .child(widgets::label_chip_as(("label", i as u64), k, v, &colors))
-                        .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(
-                                "Click: filter · Alt-click: exclude",
+        let labels = Section::new("section-labels", "Labels").child(
+            padded_card(&colors).text_size(u(12.0)).child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(u(5.0))
+                    .children(alert.labels.iter().enumerate().map(|(i, (k, v))| {
+                        let (name, value) = (k.clone(), v.clone());
+                        div()
+                            .id(("label-chip", i))
+                            .cursor_pointer()
+                            .child(
+                                Chip::new(format!("{k}={v}"))
+                                    .mono()
+                                    .selectable_as(("label", i as u64)),
                             )
-                            .build(window, cx)
-                        })
-                        .on_click(
-                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                if kubyl_ui::has_text_selection(window, cx) {
-                                    return;
-                                }
-                                let exclude = event.modifiers() == Modifiers::alt();
-                                this.add_label_filter(&name, &value, exclude, window, cx);
-                            }),
-                        )
-                }),
-            ));
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new(
+                                    "Click: filter · Alt-click: exclude",
+                                )
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    if kubyl_ui::has_text_selection(window, cx) {
+                                        return;
+                                    }
+                                    let exclude = event.modifiers() == Modifiers::alt();
+                                    this.add_label_filter(&name, &value, exclude, window, cx);
+                                },
+                            ))
+                    })),
+            ),
+        );
 
         // Annotations other than summary/description/runbook.
         let skip = ["summary", "description", "message", "runbook_url"];
@@ -679,27 +740,17 @@ impl AlertsView {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let annotations_section = (!annotations.is_empty()).then(|| {
-            widgets::section("Annotations", &colors).child(
-                v_flex().gap(u(4.0)).text_size(u(12.0)).children(
-                    annotations.into_iter().enumerate().map(|(ix, (k, v))| {
-                        h_flex()
-                            .items_start()
-                            .gap(u(8.0))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(u(104.0))
-                                    .text_color(colors.text_dim)
-                                    .child(Selectable::new(("annotation-key", ix as u64), k)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(Selectable::new(("annotation", ix as u64), v)),
-                            )
-                    }),
+            Section::new("section-annotations", "Annotations").child(
+                annotations.into_iter().enumerate().fold(
+                    KvList::new().label_width(104.0),
+                    |list, (ix, (k, v))| {
+                        list.row(
+                            k,
+                            div()
+                                .whitespace_normal()
+                                .child(Selectable::new(("annotation", ix as u64), v)),
+                        )
+                    },
                 ),
             )
         });
@@ -708,57 +759,60 @@ impl AlertsView {
         let runbook = alert.runbook_url().map(str::to_string);
         let generator = alert.generator_url.clone();
         let links_section = (runbook.is_some() || generator.is_some()).then(|| {
-            widgets::section("Runbook", &colors)
-                .when_some(runbook.clone(), |this, url| {
-                    let open = url.clone();
-                    this.child(
-                        div()
-                            .id("runbook-link")
-                            .text_size(u(12.0))
-                            .font_family(fonts::MONO)
-                            .text_color(colors.accent)
-                            .whitespace_normal()
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .child(Selectable::new("runbook", url))
-                            .on_click(move |_, window, cx| {
-                                if !kubyl_ui::has_text_selection(window, cx) {
-                                    widgets::open_url(&open, cx)
-                                }
-                            }),
-                    )
-                })
-                .when_some(generator.clone(), |this, url| {
-                    let open = url.clone();
-                    let cluster = cluster.clone();
-                    this.child(
-                        h_flex()
-                            .gap(u(12.0))
-                            .text_size(u(12.0))
-                            .child(widgets::text_button(
-                                "open-generator",
-                                "Open in Prometheus",
-                                &colors,
-                                move |_, window, cx| {
-                                    crate::actions::open_generator(&cluster, &open, window, cx)
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(colors.text_dim)
-                                    .font_family(fonts::MONO)
-                                    .text_size(u(11.0))
-                                    .child(Selectable::new("generator", url)),
-                            ),
-                    )
-                })
+            Section::new("section-runbook", "Runbook").child(
+                padded_card(&colors)
+                    .text_size(u(12.0))
+                    .when_some(runbook.clone(), |this, url| {
+                        let open = url.clone();
+                        this.child(
+                            div()
+                                .id("runbook-link")
+                                .text_size(u(12.0))
+                                .font_family(fonts::MONO)
+                                .text_color(colors.accent)
+                                .whitespace_normal()
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .child(Selectable::new("runbook", url))
+                                .on_click(move |_, window, cx| {
+                                    if !kubyl_ui::has_text_selection(window, cx) {
+                                        widgets::open_url(&open, cx)
+                                    }
+                                }),
+                        )
+                    })
+                    .when_some(generator.clone(), |this, url| {
+                        let open = url.clone();
+                        let cluster = cluster.clone();
+                        this.child(
+                            h_flex()
+                                .gap(u(12.0))
+                                .text_size(u(12.0))
+                                .child(kv_link(
+                                    "open-generator",
+                                    "Open in Prometheus",
+                                    &colors,
+                                    move |_, window, cx| {
+                                        crate::actions::open_generator(&cluster, &open, window, cx)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(colors.text_dim)
+                                        .font_family(fonts::MONO)
+                                        .text_size(u(11.0))
+                                        .child(Selectable::new("generator", url)),
+                                ),
+                        )
+                    }),
+            )
         });
 
         // Routing: silenced and inhibited by.
         let routing_section = (!alert.silenced_by.is_empty() || !alert.inhibited_by.is_empty())
             .then(|| {
-                let mut section = widgets::section("Routing", &colors);
+                let mut section = padded_card(&colors).text_size(u(12.0));
                 for id in &alert.silenced_by {
                     let silence = silences.iter().find(|s| &s.id == id).cloned();
                     let select = id.clone();
@@ -872,95 +926,82 @@ impl AlertsView {
                             ),
                     );
                 }
-                section
+                Section::new("section-routing", "Routing").child(section)
             });
 
         // Rule.
         let rule_section = rule.map(|rule| self.render_rule_section(&cluster, &rule, cx));
 
         // Timeline.
-        let timeline_section = match &self.details_state.timeline {
-            Timeline::Ready { slots, .. } => Some(
-                widgets::section("Last 24 h", &colors)
-                    .child(
-                        h_flex()
-                            .h(u(12.0))
-                            .w_full()
-                            .children(slots.iter().map(|slot| {
-                                let color = match slot {
-                                    Some(AlertState::Firing) => colors.red,
-                                    Some(AlertState::Pending) => colors.yellow,
-                                    _ => colors.bar_track,
-                                };
-                                div().flex_1().h_full().bg(color)
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .text_size(u(10.5))
-                            .text_color(colors.text_dim)
-                            .child("24 h ago")
-                            .child(div().flex_1())
-                            .child("now"),
+        let timeline_section =
+            match &self.details_state.timeline {
+                Timeline::Ready { slots, .. } => Some(
+                    Section::new("section-timeline", "Last 24 h").child(
+                        padded_card(&colors)
+                            .text_size(u(12.0))
+                            .child(h_flex().h(u(12.0)).w_full().children(slots.iter().map(
+                                |slot| {
+                                    let color = match slot {
+                                        Some(AlertState::Firing) => colors.red,
+                                        Some(AlertState::Pending) => colors.yellow,
+                                        _ => colors.bar_track,
+                                    };
+                                    div().flex_1().h_full().bg(color)
+                                },
+                            )))
+                            .child(
+                                h_flex()
+                                    .text_size(u(10.5))
+                                    .text_color(colors.text_dim)
+                                    .child("24 h ago")
+                                    .child(div().flex_1())
+                                    .child("now"),
+                            ),
                     ),
-            ),
-            Timeline::Loading => Some(
-                widgets::section("Last 24 h", &colors).child(
-                    div()
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child("Loading…"),
                 ),
-            ),
-            _ => None,
-        };
+                Timeline::Loading => Some(
+                    Section::new("section-timeline", "Last 24 h").child(
+                        padded_card(&colors).text_size(u(12.0)).child(
+                            div()
+                                .text_size(u(12.0))
+                                .text_color(colors.text_dim)
+                                .child("Loading…"),
+                        ),
+                    ),
+                ),
+                _ => None,
+            };
 
-        let close = cx.listener(|this, _, _, cx| {
-            this.details_open = false;
-            cx.notify();
-        });
         let panel = v_flex()
             .flex_none()
-            .w(u(350.0))
+            .w(u(kubyl_ui::sizes::RIGHT_DOCK_WIDTH))
             .h_full()
             .border_l_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .bg(colors.panel)
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(u(34.0))
-                    .px(u(14.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Alert"),
-                    )
-                    .child(
-                        kubyl_ui::IconButton::new("details-close", IconName::X)
-                            .icon_size(12.0)
-                            .on_click(close),
-                    ),
-            )
             .child(
                 v_flex()
                     .id("alert-details-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .pb(u(14.0))
                     .child(title)
-                    .child(times)
-                    .children(summary_section)
-                    .children(target_section)
-                    .child(labels)
-                    .children(annotations_section)
-                    .children(links_section)
-                    .children(routing_section)
-                    .children(rule_section)
-                    .children(timeline_section),
+                    .child(
+                        v_flex()
+                            .px(u(12.0))
+                            .pt(u(10.0))
+                            .gap(u(14.0))
+                            .child(times)
+                            .children(summary_section)
+                            .children(target_section)
+                            .child(labels)
+                            .children(annotations_section)
+                            .children(links_section)
+                            .children(routing_section)
+                            .children(rule_section)
+                            .children(timeline_section),
+                    ),
             );
         kubyl_ui::SelectionScope::new(("alert-details", cx.entity_id().as_u64()), panel)
             .into_any_element()
@@ -1029,18 +1070,8 @@ impl AlertsView {
                     }),
             )
             .child(
-                MenuButton::new("details-copy")
-                    .ghost()
-                    .compact()
-                    .child(
-                        h_flex()
-                            .gap(u(4.0))
-                            .text_size(u(12.0))
-                            .text_color(colors.text_muted)
-                            .child(Icon::new(IconName::Copy).size(12.0))
-                            .child("Copy")
-                            .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                    )
+                dropdown_button("details-copy", "Copy", Some(IconName::Copy), &colors)
+                    .flex_none()
                     .dropdown_menu(move |menu, _, _| {
                         let labels = labels.clone();
                         let amtool = amtool.clone();
@@ -1064,7 +1095,7 @@ impl AlertsView {
         cluster: &ClusterId,
         rule: &Rule,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> AnyElement {
         let colors: Colors = cx.colors().clone();
         let now = Timestamp::now();
         let object = self.rule_objects.find(cluster, &rule.group, &rule.name, cx);
@@ -1156,7 +1187,8 @@ impl AlertsView {
                 .into_any_element(),
             ));
         }
-        widgets::section(format!("Rule · {}", rule.group), &colors)
+        let body = padded_card(&colors)
+            .text_size(u(12.0))
             .when_some(rule.last_error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1170,7 +1202,7 @@ impl AlertsView {
             .child(
                 div()
                     .p(u(8.0))
-                    .rounded(u(5.0))
+                    .rounded(u(6.0))
                     .bg(colors.background)
                     .font_family(fonts::MONO)
                     .text_size(u(11.5))
@@ -1179,17 +1211,13 @@ impl AlertsView {
             )
             .child(
                 h_flex()
-                    .gap(u(14.0))
-                    .text_size(u(12.0))
+                    .gap(u(6.0))
                     .child(
-                        h_flex()
-                            .id("copy-expression")
-                            .gap(u(5.0))
-                            .cursor_pointer()
-                            .text_color(colors.text_muted)
-                            .hover(|s| s.text_color(colors.text))
-                            .child(Icon::new(IconName::Copy).size(12.0))
-                            .child("Copy")
+                        Button::new("copy-expression")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("Copy")
                             .on_click(move |_, _, cx| {
                                 widgets::copy(copy_expression.clone(), "the expression", cx)
                             }),
@@ -1197,14 +1225,11 @@ impl AlertsView {
                     .when_some(object, |this, (ns, name)| {
                         let cluster = cluster.clone();
                         this.child(
-                            h_flex()
-                                .id("edit-rule")
-                                .gap(u(5.0))
-                                .cursor_pointer()
-                                .text_color(colors.text_muted)
-                                .hover(|s| s.text_color(colors.text))
-                                .child(Icon::new(IconName::Code).size(12.0))
-                                .child("Edit PrometheusRule")
+                            Button::new("edit-rule")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Code)
+                                .label("Edit PrometheusRule")
                                 .on_click(move |_, window, cx| {
                                     crate::actions::edit_prometheus_rule(
                                         &cluster, &ns, &name, window, cx,
@@ -1212,8 +1237,16 @@ impl AlertsView {
                                 }),
                         )
                     }),
+            );
+        Section::new("section-rule", format!("Rule · {}", rule.group))
+            .child(body)
+            .child(
+                kv.into_iter()
+                    .fold(KvList::new().label_width(104.0), |list, (key, value)| {
+                        list.row(key, value)
+                    }),
             )
-            .child(widgets::kv(kv, &colors))
+            .into_any_element()
     }
 }
 

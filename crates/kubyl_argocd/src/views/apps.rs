@@ -11,7 +11,6 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
     uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -22,8 +21,8 @@ use kubyl_core::{
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::{ResourceSelection, ResourceStores, Selected, StoreHandle, StoreStatus};
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, Icon, IconButton, IconName, KeyHints, fonts, h_flex, sizes, u,
-    v_flex,
+    ActiveColors, Colors, EmptyState, FilterChip, Icon, IconButton, IconName, KeyHints, StatusPill,
+    dropdown_button, fonts, h_flex, kv_link, sizes, truncate_middle, u, v_flex,
 };
 
 use crate::actions::{self, APPS_CONTEXT};
@@ -31,7 +30,7 @@ use crate::apps::{self, AppRow, Filters};
 use crate::model::{Health, SyncStatus};
 use crate::nav::{self, Move, TABLE};
 use crate::state::{self, ArgoCd};
-use crate::widgets::{self, Sort};
+use crate::widgets::{self, Clipped as _, Sort};
 
 /// `ViewKind::Custom` of the Applications view.
 pub const VIEW_KIND: &str = "argocd_apps";
@@ -51,6 +50,13 @@ pub fn open(cluster: &ClusterId, namespace: Option<String>, window: &mut Window,
     );
 }
 
+/// The text widths of the columns cut in the middle (`None` before the first layout).
+struct Fit {
+    name: Option<f32>,
+    source: Option<f32>,
+    destination: Option<f32>,
+}
+
 fn columns() -> Vec<ColumnDef> {
     let flex = |weight: f32, min: f32| ColumnWidth::Flex { weight, min };
     // Fits next to the details dock at 1440 px.
@@ -59,7 +65,7 @@ fn columns() -> Vec<ColumnDef> {
         ColumnDef::new("project", "Project", ColumnWidth::Fixed(84.0)),
         ColumnDef::new("sync", "Sync", ColumnWidth::Fixed(110.0)),
         ColumnDef::new("health", "Health", ColumnWidth::Fixed(102.0)),
-        ColumnDef::new("auto", "Auto", ColumnWidth::Fixed(50.0)),
+        ColumnDef::new("auto", "Auto", ColumnWidth::Fixed(56.0)),
         ColumnDef::new("source", "Source @ Target", flex(1.5, 120.0)),
         ColumnDef::new("revision", "Revision", ColumnWidth::Fixed(68.0)),
         ColumnDef::new("destination", "Destination", flex(1.0, 100.0)),
@@ -355,42 +361,6 @@ impl AppsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
-        let (out_of_sync, degraded) = apps::problems(&self.all);
-        let total = self.all.len();
-        let shown = self.rows.len();
-        let count = if shown == total {
-            total.to_string()
-        } else {
-            format!("{shown} of {total}")
-        };
-        let crumb = h_flex()
-            .flex_none()
-            .gap(u(6.0))
-            .text_color(colors.text_dim)
-            .child(Icon::new(IconName::Layers).color(colors.accent))
-            .child(
-                div()
-                    .text_color(colors.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Applications"),
-            )
-            .child("·")
-            .child(count)
-            .when(out_of_sync > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.yellow)
-                        .child(format!("· {out_of_sync} out of sync")),
-                )
-            })
-            .when(degraded > 0, |this| {
-                this.child(
-                    div()
-                        .text_color(colors.red)
-                        .child(format!("· {degraded} degraded")),
-                )
-            });
-
         let (projects, destinations) = apps::choices(&self.all);
         let weak = cx.entity().downgrade();
         let dropdown = |id: &'static str,
@@ -400,24 +370,11 @@ impl AppsView {
                         set: fn(&mut Filters, Option<String>)| {
             let weak = weak.clone();
             let title = match &current {
-                Some(value) => format!("{label}: {value}"),
-                None => label.to_string(),
+                Some(value) => truncate_middle(value, 28),
+                None => SharedString::from(label),
             };
-            MenuButton::new(id)
-                .ghost()
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(4.0))
-                        .text_size(u(12.0))
-                        .text_color(if current.is_some() {
-                            colors.chip_selected_text
-                        } else {
-                            colors.text_muted
-                        })
-                        .child(widgets::middle_ellipsis(&title, 28))
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button(id, title, None, &colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu.max_h(gpui::px(420.0)).scrollable(true);
                     let all = weak.clone();
@@ -467,36 +424,6 @@ impl AppsView {
             |f, v| f.destination = v,
         );
 
-        let filter_focused = self
-            .filter_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let filter = div()
-            .flex_none()
-            .w(u(170.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if filter_focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.0))
-            .child(Icon::new(IconName::Funnel).size(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.filter_input).appearance(false)),
-            );
-
         let api_state = ArgoCd::try_global(cx)
             .map(|a| a.read(cx).api_state(&self.cluster))
             .unwrap_or_default();
@@ -514,107 +441,108 @@ impl AppsView {
                     .on_click(move |_, window, cx| actions::open_argo_ui(&ui_cluster, window, cx)),
             );
         let live = self.stores.first().map(|s| s.read(cx).status().clone());
-        let (live_label, live_color) = match live {
-            Some(StoreStatus::Ready) => ("live", colors.green),
-            Some(StoreStatus::Paused) => ("paused", colors.yellow),
-            Some(StoreStatus::Error(_)) => ("retrying", colors.red),
-            _ => ("…", colors.text_dim),
-        };
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(crumb)
-            .child(div().flex_1())
-            .child(project)
-            .child(destination)
-            .child(filter)
-            .child(mode)
-            .child(argo_ui)
-            .child(Chip::new(live_label).dot(live_color).text_color(live_color))
+        let live = widgets::live_indicator(live.as_ref());
+        let chips = self.render_chips(window, cx);
+        kubyl_ui::view_bar()
+            .child(chips)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(u(2.0))
+                    .child(project)
+                    .child(destination)
+                    .child(mode)
+                    .child(argo_ui),
+            )
+            .child(div().flex_none().child(live))
     }
 
-    fn render_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_chips(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
         let scope: Vec<&AppRow> = self
             .all
             .iter()
             .filter(|r| self.filters.matches_scope(r))
             .collect();
+        let total = scope.len();
         let counts = apps::counts(scope);
-        let chip = |id: SharedString, label: &'static str, count: usize, color, selected: bool| {
-            Chip::new(label)
-                .dot(color)
-                .selected(selected)
-                .into_any_element()
-                .map_chip(id, count, &colors)
-        };
+        let filtered = !self.filters.sync.is_empty() || !self.filters.health.is_empty();
+        // Clips instead of drawing the filter under the menus when the pane is narrow.
         let mut row = h_flex()
-            .flex_none()
-            .h(u(36.0))
-            .px(u(12.0))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .gap(u(6.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .overflow_hidden();
+            .child(
+                FilterChip::new("argo-all-chip", "All")
+                    .count(total)
+                    .selected(!filtered)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filters.sync.clear();
+                        this.filters.health.clear();
+                        this.refresh(cx);
+                    })),
+            );
         for (status, count) in counts.sync {
             let selected = self.filters.sync.contains(&status);
+            if count == 0 && !selected {
+                continue;
+            }
+            let color = widgets::sync_color(status, &colors);
+            let alert = (status == SyncStatus::OutOfSync && count > 0).then_some(color);
             row = row.child(
-                div()
-                    .id(SharedString::from(format!("sync-chip-{}", status.label())))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_sync(status, cx)))
-                    .child(chip(
-                        status.label().into(),
-                        status.label(),
-                        count,
-                        widgets::sync_color(status, &colors),
-                        selected,
-                    )),
+                FilterChip::new(
+                    SharedString::from(format!("sync-chip-{}", status.label())),
+                    status.label(),
+                )
+                .count(count)
+                .dot(color)
+                .alert(alert)
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_sync(status, cx))),
             );
         }
-        row = row.child(div().w(u(1.0)).h(u(16.0)).mx(u(4.0)).bg(colors.border));
+        row = row.child(kubyl_ui::vsep(&colors));
         for (health, count) in counts.health {
             let selected = self.filters.health.contains(&health);
             if count == 0 && !selected {
                 continue;
             }
+            let color = widgets::health_color(health, &colors);
+            let alert = (color == colors.red || color == colors.yellow).then_some(color);
             row = row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "health-chip-{}",
-                        health.label()
-                    )))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_health(health, cx)))
-                    .child(chip(
-                        health.label().into(),
-                        health.label(),
-                        count,
-                        widgets::health_color(health, &colors),
-                        selected,
-                    )),
+                FilterChip::new(
+                    SharedString::from(format!("health-chip-{}", health.label())),
+                    health.label(),
+                )
+                .count(count)
+                .dot(color)
+                .alert(alert)
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_health(health, cx))),
             );
         }
-        let filtered = !self.filters.sync.is_empty() || !self.filters.health.is_empty();
-        row.child(div().flex_1()).when(filtered, |this| {
-            this.child(
-                div()
-                    .id("clear-status-filters")
-                    .text_size(u(12.0))
-                    .text_color(colors.accent)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filters.sync.clear();
-                        this.filters.health.clear();
-                        this.refresh(cx);
-                    }))
-                    .child("Clear"),
-            )
-        })
+        let filter_focused = self
+            .filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        row.child(kubyl_ui::vsep(&colors)).child(
+            kubyl_ui::filter_field(filter_focused, &colors)
+                .min_w(u(120.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(colors.text)
+                        .child(Input::new(&self.filter_input).appearance(false)),
+                ),
+        )
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -623,12 +551,13 @@ impl AppsView {
         h_flex()
             .flex_none()
             .h(u(sizes::TABLE_HEADER))
-            .px(u(12.0))
-            .bg(colors.subheader_background)
+            .px(u(16.0))
+            .border_t_1()
             .border_b_1()
             .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .text_color(colors.text_dim)
+            .text_size(u(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(colors.text_faint)
             .whitespace_nowrap()
             .overflow_hidden()
             .children(columns().into_iter().map(|def| {
@@ -640,7 +569,7 @@ impl AppsView {
                         .gap(u(3.0))
                         .cursor_pointer()
                         .when(sorted.is_some(), |this| this.text_color(colors.text_muted))
-                        .child(def.title.to_uppercase())
+                        .child(def.title.clone())
                         .when_some(sorted, |this, ascending| {
                             this.child(
                                 Icon::new(if ascending {
@@ -649,7 +578,7 @@ impl AppsView {
                                     IconName::ArrowUp
                                 })
                                 .size(10.0)
-                                .color(colors.text_dim),
+                                .color(colors.accent),
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.set_sort(id.clone(), cx))),
@@ -660,10 +589,20 @@ impl AppsView {
     fn render_rows(
         &mut self,
         range: Range<usize>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let colors = cx.colors().clone();
         let columns = columns();
+        // Names, sources and destinations are cut in the middle to fit their column, from the
+        // list's width at the last layout.
+        let scale = f32::from(window.rem_size()) / 16.0;
+        let list_width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / scale;
+        let fit = Fit {
+            name: widgets::column_width(&columns, "name", list_width),
+            source: widgets::column_width(&columns, "source", list_width),
+            destination: widgets::column_width(&columns, "destination", list_width),
+        };
         let selected = self.selected_index();
         let own_namespaces: Vec<String> = ArgoCd::try_global(cx)
             .map(|a| {
@@ -688,6 +627,7 @@ impl AppsView {
                         &row,
                         def.id.as_ref(),
                         &own_namespaces,
+                        &fit,
                         &colors,
                         cx,
                     ))
@@ -711,6 +651,7 @@ impl AppsView {
         row: &AppRow,
         column: &str,
         own_namespaces: &[String],
+        fit: &Fit,
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -719,6 +660,8 @@ impl AppsView {
             "name" => {
                 let foreign = !own_namespaces.is_empty()
                     && !own_namespaces.iter().any(|n| n == row.namespace());
+                // 12 px mono, about 7.2 px a character.
+                let max = fit.name.map_or(40, |w| widgets::chars_in(w, 7.2));
                 h_flex()
                     .min_w_0()
                     .gap(u(4.0))
@@ -729,8 +672,8 @@ impl AppsView {
                         div()
                             .flex_shrink_0()
                             .max_w_full()
-                            .truncate()
-                            .child(row.name().to_string()),
+                            .clipped()
+                            .child(truncate_middle(row.name(), max)),
                     )
                     .when(foreign, |this| {
                         this.child(
@@ -749,38 +692,56 @@ impl AppsView {
                 .child(row.project().to_string())
                 .into_any_element(),
             "sync" => match app.activity() {
-                Some(activity) => widgets::activity_chip(&activity, colors).into_any_element(),
-                None => widgets::sync_pill(app.sync(), colors).into_any_element(),
+                Some(activity) => kubyl_ui::Pill::new(activity.label(), kubyl_core::Tone::Warning)
+                    .icon(IconName::RefreshCw)
+                    .into_any_element(),
+                None => StatusPill::new(app.sync().label(), widgets::sync_tone(app.sync()))
+                    .into_any_element(),
             },
-            "health" => widgets::health_pill(app.health(), colors).into_any_element(),
+            "health" => StatusPill::new(app.health().label(), widgets::health_tone(app.health()))
+                .into_any_element(),
             "auto" => {
                 let policy = app.policy();
                 if policy.auto_sync() {
-                    let letters = format!(
-                        "{}{}",
-                        if policy.prune() { "P" } else { "" },
-                        if policy.self_heal() { "H" } else { "" }
-                    );
+                    // Auto-sync, then prune and self-heal when they're on; each says what it
+                    // is on hover.
+                    let flag = |id: &'static str, icon: IconName, tip: &'static str| {
+                        div()
+                            .id(id)
+                            .flex_none()
+                            .child(Icon::new(icon).size(12.0).color(colors.text_muted))
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                    };
                     h_flex()
-                        .gap(u(3.0))
-                        .child(
-                            Icon::new(IconName::RefreshCw)
-                                .size(12.0)
-                                .color(colors.green),
-                        )
+                        .gap(u(5.0))
                         .child(
                             div()
-                                .font_family(fonts::MONO)
-                                .text_size(u(10.5))
-                                .text_color(colors.text_dim)
-                                .child(letters),
+                                .id("auto")
+                                .flex_none()
+                                .child(
+                                    Icon::new(IconName::RefreshCw)
+                                        .size(12.0)
+                                        .color(colors.green),
+                                )
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::new("Auto-sync")
+                                        .build(window, cx)
+                                }),
                         )
+                        .when(policy.prune(), |this| {
+                            this.child(flag("prune", IconName::Trash, "Prune"))
+                        })
+                        .when(policy.self_heal(), |this| {
+                            this.child(flag("self-heal", IconName::Shield, "Self-heal"))
+                        })
                         .into_any_element()
                 } else {
                     div()
-                        .text_size(u(11.0))
+                        .text_size(u(11.5))
                         .text_color(colors.text_faint)
-                        .child("manual")
+                        .child("Manual")
                         .into_any_element()
                 }
             }
@@ -790,15 +751,23 @@ impl AppsView {
                     .split_once(" @ ")
                     .map(|(a, b)| (a.to_string(), Some(b.to_string())))
                     .unwrap_or((row.source.clone(), None));
+                // 11.5 px mono is about 6.9 px a character; "@ HEAD" (12 px UI) keeps its room.
+                let target_px = target
+                    .as_ref()
+                    .map_or(0.0, |t| 4.0 + (t.chars().count() + 2) as f32 * 7.0);
+                let max = fit
+                    .source
+                    .map_or(40, |w| widgets::chars_in((w - target_px).max(0.0), 6.9));
                 h_flex()
                     .min_w_0()
                     .gap(u(4.0))
                     .child(
                         div()
-                            .truncate()
+                            .min_w_0()
+                            .clipped()
                             .font_family(fonts::MONO)
                             .text_size(u(11.5))
-                            .child(what),
+                            .child(truncate_middle(&what, max)),
                     )
                     .when_some(target, |this, target| {
                         this.child(
@@ -812,25 +781,31 @@ impl AppsView {
                     .into_any_element()
             }
             "revision" => widgets::mono(row.revision.clone()),
-            "destination" => match row.destination_cluster.clone() {
-                Some(cluster) => {
-                    let namespace = app.spec.destination.namespace.clone();
-                    widgets::link(
-                        SharedString::from(format!("argo-dest-{}", row.key)),
-                        row.destination.clone(),
-                        colors,
-                        move |_, window, cx| {
-                            super::open_destination(&cluster, namespace.clone(), window, cx)
-                        },
-                    )
-                    .into_any_element()
+            "destination" => {
+                // 13 px UI text, about 7 px a character.
+                let max = fit.destination.map_or(32, |w| widgets::chars_in(w, 7.0));
+                match row.destination_cluster.clone() {
+                    Some(cluster) => {
+                        let namespace = app.spec.destination.namespace.clone();
+                        kv_link(
+                            SharedString::from(format!("argo-dest-{}", row.key)),
+                            truncate_middle(&row.destination, max),
+                            colors,
+                            move |_, window, cx| {
+                                super::open_destination(&cluster, namespace.clone(), window, cx)
+                            },
+                        )
+                        .clipped()
+                        .into_any_element()
+                    }
+                    None => div()
+                        .clipped()
+                        .min_w_0()
+                        .text_color(colors.text_muted)
+                        .child(truncate_middle(&row.destination, max))
+                        .into_any_element(),
                 }
-                None => div()
-                    .truncate()
-                    .text_color(colors.text_muted)
-                    .child(row.destination.clone())
-                    .into_any_element(),
-            },
+            }
             "last" => match app.last_result() {
                 Some((phase, at)) => h_flex()
                     .gap(u(5.0))
@@ -849,28 +824,6 @@ impl AppsView {
                 div().into_any_element()
             }
         }
-    }
-}
-
-/// A chip with a count after it.
-trait MapChip {
-    fn map_chip(self, id: SharedString, count: usize, colors: &Colors) -> gpui::AnyElement;
-}
-
-impl MapChip for gpui::AnyElement {
-    fn map_chip(self, id: SharedString, count: usize, colors: &Colors) -> gpui::AnyElement {
-        h_flex()
-            .id(id)
-            .gap(u(4.0))
-            .child(self)
-            .child(
-                div()
-                    .font_family(fonts::MONO)
-                    .text_size(u(11.0))
-                    .text_color(colors.text_dim)
-                    .child(count.to_string()),
-            )
-            .into_any_element()
     }
 }
 
@@ -916,7 +869,6 @@ impl Render for AppsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let toolbar = self.render_toolbar(window, cx);
-        let chips = self.render_chips(cx);
         let header = self.render_header(cx);
         let status = self.status_label(cx);
         let body = if self.rows.is_empty() {
@@ -930,12 +882,14 @@ impl Render for AppsView {
                     "No Applications match the filters.".into()
                 }
             });
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "argo-apps-rows",
                 self.rows.len(),
-                cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
+                cx.processor(|this, range: Range<usize>, window, cx| {
+                    this.render_rows(range, window, cx)
+                }),
             )
             .flex_1()
             .track_scroll(&self.scroll)
@@ -954,7 +908,6 @@ impl Render for AppsView {
                 focus.focus(window, cx);
             }))
             .child(toolbar)
-            .child(chips)
             .child(
                 v_flex()
                     .id("argo-apps-table")

@@ -11,11 +11,11 @@ use kubyl_core::{Gvk, Gvr, ResourceRef};
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::admission::{self, Binding, Match, Named, Policy};
 use kubyl_resources::format::name;
-use kubyl_ui::{Chip, Colors, Icon, IconName, h_flex, u, v_flex};
+use kubyl_ui::{Chip, Colors, Icon, IconName, KvList, h_flex, u, v_flex};
 use serde_json::Value;
 
 use super::parts::{Wrapped, card, cel, empty, kv_row, list, mono_at, mono_link, text, text_at};
-use super::{DetailsContent, Target, section};
+use super::{DetailsContent, Target, bare_section, section};
 
 /// Namespaces listed for a binding's selector before "… N more".
 const NAMESPACE_LIMIT: usize = 12;
@@ -396,7 +396,7 @@ impl DetailsContent {
             .as_deref()
             .map(Policy::parse)
             .unwrap_or_default();
-        let mut facts = v_flex().gap(u(4.0));
+        let mut facts = KvList::new().label_width(96.0);
         let reference = self.reference(
             target,
             admission::GROUP,
@@ -414,14 +414,12 @@ impl DetailsContent {
         if self.has_named("policy") && policy_object.is_none() {
             policy_row = policy_row.child(text("not found", colors.yellow));
         }
-        facts = facts.child(kv_row("Policy", 96.0, policy_row, colors));
+        facts = facts.row("Policy", policy_row);
         if !binding.validation_actions.is_empty() {
-            facts = facts.child(kv_row(
+            facts = facts.row(
                 "Actions",
-                96.0,
                 text(binding.validation_actions.join(", "), colors.text),
-                colors,
-            ));
+            );
         }
         if let Some(param) = &binding.param_ref {
             let value = match self.param_ref(&policy, param, target, cx) {
@@ -430,20 +428,15 @@ impl DetailsContent {
                 }
                 (label, None) => text(label, colors.text).into_any_element(),
             };
-            facts = facts.child(kv_row("Param ref", 96.0, value, colors));
+            facts = facts.row("Param ref", value);
             if let Some(kind) = policy.param_label() {
-                facts = facts.child(kv_row("Param kind", 96.0, text(kind, colors.text), colors));
+                facts = facts.row("Param kind", text(kind, colors.text));
             }
             if !param.not_found.is_empty() {
-                facts = facts.child(kv_row(
-                    "Missing params",
-                    96.0,
-                    text(param.not_found.clone(), colors.text),
-                    colors,
-                ));
+                facts = facts.row("Missing params", text(param.not_found.clone(), colors.text));
             }
         }
-        let mut out = vec![section("Binding", colors).child(facts).into_any_element()];
+        let mut out = vec![bare_section("Binding").child(facts).into_any_element()];
 
         let namespaces = self.has_named("namespaces").then(|| {
             self.derived("namespaces", &["namespaces"], cx, |this| {

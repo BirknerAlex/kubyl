@@ -20,7 +20,6 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FontStyle, FontWeight, HighlightStyle,
     IntoElement, SharedString, Subscription, Window, div, prelude::*,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -674,25 +673,24 @@ impl DetailsContent {
         if many {
             let keys: Vec<String> = model.entries.iter().map(|e| e.key.clone()).collect();
             let all = keys.clone();
-            header = header
-                .child(
-                    small_button("data-expand-all", None, "Expand all", colors).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            for key in &all {
-                                this.data.collapsed.remove(key);
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    small_button("data-collapse-all", None, "Collapse all", colors).on_click(
+            header =
+                header
+                    .child(
+                        small_button("data-expand-all", "Expand all").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                for key in &all {
+                                    this.data.collapsed.remove(key);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(small_button("data-collapse-all", "Collapse all").on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.data.collapsed.extend(keys.iter().cloned());
                             cx.notify();
                         }),
-                    ),
-                );
+                    ));
         }
         if !secret {
             header = header.child(copy_all_menu(object, &model, colors));
@@ -700,21 +698,12 @@ impl DetailsContent {
         let mut body = v_flex().gap(u(6.0));
         if let Some(filter) = &self.data.filter {
             body = body.child(
-                div()
-                    .h(u(26.0))
-                    .px(u(6.0))
-                    .flex()
-                    .items_center()
-                    .rounded(u(4.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(colors.border)
-                    .text_size(u(12.0))
-                    .child(
-                        Input::new(filter)
-                            .appearance(false)
-                            .prefix(Icon::new(IconName::Funnel).size(12.0)),
-                    ),
+                kubyl_ui::filter_field(false, colors).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(filter).appearance(false)),
+                ),
             );
         }
         let mut shown = 0;
@@ -881,7 +870,7 @@ impl DetailsContent {
                 div()
                     .flex_none()
                     .px(u(5.0))
-                    .rounded(u(3.0))
+                    .rounded(u(5.0))
                     .bg(colors.chip_background)
                     .text_size(u(10.5))
                     .text_color(if entry.is_binary() {
@@ -900,8 +889,8 @@ impl DetailsContent {
             );
         if entry.is_binary() {
             header = header
-                .child(copy_base64_button(ix, entry, colors))
-                .child(save_button(ix, entry, target, colors));
+                .child(copy_base64_button(ix, entry))
+                .child(save_button(ix, entry, target));
         } else {
             let wrap_key = entry.key.clone();
             if secret {
@@ -1238,26 +1227,9 @@ fn thousands(n: usize) -> String {
     out
 }
 
-fn small_button(
-    id: &'static str,
-    icon: Option<IconName>,
-    label: &'static str,
-    colors: &Colors,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = colors.hover;
-    h_flex()
-        .id(id)
-        .flex_none()
-        .h(u(22.0))
-        .px(u(6.0))
-        .gap(u(4.0))
-        .rounded(u(4.0))
-        .text_size(u(12.0))
-        .text_color(colors.text_muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .children(icon.map(|icon| Icon::new(icon).size(12.0)))
-        .child(label)
+/// A ghost button in the data header (`Expand all`).
+fn small_button(id: &'static str, label: &'static str) -> kubyl_ui::Button {
+    kubyl_ui::Button::new(id).small().ghost().label(label)
 }
 
 fn copy_button(ix: usize, entry: &DataEntry) -> impl IntoElement {
@@ -1277,14 +1249,13 @@ fn copy_button(ix: usize, entry: &DataEntry) -> impl IntoElement {
     })
 }
 
-fn copy_base64_button(ix: usize, entry: &DataEntry, colors: &Colors) -> impl IntoElement {
+fn copy_base64_button(ix: usize, entry: &DataEntry) -> impl IntoElement {
     let key = entry.key.clone();
     let bytes = entry.bytes.clone();
     super::row_button(
         SharedString::from(format!("data-b64-{ix}")),
         IconName::Copy,
         "base64",
-        colors,
     )
     .on_click(move |_, _, cx| {
         cx.stop_propagation();
@@ -1296,7 +1267,7 @@ fn copy_base64_button(ix: usize, entry: &DataEntry, colors: &Colors) -> impl Int
     })
 }
 
-fn save_button(ix: usize, entry: &DataEntry, target: &Target, colors: &Colors) -> impl IntoElement {
+fn save_button(ix: usize, entry: &DataEntry, target: &Target) -> impl IntoElement {
     let key = entry.key.clone();
     let bytes = entry.bytes.clone();
     let object = target.name.clone();
@@ -1304,7 +1275,6 @@ fn save_button(ix: usize, entry: &DataEntry, target: &Target, colors: &Colors) -
         SharedString::from(format!("data-save-{ix}")),
         IconName::Download,
         "Save…",
-        colors,
     )
     .on_click(move |_, _, cx| {
         cx.stop_propagation();
@@ -1366,18 +1336,8 @@ fn copy_all_menu(object: &Value, model: &DataModel, colors: &Colors) -> impl Int
             if skipped == 1 { "" } else { "s" }
         )
     };
-    Button::new("data-copy-all")
-        .ghost()
-        .compact()
-        .child(
-            h_flex()
-                .gap(u(4.0))
-                .text_size(u(12.0))
-                .text_color(colors.text_muted)
-                .child(Icon::new(IconName::Copy).size(12.0))
-                .child("Copy all")
-                .child(Icon::new(IconName::ChevronDown).size(11.0)),
-        )
+    kubyl_ui::dropdown_button("data-copy-all", "Copy all", Some(IconName::Copy), colors)
+        .flex_none()
         .dropdown_menu(move |menu, _, _| {
             let yaml = yaml.clone();
             let env = env.clone();

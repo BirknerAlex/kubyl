@@ -13,7 +13,6 @@ use gpui::{
     IntoElement, KeyBinding, Render, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window, actions, canvas, div, prelude::*, px, uniform_list,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -25,6 +24,7 @@ use kubyl_kube::ConnectionManager;
 use kubyl_ui::{
     ActiveColors, Button, Chip, Colors, Icon, IconName, Selectable, fonts, h_flex, sizes, u, v_flex,
 };
+use kubyl_ui::{EmptyState, KvList, Section, card, kv_link, kv_mono, kv_text};
 
 use crate::olm::hub::{self, CAPABILITY_LEVELS, Filters, Package};
 use crate::service::{Availability, Icon as PackageIcon, Olm, OlmLease};
@@ -344,7 +344,7 @@ impl OperatorHubView {
                 .id(id)
                 .h(u(24.0))
                 .px(u(8.0))
-                .rounded(u(5.0))
+                .rounded(u(6.0))
                 .cursor_pointer()
                 .text_size(u(12.5))
                 .when(on, |this| this.bg(colors.selection).text_color(colors.text))
@@ -438,48 +438,39 @@ impl OperatorHubView {
         let providers = hub::providers(packages);
         let weak = cx.entity().downgrade();
         let current = self.filters.provider.clone();
-        let provider_menu = MenuButton::new("hub-provider")
-            .outline()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .text_size(u(12.5))
-                    .child(
-                        div()
-                            .max_w(u(150.0))
-                            .truncate()
-                            .child(current.clone().unwrap_or_else(|| "Any provider".into())),
-                    )
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.max_h(px(420.0)).scrollable(true);
-                let pick = |value: Option<String>| {
-                    let weak = weak.clone();
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        let value = value.clone();
-                        weak.update(cx, |this, cx| {
-                            this.filters.provider = value;
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                };
-                menu = menu.item(
-                    PopupMenuItem::new("Any provider")
-                        .checked(current.is_none())
-                        .on_click(pick(None)),
-                );
-                for provider in &providers {
-                    menu = menu.item(
-                        PopupMenuItem::new(provider.clone())
-                            .checked(current.as_ref() == Some(provider))
-                            .on_click(pick(Some(provider.clone()))),
-                    );
+        let provider_menu = kubyl_ui::dropdown_button(
+            "hub-provider",
+            current.clone().unwrap_or_else(|| "Any provider".into()),
+            None,
+            &colors,
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.max_h(px(420.0)).scrollable(true);
+            let pick = |value: Option<String>| {
+                let weak = weak.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let value = value.clone();
+                    weak.update(cx, |this, cx| {
+                        this.filters.provider = value;
+                        cx.notify();
+                    })
+                    .ok();
                 }
-                menu
-            });
+            };
+            menu = menu.item(
+                PopupMenuItem::new("Any provider")
+                    .checked(current.is_none())
+                    .on_click(pick(None)),
+            );
+            for provider in &providers {
+                menu = menu.item(
+                    PopupMenuItem::new(provider.clone())
+                        .checked(current.as_ref() == Some(provider))
+                        .on_click(pick(Some(provider.clone()))),
+                );
+            }
+            menu
+        });
         v_flex()
             .id("hub-filters")
             .flex_none()
@@ -491,23 +482,23 @@ impl OperatorHubView {
             .gap(u(14.0))
             .border_r_1()
             .border_color(colors.border_variant)
-            .child(v_flex().child(title("CATEGORY")).children(category_rows))
+            .child(v_flex().child(title("Category")).children(category_rows))
             .child(
                 v_flex()
                     .gap(u(6.0))
-                    .child(title("CAPABILITY LEVEL"))
+                    .child(title("Capability level"))
                     .child(v_flex().px(u(8.0)).gap(u(6.0)).children(capability_rows)),
             )
             .child(
                 v_flex()
                     .gap(u(4.0))
-                    .child(title("PROVIDER"))
+                    .child(title("Provider"))
                     .child(div().px(u(8.0)).child(provider_menu)),
             )
             .child(
                 v_flex()
                     .gap(u(6.0))
-                    .child(title("CATALOG"))
+                    .child(title("Catalog"))
                     .child(v_flex().px(u(8.0)).gap(u(6.0)).children(catalog_rows)),
             )
             .child(
@@ -599,7 +590,7 @@ impl OperatorHubView {
             .h(u(CARD_HEIGHT))
             .p(u(12.0))
             .gap(u(8.0))
-            .rounded(u(8.0))
+            .rounded(u(sizes::RADIUS_CARD))
             .border_1()
             .border_color(if selected {
                 colors.accent
@@ -776,7 +767,8 @@ impl OperatorHubView {
         }
         rows.push((
             "Channels",
-            widgets::kv_text(
+            kv_text(
+                "value",
                 package
                     .channels
                     .iter()
@@ -786,15 +778,15 @@ impl OperatorHubView {
             ),
         ));
         if let Some(capability) = &package.capability {
-            rows.push(("Capability", widgets::kv_text(capability.clone())));
+            rows.push(("Capability", kv_text("value", capability.clone())));
         }
         if let Some(head) = &head {
             let modes: Vec<&str> = head.install_modes.iter().map(|m| m.label()).collect();
-            rows.push(("Install modes", widgets::kv_text(modes.join(", "))));
+            rows.push(("Install modes", kv_text("value", modes.join(", "))));
             if let Some(min) = &head.min_kube_version {
                 rows.push((
                     "Min Kubernetes",
-                    widgets::kv_mono(min.trim_end_matches("-0").to_string()),
+                    kv_mono("value", min.trim_end_matches("-0").to_string()),
                 ));
             }
         }
@@ -806,7 +798,7 @@ impl OperatorHubView {
             let url = repository.clone();
             rows.push((
                 "Repository",
-                widgets::link(
+                kv_link(
                     "hub-repository",
                     repository.trim_start_matches("https://").to_string(),
                     &colors,
@@ -816,14 +808,17 @@ impl OperatorHubView {
             ));
         }
         if let Some(image) = &package.container_image {
-            rows.push(("Image", widgets::kv_mono(image.clone())));
+            rows.push(("Image", kv_mono("value", image.clone())));
         }
         rows.push((
             "Catalog",
-            widgets::kv_text(format!(
-                "{} · {}/{}",
-                package.catalog_display, package.catalog_namespace, package.catalog
-            )),
+            kv_text(
+                "value",
+                format!(
+                    "{} · {}/{}",
+                    package.catalog_display, package.catalog_namespace, package.catalog
+                ),
+            ),
         ));
         let description = if package.description.is_empty() {
             package.summary.clone()
@@ -874,7 +869,7 @@ impl OperatorHubView {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(u(14.0))
+                                    .text_size(u(15.0))
                                     .child(Selectable::new(
                                         "display-name",
                                         package.display_name.clone(),
@@ -903,51 +898,64 @@ impl OperatorHubView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(widgets::plain_section(&colors).child(action))
+                    .p(u(12.0))
+                    .gap(u(14.0))
+                    .child(v_flex().gap(u(8.0)).child(action))
                     .when_some(package.deprecated.clone(), |this, text| {
-                        this.child(widgets::plain_section(&colors).child(widgets::note(
+                        this.child(v_flex().gap(u(8.0)).child(widgets::note(
                             IconName::TriangleAlert,
                             colors.yellow,
                             text,
                             &colors,
                         )))
                     })
-                    .child(widgets::plain_section(&colors).child(widgets::kv(rows, &colors)))
                     .child(
-                        widgets::section("Description", &colors)
-                            .child(
-                                div()
-                                    .text_size(u(12.5))
-                                    .line_height(u(18.0))
-                                    .text_color(colors.text_muted)
-                                    .child(Selectable::new("description", shown_description)),
-                            )
-                            .when(long, |this| {
-                                this.child(
-                                    widgets::link(
-                                        "hub-more",
-                                        if self.description_open {
-                                            "Less"
-                                        } else {
-                                            "More"
-                                        },
-                                        &colors,
-                                        {
-                                            let weak = cx.entity().downgrade();
-                                            move |_, _, cx| {
-                                                weak.update(cx, |this, cx| {
-                                                    this.description_open = !this.description_open;
-                                                    cx.notify();
-                                                })
-                                                .ok();
-                                            }
-                                        },
-                                    )
-                                    .text_size(u(12.0)),
-                                )
-                            }),
+                        v_flex().gap(u(8.0)).child(
+                            rows.into_iter()
+                                .fold(KvList::new(), |list, (key, value)| list.row(key, value)),
+                        ),
                     )
-                    .child(widgets::section("Provided APIs", &colors).child(
+                    .child(
+                        Section::new("hub-description", "Description").child(
+                            card(&colors)
+                                .px(u(11.0))
+                                .py(u(9.0))
+                                .gap(u(6.0))
+                                .child(
+                                    div()
+                                        .text_size(u(12.5))
+                                        .line_height(u(18.0))
+                                        .text_color(colors.text_muted)
+                                        .child(Selectable::new("description", shown_description)),
+                                )
+                                .when(long, |this| {
+                                    this.child(
+                                        kv_link(
+                                            "hub-more",
+                                            if self.description_open {
+                                                "Less"
+                                            } else {
+                                                "More"
+                                            },
+                                            &colors,
+                                            {
+                                                let weak = cx.entity().downgrade();
+                                                move |_, _, cx| {
+                                                    weak.update(cx, |this, cx| {
+                                                        this.description_open =
+                                                            !this.description_open;
+                                                        cx.notify();
+                                                    })
+                                                    .ok();
+                                                }
+                                            },
+                                        )
+                                        .text_size(u(12.0)),
+                                    )
+                                }),
+                        ),
+                    )
+                    .child(Section::new("hub-apis", "Provided APIs").child(
                         h_flex().flex_wrap().gap(u(4.0)).children(
                             owned.into_iter().enumerate().map(|(ix, k)| {
                                 Chip::new(k).mono().selectable_as(("api", ix as u64))
@@ -976,13 +984,13 @@ fn check_row(
                 .flex_none()
                 .mt(u(2.0))
                 .size(u(14.0))
-                .rounded(u(3.0))
+                .rounded(u(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .map(|this| {
                     if on {
-                        this.bg(colors.accent).child(
+                        this.bg(colors.accent_strong).child(
                             Icon::new(IconName::Check)
                                 .size(10.0)
                                 .color(colors.on_accent),
@@ -1041,12 +1049,11 @@ impl Render for OperatorHubView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         // Fetches when missing or stale.
-        let (loading, error) = match Olm::global(cx) {
+        let error = match Olm::global(cx) {
             Some(olm) => olm.update(cx, |olm, cx| {
-                let state = olm.hub(&self.cluster, false, cx);
-                (state.loading, state.error.clone())
+                olm.hub(&self.cluster, false, cx).error.clone()
             }),
-            None => (false, None),
+            None => None,
         };
         let availability = Olm::global(cx)
             .map(|o| o.read(cx).availability(&self.cluster, cx))
@@ -1078,158 +1085,88 @@ impl Render for OperatorHubView {
             self.selected = self.shown.first().map(|p| p.key());
             self.description_open = false;
         }
-        let catalogs = packages
-            .as_ref()
-            .map(|p| {
-                p.iter()
-                    .map(|x| {
-                        x.key()
-                            .rsplit_once('/')
-                            .map(|(c, _)| c.to_string())
-                            .unwrap_or_default()
-                    })
-                    .collect::<BTreeSet<_>>()
-                    .len()
-            })
-            .unwrap_or(0);
-        let installed_count = self.installed(cx).len();
-        let summary = match (&packages, loading) {
-            (Some(p), _) => format!(
-                "{} packages from {catalogs} {} · {installed_count} installed",
-                p.len(),
-                if catalogs == 1 { "catalog" } else { "catalogs" }
-            ),
-            (None, true) => "Listing the catalogs' packages…".into(),
-            (None, false) => String::new(),
-        };
         let weak = cx.entity().downgrade();
         let sort = self.sort;
-        let sort_menu = MenuButton::new("hub-sort")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .text_color(colors.text_muted)
-                    .child(match sort {
-                        Sort::Relevance => "Sort: Relevance",
-                        Sort::Name => "Sort: A–Z",
+        let sort_menu = kubyl_ui::dropdown_button(
+            "hub-sort",
+            match sort {
+                Sort::Relevance => "Sort: relevance",
+                Sort::Name => "Sort: A–Z",
+            },
+            None,
+            &colors,
+        )
+        .dropdown_menu(move |menu, _, _| {
+            let pick = |value: Sort| {
+                let weak = weak.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    weak.update(cx, |this, cx| {
+                        this.sort = value;
+                        cx.notify();
                     })
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
+                    .ok();
+                }
+            };
+            menu.item(
+                PopupMenuItem::new("Relevance")
+                    .checked(sort == Sort::Relevance)
+                    .on_click(pick(Sort::Relevance)),
             )
-            .dropdown_menu(move |menu, _, _| {
-                let pick = |value: Sort| {
-                    let weak = weak.clone();
-                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                        weak.update(cx, |this, cx| {
-                            this.sort = value;
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                };
-                menu.item(
-                    PopupMenuItem::new("Relevance")
-                        .checked(sort == Sort::Relevance)
-                        .on_click(pick(Sort::Relevance)),
-                )
-                .item(
-                    PopupMenuItem::new("A–Z")
-                        .checked(sort == Sort::Name)
-                        .on_click(pick(Sort::Name)),
-                )
-            });
-        let toolbar = h_flex()
-            .flex_none()
-            .h(u(40.0))
-            .px(u(12.0))
-            .gap(u(8.0))
+            .item(
+                PopupMenuItem::new("A–Z")
+                    .checked(sort == Sort::Name)
+                    .on_click(pick(Sort::Name)),
+            )
+        });
+        // The view bar: filter (it shrinks first) │ sort │ reload. Counts live in the filters.
+        let toolbar = kubyl_ui::view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(Icon::new(IconName::Store).size(14.0).color(colors.accent))
-            .child(div().font_weight(FontWeight::MEDIUM).child("OperatorHub"))
-            .child(div().text_color(colors.text_dim).child("·"))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.text_dim)
-                    .child(summary),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .w(u(260.0))
-                    .h(u(sizes::CONTROL))
-                    .px(u(8.0))
-                    .gap(u(7.0))
-                    .rounded(u(5.0))
-                    .bg(colors.input_background)
-                    .border_1()
-                    .border_color(colors.border)
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(12.0)
-                            .color(colors.text_dim),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .text_size(u(12.5)),
-                        ),
+                kubyl_ui::filter_field(false, &colors).child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .text_size(u(12.5)),
                     ),
+                ),
             )
-            .child(sort_menu)
+            .child(div().flex_none().child(sort_menu))
             .child(
-                kubyl_ui::IconButton::new("hub-reload", IconName::RefreshCw)
-                    .icon_size(13.0)
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                div().flex_none().child(
+                    kubyl_ui::IconButton::new("hub-reload", IconName::RefreshCw)
+                        .icon_size(13.0)
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                ),
             );
         let body: AnyElement = match (&packages, availability) {
-            (_, Availability::NoOlm) => widgets::empty(
-                "OLM isn't installed on this cluster: there's no OperatorHub.",
-                &colors,
-            ),
-            (_, Availability::NotConnected) => widgets::empty("Connecting…", &colors),
+            (_, Availability::NoOlm) => {
+                EmptyState::new("OLM isn't installed on this cluster: there's no OperatorHub.")
+                    .into_any_element()
+            }
+            (_, Availability::NotConnected) => EmptyState::new("Connecting…").into_any_element(),
             (None, _) => match error {
-                Some(err) => v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(u(10.0))
-                    .p(u(24.0))
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(22.0)
-                            .color(colors.yellow),
-                    )
-                    .child(
-                        div()
-                            .max_w(u(560.0))
-                            .text_color(colors.text_muted)
-                            .child(err),
-                    )
-                    .child(
+                Some(err) => EmptyState::new("Kubyl couldn't list the catalogs' packages.")
+                    .icon(IconName::TriangleAlert)
+                    .hint(err)
+                    .action(
                         Button::new("hub-retry")
                             .icon(IconName::RefreshCw)
                             .label("Try again")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )
                     .into_any_element(),
-                None => widgets::empty(
+                None => EmptyState::new(
                     "Listing the catalogs' packages (the first time takes a few seconds)…",
-                    &colors,
-                ),
+                )
+                .into_any_element(),
             },
             (Some(packages), _) => {
                 let filters = self.render_filters(packages, cx);
                 let columns = self.columns(window);
                 let rows = self.shown.len().div_ceil(columns);
                 let grid: AnyElement = if self.shown.is_empty() {
-                    widgets::empty("No packages match.", &colors)
+                    EmptyState::new("No packages match.").into_any_element()
                 } else {
                     uniform_list(
                         "hub-grid",

@@ -1,4 +1,4 @@
-//! The explorer's sidebar sections: Favorites, then Clusters.
+//! The explorer's sidebar sections: Favorites, then Clusters (the active cluster's navigation).
 
 mod clusters;
 mod favorites;
@@ -42,6 +42,10 @@ impl SidebarSection for ClustersDef {
 
     fn order(&self) -> i32 {
         1
+    }
+
+    fn fills(&self) -> bool {
+        true
     }
 
     fn build(&self, window: &mut Window, cx: &mut App) -> AnyView {

@@ -285,6 +285,8 @@ pub struct Item {
     pub status: Option<ContextStatus>,
     /// The active context/namespace.
     pub current: bool,
+    /// The object's kind (`Deployment`), for the preview's "Type" row of objects.
+    pub kind: Option<String>,
 }
 
 /// The status slot of a context row: a green dot when connected, a pulsing one while connecting.
@@ -310,6 +312,7 @@ impl Item {
             color: None,
             status: None,
             current: false,
+            kind: None,
         }
     }
 
@@ -820,7 +823,8 @@ impl Builder<'_> {
 
     fn actions(&mut self, q: &mut Query) {
         for action in &self.snapshot.actions {
-            let Some(mut m) = q.score(&action.name, &[]) else {
+            let keywords = crate::matcher::action_keywords(&action.name);
+            let Some(mut m) = q.score_words(&action.name, keywords) else {
                 continue;
             };
             m.score += action.depth;
@@ -928,6 +932,8 @@ impl Builder<'_> {
     }
 
     fn objects(&mut self, q: &mut Query) {
+        // Rows that would read the same (an object served by two API groups) show once.
+        let mut shown = std::collections::HashSet::new();
         for object in self.snapshot.objects.iter() {
             let name = object.target.name.clone().unwrap_or_default();
             let Some(m) = q.score(&name, &[]) else {
@@ -938,7 +944,10 @@ impl Builder<'_> {
                 detail.push_str(&format!(" · {ns}"));
             }
             detail.push_str(&format!(" · {}", object.cluster_name));
-            let item = Item::new(
+            if !shown.insert((name.clone(), detail.clone())) {
+                continue;
+            }
+            let mut item = Item::new(
                 Group::Objects,
                 object.icon,
                 name,
@@ -946,6 +955,7 @@ impl Builder<'_> {
             )
             .matched(m)
             .detail(detail);
+            item.kind = Some(object.kind.clone());
             self.push(item);
         }
     }
@@ -990,9 +1000,12 @@ impl Builder<'_> {
                     r.icon,
                 ),
             };
-            let item = Item::new(Group::References, icon, title, target)
+            let mut item = Item::new(Group::References, icon, title, target)
                 .matched(m)
                 .detail(reference.relation);
+            if let RefTarget::Object { gvk, .. } = &reference.target {
+                item.kind = Some(gvk.kind.clone());
+            }
             self.push(item);
         }
     }
@@ -1090,8 +1103,14 @@ fn arrange(mut items: Vec<Item>, mode: Mode, recent: &Recent) -> Vec<Item> {
     let mut out = Vec::new();
     for (group, _) in groups {
         let mut members: Vec<Item> = items.iter().filter(|i| i.group == group).cloned().collect();
-        // Stable: equal scores keep the source order (registry order, sorted names…).
-        members.sort_by_key(|i| std::cmp::Reverse(i.score));
+        // Stable: equal scores keep the source order (registry order, sorted names…). Events
+        // (hash-named, many per object) go below every other kind.
+        members.sort_by_key(|i| {
+            (
+                group == Group::Objects && i.kind.as_deref() == Some("Event"),
+                std::cmp::Reverse(i.score),
+            )
+        });
         let limit = match group {
             Group::Commands | Group::Recent => usize::MAX,
             g if Some(g) == primary => PRIMARY_LIMIT,
@@ -1560,6 +1579,65 @@ mod tests {
     }
 
     #[test]
+    fn actions_match_word_prefixes_and_keywords() {
+        let mut s = snapshot();
+        s.actions = vec![
+            ActionEntry {
+                index: 0,
+                name: "Clusters: Paste Kubeconfig YAML…".into(),
+                keys: None,
+                depth: 0,
+            },
+            ActionEntry {
+                index: 1,
+                name: "Clusters: Open Clusters & Kubeconfigs".into(),
+                keys: None,
+                depth: 0,
+            },
+        ];
+        let actions = |query: &str| -> Vec<String> {
+            build(Mode::Actions, query, &s, Options::default())
+                .into_iter()
+                .filter(|i| i.group == Group::Actions)
+                .map(|i| i.title)
+                .collect()
+        };
+        assert!(actions("pay").is_empty());
+        assert_eq!(actions("paste"), vec!["Clusters: Paste Kubeconfig YAML…"]);
+        for query in ["kubeconfig", "contexts", "clusters", "manage"] {
+            assert!(
+                actions(query).contains(&"Clusters: Open Clusters & Kubeconfigs".to_string()),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn events_rank_below_other_objects() {
+        let mut s = snapshot();
+        let entry = |resource: &str, kind: &str, name: &str| ObjectEntry {
+            target: ResourceRef::object(
+                ClusterId::new("dev@/k"),
+                Gvr::new("", "v1", resource),
+                Some("payments".into()),
+                name.into(),
+            ),
+            kind: kind.into(),
+            cluster_name: "kind-dev".into(),
+            icon: IconName::Box,
+        };
+        s.objects = std::sync::Arc::new(vec![
+            entry("events", "Event", "payment-gateway.18efdaed47"),
+            entry("pods", "Pod", "payment-gateway-557f6f8557-7rmb6"),
+        ]);
+        let kinds: Vec<_> = build(Mode::Objects, "payment", &s, Options::default())
+            .into_iter()
+            .filter_map(|i| i.kind)
+            .collect();
+        assert_eq!(kinds, vec!["Pod", "Event"]);
+    }
+
+    #[test]
     fn objects_and_references() {
         let mut s = snapshot();
         let pod = ResourceRef::object(
@@ -1577,6 +1655,7 @@ mod tests {
         let items = build(Mode::Objects, "chk", &s, Options::default());
         assert_eq!(items[0].target, Target::Object(pod));
         assert_eq!(items[0].detail.as_deref(), Some("Pod · web · kind-dev"));
+        assert_eq!(items[0].kind.as_deref(), Some("Pod"));
         // One character doesn't search objects in the mixed mode.
         assert!(
             build(Mode::All, "c", &s, Options::default())

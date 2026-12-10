@@ -100,7 +100,7 @@ impl ActionRegistry {
                 spec.context.as_deref().map(parse_context),
                 false,
                 None,
-                &gpui::DummyKeyboardMapper,
+                cx,
             ) {
                 Ok(binding) => cx.bind_keys([binding]),
                 Err(err) => tracing::error!(action = %spec.name, "invalid key binding: {err}"),

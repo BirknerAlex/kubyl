@@ -11,14 +11,16 @@ use gpui::{
     IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use kubyl_core::Tone;
 use kubyl_core::{ClusterId, Notification, NotificationCenter, ResourceRef};
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex,
+    ActiveColors, Button, Chip, Colors, Icon, IconName, IssueCard, KvList, ProdBadge, Segment,
+    Segmented, StatusPill, UnderlineTab, fonts, h_flex, kv_link, kv_mono, kv_text, sizes, u,
+    underline_tabs, v_flex,
 };
 use secrecy::SecretString;
 
@@ -95,14 +97,6 @@ fn footer(note: Option<AnyElement>, buttons: Vec<AnyElement>, colors: &Colors) -
         .children(buttons)
 }
 
-fn cancel_button() -> AnyElement {
-    Button::new("argo-dialog-cancel")
-        .ghost()
-        .label("Cancel")
-        .on_click(|_, window, cx| window.close_dialog(cx))
-        .into_any_element()
-}
-
 fn error_line(error: &Option<String>, colors: &Colors) -> Option<AnyElement> {
     error.as_ref().map(|e| {
         div()
@@ -158,7 +152,7 @@ fn field(
                 .px(u(8.0))
                 .flex()
                 .items_center()
-                .rounded(u(5.0))
+                .rounded(u(sizes::RADIUS))
                 .bg(colors.input_background)
                 .border_1()
                 .border_color(colors.border)
@@ -430,7 +424,7 @@ impl Render for SyncDialog {
                             .px(u(8.0))
                             .flex()
                             .items_center()
-                            .rounded(u(5.0))
+                            .rounded(u(sizes::RADIUS))
                             .bg(colors.input_background)
                             .border_1()
                             .border_color(colors.border)
@@ -580,7 +574,10 @@ impl Render for SyncDialog {
                             .text_size(u(11.5))
                             .child(resource.name.clone()),
                     )
-                    .child(widgets::sync_pill(resource.sync(), &colors)),
+                    .child(StatusPill::new(
+                        resource.sync().label(),
+                        widgets::sync_tone(resource.sync()),
+                    )),
             );
         }
         if resources.is_empty() {
@@ -619,37 +616,40 @@ impl Render for SyncDialog {
             }))
             .child(div().flex_1())
             .child(
-                div()
-                    .id("sync-oos")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.all_resources = false;
-                        cx.notify();
-                    }))
-                    .child(Chip::new("out of sync").selected(!self.all_resources)),
-            )
-            .child(
-                div()
-                    .id("sync-all")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.all_resources = true;
-                        cx.notify();
-                    }))
-                    .child(Chip::new("all").selected(self.all_resources)),
+                Segmented::new()
+                    .child(
+                        Segment::new("sync-oos", "Out of sync")
+                            .selected(!self.all_resources)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_resources = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Segment::new("sync-all", "All")
+                            .selected(self.all_resources)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_resources = true;
+                                cx.notify();
+                            })),
+                    ),
             );
         let window_warning = self.window_verdict(cx).map(|(verdict, project)| {
-            let text = match verdict {
-                Verdict::Blocked => format!(
-                    "A sync window of project {project} blocks syncing now; Argo CD will refuse."
+            let (title, text) = match verdict {
+                Verdict::Blocked => (
+                    "Sync window blocks syncing",
+                    format!(
+                        "A sync window of project {project} blocks syncing now; Argo CD will refuse."
+                    ),
                 ),
-                _ => format!(
-                    "A sync window of project {project} is active: only manual syncs are allowed."
+                _ => (
+                    "Sync window active",
+                    format!(
+                        "A sync window of project {project} is active: only manual syncs are allowed."
+                    ),
                 ),
             };
-            widgets::warning_box(&colors)
-                .child(Icon::new(IconName::Clock).size(14.0).color(colors.yellow))
-                .child(div().flex_1().min_w_0().text_size(u(12.0)).child(text))
+            IssueCard::new(title).tone(Tone::Warning).text(text)
         });
         let submit = Button::new("sync-submit")
             .primary()
@@ -670,7 +670,10 @@ impl Render for SyncDialog {
             .child(header(
                 IconName::RefreshCw,
                 format!("Sync {}", app.name()),
-                Some(widgets::sync_pill(app.sync(), &colors).into_any_element()),
+                Some(
+                    StatusPill::new(app.sync().label(), widgets::sync_tone(app.sync()))
+                        .into_any_element(),
+                ),
                 &colors,
             ))
             .child(
@@ -693,7 +696,7 @@ impl Render for SyncDialog {
                     .children(window_warning)
                     .child(
                         v_flex()
-                            .rounded(u(8.0))
+                            .rounded(u(sizes::RADIUS_CARD))
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.background)
@@ -709,7 +712,14 @@ impl Render for SyncDialog {
                     "Kubernetes mode: writes the Application's operation, like argocd app sync --core",
                     cx,
                 )),
-                vec![cancel_button(), submit.into_any_element()],
+                vec![
+                    Button::new("argo-dialog-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    submit.into_any_element(),
+                ],
                 &colors,
             ))
     }
@@ -882,37 +892,28 @@ impl Render for RollbackDialog {
             .filter(|h| Some(h.id) != app.current_history_id())
             .collect();
         let weak = cx.entity().downgrade();
-        let picker = MenuButton::new("rollback-entry")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.0))
-                    .child(format!("#{}", entry.id))
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for e in &entries {
-                    let weak = weak.clone();
-                    let id = e.id;
-                    let label = format!(
-                        "#{} · {} · {} ago",
-                        e.id,
-                        e.all_revisions()
-                            .first()
-                            .map(|r| short_revision(r))
-                            .unwrap_or_default(),
-                        widgets::age_of(e.deployed())
-                    );
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        weak.update(cx, |this, cx| this.pick(id, cx)).ok();
-                    }));
-                }
-                menu
-            });
+        let picker =
+            kubyl_ui::dropdown_button("rollback-entry", format!("#{}", entry.id), None, &colors)
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for e in &entries {
+                        let weak = weak.clone();
+                        let id = e.id;
+                        let label = format!(
+                            "#{} · {} · {} ago",
+                            e.id,
+                            e.all_revisions()
+                                .first()
+                                .map(|r| short_revision(r))
+                                .unwrap_or_default(),
+                            widgets::age_of(e.deployed())
+                        );
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            weak.update(cx, |this, cx| this.pick(id, cx)).ok();
+                        }));
+                    }
+                    menu
+                });
 
         // Revision and source changes.
         let from = current
@@ -928,7 +929,7 @@ impl Render for RollbackDialog {
         let mut card = v_flex()
             .gap(u(6.0))
             .p(u(10.0))
-            .rounded(u(8.0))
+            .rounded(u(sizes::RADIUS_CARD))
             .border_1()
             .border_color(colors.border)
             .bg(colors.background)
@@ -966,23 +967,26 @@ impl Render for RollbackDialog {
                             .color(colors.text_dim),
                     )
                     .child(match link {
-                        Some(url) => widgets::url_link(
+                        Some(url) => kv_link(
                             ("rollback-rev", index),
                             short_revision(target_revision),
-                            url,
                             &colors,
+                            move |_, _, cx| cx.open_url(&url),
                         )
                         .into_any_element(),
                         None => widgets::mono(short_revision(target_revision)),
                     })
                     .child(div().flex_1())
                     .when_some(compare, |this, url| {
-                        this.child(widgets::url_link(
-                            ("rollback-compare", index),
-                            "compare ↗",
-                            url,
-                            &colors,
-                        ))
+                        this.child(
+                            kv_link(
+                                ("rollback-compare", index),
+                                "compare ↗",
+                                &colors,
+                                move |_, _, cx| cx.open_url(&url),
+                            )
+                            .flex_none(),
+                        )
                     }),
             );
         }
@@ -1043,32 +1047,32 @@ impl Render for RollbackDialog {
 
         let auto_on = app.policy().auto_sync();
         let auto_warning = auto_on.then(|| {
-            let target = app.spec.all_sources().first().map(|s| s.target().to_string()).unwrap_or_default();
-            widgets::warning_box(&colors)
-                .child(Icon::new(IconName::TriangleAlert).size(15.0).color(colors.yellow))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(u(8.0))
-                        .child(
-                            div()
-                                .text_size(u(12.5))
-                                .child(format!("Auto-sync is on. Argo CD would sync back to {target} right away, so rollback needs it off.")),
-                        )
-                        .child(widgets::checkbox(
-                            "rollback-disable-auto",
-                            self.disable_auto_sync,
-                            "Turn off auto-sync first",
-                            Some("Removes spec.syncPolicy.automated; turn it on again from the summary.".into()),
-                            true,
-                            &colors,
-                            cx.listener(|this, _, _, cx| {
-                                this.disable_auto_sync = !this.disable_auto_sync;
-                                cx.notify();
-                            }),
-                        )),
-                )
+            let target = app
+                .spec
+                .all_sources()
+                .first()
+                .map(|s| s.target().to_string())
+                .unwrap_or_default();
+            IssueCard::new("Auto-sync is on")
+                .tone(Tone::Warning)
+                .text(format!(
+                    "Argo CD would sync back to {target} right away, so rollback needs it off."
+                ))
+                .action(widgets::checkbox(
+                    "rollback-disable-auto",
+                    self.disable_auto_sync,
+                    "Turn off auto-sync first",
+                    Some(
+                        "Removes spec.syncPolicy.automated; turn it on again from the summary."
+                            .into(),
+                    ),
+                    true,
+                    &colors,
+                    cx.listener(|this, _, _, cx| {
+                        this.disable_auto_sync = !this.disable_auto_sync;
+                        cx.notify();
+                    }),
+                ))
         });
         let options = h_flex()
             .items_start()
@@ -1179,7 +1183,14 @@ impl Render for RollbackDialog {
                     "Kubernetes mode: writes operation.sync with the entry's revision and source",
                     cx,
                 )),
-                vec![cancel_button(), submit.into_any_element()],
+                vec![
+                    Button::new("argo-dialog-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    submit.into_any_element(),
+                ],
                 &colors,
             ))
     }
@@ -1403,7 +1414,14 @@ impl Render for DeleteDialog {
             )
             .child(footer(
                 Some(mode_note(&self.target.cluster, "Kubernetes mode: sets or removes the finalizer, then deletes", cx)),
-                vec![cancel_button(), submit.into_any_element()],
+                vec![
+                    Button::new("argo-dialog-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    submit.into_any_element(),
+                ],
                 &colors,
             ))
     }
@@ -1597,7 +1615,14 @@ impl Render for ConfirmDialog {
                     "Kubernetes mode: patches the Application",
                     cx,
                 )),
-                vec![cancel_button(), submit.into_any_element()],
+                vec![
+                    Button::new("argo-dialog-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    submit.into_any_element(),
+                ],
                 &colors,
             ))
     }
@@ -1841,17 +1866,13 @@ impl SignInDialog {
             .child(div().text_color(colors.text_muted).child(intro));
         if provider.is_some() && !sso.from_browser() {
             body = body.child(
-                widgets::warning_box(colors)
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(14.0)
-                            .color(colors.yellow),
-                    )
-                    .child(div().flex_1().min_w_0().child(format!(
+                IssueCard::new("No public client for SSO")
+                    .tone(Tone::Warning)
+                    .text(format!(
                         "Argo CD's oidc.config has no `cliClientID`, so the provider will probably only accept argocd-server (it has the client secret). Like `argocd login --sso`, Kubyl needs a public client: add one in {} with the redirect URI {}, and set it as `cliClientID` in argocd-cm. Until then, use the Token tab.",
                         provider.clone().unwrap_or_default(),
                         crate::sso::REDIRECT_URI
-                    ))),
+                    )),
             );
         }
         if self.busy {
@@ -1931,29 +1952,35 @@ impl Render for SignInDialog {
                         format!("{}{}", s.name, port.map(|p| format!(":{p}")).unwrap_or_default())
                     })
                     .unwrap_or_else(|| "not found".into());
-                let mut facts: Vec<(&'static str, AnyElement)> = vec![
-                    ("Cluster", widgets::kv_text(name.clone())),
-                    ("Namespace", widgets::kv_mono(install.namespace.clone())),
-                    ("Service", widgets::kv_mono(service)),
-                    ("Through", widgets::kv_text(transport)),
-                ];
-                if let Some(url) = &install.url {
-                    let used = if install.sso.dex { "SSO signs in there" } else { "not used" };
-                    facts.push(("Argo CD URL", widgets::kv_mono(format!("{url} ({used})"))));
-                }
-                if let Some(version) = &install.version {
-                    facts.push(("Version", widgets::kv_mono(version.clone())));
-                }
-                body = body.child(widgets::kv(facts, &colors));
+                let facts = KvList::new()
+                    .label_width(78.0)
+                    .row("Cluster", kv_text("cluster", name.clone()))
+                    .row("Namespace", kv_mono("namespace", install.namespace.clone()))
+                    .row("Service", kv_mono("service", service))
+                    .row("Through", kv_text("through", transport))
+                    .row_opt(
+                        "Argo CD URL",
+                        install.url.as_ref().map(|url| {
+                            let used = if install.sso.dex { "SSO signs in there" } else { "not used" };
+                            kv_mono("url", format!("{url} ({used})"))
+                        }),
+                    )
+                    .row_opt(
+                        "Version",
+                        install.version.clone().map(|version| kv_mono("version", version)),
+                    );
+                body = body.child(facts);
                 if installs.len() > 1 {
                     let weak = cx.entity().downgrade();
                     let choices: Vec<Install> = installs.iter().cloned().collect();
                     body = body.child(
-                        MenuButton::new("sign-in-install")
-                            .ghost()
-                            .compact()
-                            .child(format!("{} installs found · choose another", installs.len()))
-                            .dropdown_menu(move |menu, _, _| {
+                        kubyl_ui::dropdown_button(
+                            "sign-in-install",
+                            format!("{} installs found · choose another", installs.len()),
+                            None,
+                            &colors,
+                        )
+                        .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;
                                 for install in &choices {
                                     let weak = weak.clone();
@@ -1973,9 +2000,9 @@ impl Render for SignInDialog {
                 }
                 if let Some(problem) = &problem {
                     body = body.child(
-                        widgets::warning_box(&colors)
-                            .child(Icon::new(IconName::TriangleAlert).size(14.0).color(colors.yellow))
-                            .child(div().flex_1().min_w_0().text_size(u(12.0)).child(problem.clone())),
+                        IssueCard::new("Check this Argo CD")
+                            .tone(Tone::Warning)
+                            .text(problem.clone()),
                     );
                 }
 
@@ -1983,15 +2010,8 @@ impl Render for SignInDialog {
         }
         let method_tab =
             |id: &'static str, method: Method, label: &'static str, cx: &mut Context<Self>| {
-                let on = self.method == method;
-                div()
-                    .id(id)
-                    .px(u(10.0))
-                    .py(u(4.0))
-                    .cursor_pointer()
-                    .text_size(u(12.5))
-                    .text_color(if on { colors.text } else { colors.text_dim })
-                    .when(on, |this| this.border_b_2().border_color(colors.accent))
+                UnderlineTab::new(id, label)
+                    .selected(self.method == method)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.method = method;
                         let focus = match method {
@@ -2002,14 +2022,11 @@ impl Render for SignInDialog {
                         focus.focus(window, cx);
                         cx.notify();
                     }))
-                    .child(label)
             };
         body = body
             .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
+                underline_tabs(&colors)
+                    .px_0()
                     .child(method_tab("sign-in-sso", Method::Sso, "SSO", cx))
                     .child(method_tab("sign-in-password", Method::Password, "Username & password", cx))
                     .child(method_tab("sign-in-token", Method::Token, "Token", cx)),
@@ -2066,7 +2083,14 @@ impl Render for SignInDialog {
             .child(body)
             .child(footer(
                 None,
-                vec![cancel_button(), submit.into_any_element()],
+                vec![
+                    Button::new("argo-dialog-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    submit.into_any_element(),
+                ],
                 &colors,
             ))
     }

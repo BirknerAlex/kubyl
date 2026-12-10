@@ -9,6 +9,7 @@ use gpui::{
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ColumnDef, ColumnWidth, ResourceRef, Tone, ViewKind, ViewRequest};
 use kubyl_ui::{ActiveColors, Button, Colors, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{EmptyState, KvList, Pill, Section, StatusPill, card, kv_link, kv_mono, kv_text};
 
 use super::{OperatorsView, SubTab};
 use crate::olm::model::{Approval, Subscription};
@@ -97,7 +98,7 @@ impl OperatorsView {
     ) -> AnyElement {
         let colors = cx.colors().clone();
         let Some(snapshot) = self.snapshot(cx) else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let query = self.query(cx);
         self.subscription_rows = snapshot
@@ -130,14 +131,12 @@ impl OperatorsView {
             self.selected.insert(SubTab::Subscriptions, first);
         }
         let body = if self.subscription_rows.is_empty() {
-            widgets::empty(
-                if snapshot.subscriptions.is_empty() {
-                    "No subscriptions."
-                } else {
-                    "No subscriptions match the filter."
-                },
-                &colors,
-            )
+            EmptyState::new(if snapshot.subscriptions.is_empty() {
+                "No subscriptions."
+            } else {
+                "No subscriptions match the filter."
+            })
+            .into_any_element()
         } else {
             let columns = self.subscription_columns();
             v_flex()
@@ -220,27 +219,36 @@ impl OperatorsView {
         let (state_label, tone) = state(&sub);
         let cluster = self.cluster.clone();
         let mut rows = vec![
-            ("Package", widgets::kv_text(sub.package.clone())),
+            ("Package", kv_text("value", sub.package.clone())),
             (
                 "Channel",
-                widgets::kv_text(sub.channel.clone().unwrap_or_else(|| "default".into())),
+                kv_text(
+                    "value",
+                    sub.channel.clone().unwrap_or_else(|| "default".into()),
+                ),
             ),
             (
                 "Catalog",
-                widgets::kv_text(format!("{} · {}", sub.source, sub.source_namespace)),
+                kv_text(
+                    "value",
+                    format!("{} · {}", sub.source, sub.source_namespace),
+                ),
             ),
         ];
         if let Some(start) = &sub.starting_csv {
-            rows.push(("Starting CSV", widgets::kv_mono(start.clone())));
+            rows.push(("Starting CSV", kv_mono("value", start.clone())));
         }
         rows.push((
             "Installed CSV",
-            widgets::kv_mono(sub.installed_csv.clone().unwrap_or_else(|| "—".into())),
+            kv_mono(
+                "value",
+                sub.installed_csv.clone().unwrap_or_else(|| "—".into()),
+            ),
         ));
         if sub.current_csv != sub.installed_csv
             && let Some(current) = &sub.current_csv
         {
-            rows.push(("Latest CSV", widgets::kv_mono(current.clone())));
+            rows.push(("Latest CSV", kv_mono("value", current.clone())));
         }
         rows.push((
             "Approval",
@@ -258,7 +266,7 @@ impl OperatorsView {
             let weak = cx.entity().downgrade();
             rows.push((
                 "Install plan",
-                widgets::link("sub-plan", plan.clone(), &colors, move |_, window, cx| {
+                kv_link("sub-plan", plan.clone(), &colors, move |_, window, cx| {
                     let key = key.clone();
                     weak.update(cx, |this, cx| {
                         this.set_tab(SubTab::Plans, window, cx);
@@ -270,7 +278,7 @@ impl OperatorsView {
                 .into_any_element(),
             ));
         }
-        let mut conditions = widgets::section("Conditions", &colors);
+        let mut conditions = card(&colors).px(u(11.0)).py(u(8.0)).gap(u(4.0));
         if sub.conditions.is_empty() {
             conditions = conditions.child(
                 div()
@@ -373,9 +381,12 @@ impl OperatorsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .p(u(12.0))
+                    .gap(u(14.0))
                     .child(
-                        widgets::plain_section(&colors)
-                            .child(widgets::pill(state_label, tone, &colors))
+                        v_flex()
+                            .gap(u(8.0))
+                            .child(h_flex().child(Pill::new(state_label, tone)))
                             .when_some(sub.failure(), |this, failure| {
                                 this.child(
                                     div()
@@ -384,11 +395,14 @@ impl OperatorsView {
                                         .child(failure),
                                 )
                             })
-                            .child(widgets::kv(rows, &colors)),
+                            .child(
+                                rows.into_iter()
+                                    .fold(KvList::new(), |list, (key, value)| list.row(key, value)),
+                            ),
                     )
-                    .child(conditions)
+                    .child(Section::new("sub-conditions", "Conditions").child(conditions))
                     .child(
-                        widgets::plain_section(&colors).child(
+                        v_flex().gap(u(8.0)).child(
                             h_flex()
                                 .gap(u(6.0))
                                 .child(
@@ -471,7 +485,7 @@ fn subscription_cell(sub: &Subscription, column: &str, colors: &Colors) -> AnyEl
         "installed" => widgets::mono(sub.installed_csv.clone().unwrap_or_else(|| "—".into())),
         "state" => {
             let (label, tone) = state(sub);
-            widgets::pill(label, tone, colors)
+            StatusPill::new(label, tone).into_any_element()
         }
         _ => div().into_any_element(),
     }

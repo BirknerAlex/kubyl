@@ -8,7 +8,6 @@ use gpui::{
     Focusable, Global, Hsla, IntoElement, Render, ScrollHandle, SharedString, Subscription,
     WeakEntity, Window, WindowId, div, prelude::*, px,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::TextView;
@@ -26,7 +25,8 @@ use kubyl_core::{
 use kubyl_kube::ConnectionManager;
 use kubyl_settings::State;
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, DockHeader, Icon, IconButton, IconName, h_flex, u, v_flex,
+    ActiveColors, Button, Chip, Colors, DockHeader, FilterChip, Icon, IconButton, IconName,
+    Section, Toggle, card, h_flex, padded_card, sizes, u, v_flex,
 };
 
 use crate::service::AgentService;
@@ -505,7 +505,7 @@ fn mono_block(text: String, colors: &Colors) -> impl IntoElement {
         .w_full()
         .px(u(8.0))
         .py(u(6.0))
-        .rounded(u(4.0))
+        .rounded(u(6.0))
         .bg(colors.background)
         .border_1()
         .border_color(colors.border_variant)
@@ -518,15 +518,6 @@ fn mono_block(text: String, colors: &Colors) -> impl IntoElement {
                 .map(|l| div().child(l.to_string()))
                 .collect::<Vec<_>>(),
         )
-}
-
-fn copy_button(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
-    IconButton::new(id, IconName::Copy)
-        .icon_size(12.0)
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            NotificationCenter::push(cx, Notification::info("Copied."));
-        })
 }
 
 impl AgentPanel {
@@ -578,7 +569,7 @@ impl AgentPanel {
         };
         let service = service.read(cx);
         let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(section_title("Open threads", &colors));
+        rows.push(list_section("sec-open", "Open threads"));
         if service.threads().is_empty() {
             rows.push(
                 div()
@@ -648,9 +639,9 @@ impl AgentPanel {
             .filter(|s| !open_sessions.contains(&s.session))
             .collect();
         if !saved.is_empty() {
-            rows.push(section_title(
+            rows.push(list_section(
+                "sec-earlier",
                 "Earlier (reopened from the agent's own history)",
-                &colors,
             ));
             for (i, thread) in saved.into_iter().enumerate() {
                 let weak = weak.clone();
@@ -723,7 +714,7 @@ impl AgentPanel {
                 );
             }
         }
-        rows.push(section_title("Agents", &colors));
+        rows.push(list_section("sec-agents", "Agents"));
         for (i, agent) in service.agents().iter().enumerate() {
             rows.push(agent_row(
                 i,
@@ -756,7 +747,7 @@ impl AgentPanel {
         if !state.note_dismissed {
             body.push(first_run_note(&colors));
         }
-        body.push(section_title("Cluster", &colors));
+        body.push(list_section("sec-cluster", "Cluster"));
         body.push(match &cluster {
             Some(cluster) => {
                 let name = ConnectionManager::try_global(cx)
@@ -782,7 +773,7 @@ impl AgentPanel {
                 ))
                 .into_any_element(),
         });
-        body.push(section_title("Agent", &colors));
+        body.push(list_section("sec-agent", "Agent"));
         let picked = self.draft_agent.clone().or_else(|| {
             service
                 .default_agent(state.last_agent.as_deref())
@@ -882,7 +873,7 @@ impl AgentPanel {
                     message,
                     title,
                     fields,
-                } => form_card(
+                } => form_request(
                     thread.id,
                     pending.id,
                     message,
@@ -926,7 +917,7 @@ impl AgentPanel {
                 .gap(u(6.0))
                 .px(u(10.0))
                 .py(u(8.0))
-                .rounded(u(6.0))
+                .rounded(u(sizes::RADIUS_CARD))
                 .bg(colors.elevated)
                 .border_1()
                 .border_color(colors.border_variant)
@@ -1073,13 +1064,10 @@ impl AgentPanel {
             ToolContent::Text(t) => t.lines().count() > TOOL_LINES,
             _ => false,
         });
-        v_flex()
+        card(&colors)
             .gap(u(6.0))
             .px(u(10.0))
             .py(u(6.0))
-            .rounded(u(6.0))
-            .border_1()
-            .border_color(colors.border_variant)
             .child(
                 h_flex()
                     .id(("agent-tool", ix))
@@ -1141,14 +1129,13 @@ fn status_label(status: &ThreadStatus) -> &'static str {
     }
 }
 
-fn section_title(title: &str, colors: &Colors) -> AnyElement {
+/// A list's label (`.sec`), padded to the panel's rows.
+fn list_section(id: &'static str, title: &'static str) -> AnyElement {
     div()
-        .px(u(14.0))
+        .px(u(10.0))
         .pt(u(10.0))
         .pb(u(4.0))
-        .text_size(u(11.0))
-        .text_color(colors.text_faint)
-        .child(title.to_uppercase())
+        .child(Section::new(id, title))
         .into_any_element()
 }
 
@@ -1190,7 +1177,7 @@ fn first_run_note(colors: &Colors) -> AnyElement {
         .mt(u(8.0))
         .p(u(10.0))
         .gap(u(6.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(colors.border)
         .bg(colors.elevated)
@@ -1288,9 +1275,14 @@ fn agent_row(
         )
         .when(!installed && agent.checked, |this| {
             match agent.spec.install.clone() {
-                Some(install) if install.starts_with("npm ") => {
-                    this.child(copy_button(("agent-install", i), install))
-                }
+                Some(install) if install.starts_with("npm ") => this.child(
+                    IconButton::new(("agent-install", i), IconName::Copy)
+                        .icon_size(12.0)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(install.clone()));
+                            NotificationCenter::push(cx, Notification::info("Copied."));
+                        }),
+                ),
                 _ => this,
             }
         })
@@ -1298,12 +1290,9 @@ fn agent_row(
 }
 
 fn not_installed(name: &str, install: Option<String>, colors: &Colors) -> AnyElement {
-    v_flex()
+    card(colors)
         .gap(u(6.0))
         .p(u(10.0))
-        .rounded(u(6.0))
-        .border_1()
-        .border_color(colors.border)
         .child(
             div()
                 .text_size(u(12.5))
@@ -1318,7 +1307,14 @@ fn not_installed(name: &str, install: Option<String>, colors: &Colors) -> AnyEle
                 h_flex()
                     .gap(u(6.0))
                     .child(mono_block(install.clone(), colors))
-                    .child(copy_button("agent-install-cmd", install)),
+                    .child(
+                        IconButton::new("agent-install-cmd", IconName::Copy)
+                            .icon_size(12.0)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(install.clone()));
+                                NotificationCenter::push(cx, Notification::info("Copied."));
+                            }),
+                    ),
             )
         })
         .child(
@@ -1345,7 +1341,7 @@ fn sign_in(
     v_flex()
         .gap(u(6.0))
         .p(u(10.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(colors.yellow)
         .child(
@@ -1395,7 +1391,7 @@ fn failed(thread: ThreadId, agent: &str, message: &str, colors: &Colors) -> AnyE
     v_flex()
         .gap(u(6.0))
         .p(u(10.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(colors.red)
         .child(notice(message, true, colors))
@@ -1428,7 +1424,7 @@ fn plan(thread: &Thread, colors: &Colors) -> AnyElement {
     v_flex()
         .gap(u(3.0))
         .p(u(8.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .bg(colors.elevated)
         .child(
             h_flex()
@@ -1536,13 +1532,7 @@ fn pending_card(thread: ThreadId, pending: u64, kind: &PendingKind, colors: &Col
             }
         }
     };
-    let card = v_flex()
-        .gap(u(8.0))
-        .p(u(10.0))
-        .rounded(u(6.0))
-        .border_1()
-        .border_color(colors.yellow)
-        .bg(colors.elevated);
+    let card = attention_card(colors);
     let header = |icon: IconName, title: String| {
         h_flex()
             .gap(u(6.0))
@@ -1680,7 +1670,7 @@ fn pending_card(thread: ThreadId, pending: u64, kind: &PendingKind, colors: &Col
                     ),
             )
             .into_any_element(),
-        // Forms render through `form_card`, which keeps their inputs.
+        // Forms render through `form_request`, which keeps their inputs.
         PendingKind::Form { .. } => card.into_any_element(),
         PendingKind::Change { proposal } => {
             let production = proposal.production;
@@ -2080,8 +2070,16 @@ impl AgentPanel {
     }
 }
 
+/// A request that waits for the user (a permission, a change, a form): the shared padded card,
+/// outlined in yellow and raised.
+fn attention_card(colors: &Colors) -> gpui::Div {
+    padded_card(colors)
+        .border_color(colors.yellow)
+        .bg(colors.elevated)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn form_card(
+fn form_request(
     thread: ThreadId,
     pending: u64,
     message: &str,
@@ -2111,9 +2109,7 @@ fn form_card(
                 let on = state.bools.get(&field.key).copied().unwrap_or(false);
                 let key = field.key.clone();
                 let weak = weak.clone();
-                div()
-                    .id(("agent-form-bool", pending as usize * 64 + fi))
-                    .cursor_pointer()
+                Toggle::new(("agent-form-bool", pending as usize * 64 + fi), on)
                     .on_click(move |_, _, cx| {
                         let key = key.clone();
                         weak.update(cx, |this, cx| {
@@ -2125,7 +2121,6 @@ fn form_card(
                         })
                         .ok();
                     })
-                    .child(Chip::new(if on { "Yes" } else { "No" }).selected(on))
                     .into_any_element()
             }
             FieldKind::Choice { options, .. } | FieldKind::Multi { options, .. } => {
@@ -2139,30 +2134,30 @@ fn form_card(
                         let key = field.key.clone();
                         let value = value.clone();
                         let weak = weak.clone();
-                        div()
-                            .id(("agent-form-opt", (pending as usize * 64 + fi) * 64 + oi))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                let (key, value) = (key.clone(), value.clone());
-                                weak.update(cx, |this, cx| {
-                                    if let Some(state) = this.forms.get_mut(&pending) {
-                                        let chosen = state.selected.entry(key).or_default();
-                                        if multi {
-                                            if let Some(i) = chosen.iter().position(|v| *v == value)
-                                            {
-                                                chosen.remove(i);
-                                            } else {
-                                                chosen.push(value);
-                                            }
+                        FilterChip::new(
+                            ("agent-form-opt", (pending as usize * 64 + fi) * 64 + oi),
+                            title.clone(),
+                        )
+                        .selected(on)
+                        .on_click(move |_, _, cx| {
+                            let (key, value) = (key.clone(), value.clone());
+                            weak.update(cx, |this, cx| {
+                                if let Some(state) = this.forms.get_mut(&pending) {
+                                    let chosen = state.selected.entry(key).or_default();
+                                    if multi {
+                                        if let Some(i) = chosen.iter().position(|v| *v == value) {
+                                            chosen.remove(i);
                                         } else {
-                                            *chosen = vec![value];
+                                            chosen.push(value);
                                         }
+                                    } else {
+                                        *chosen = vec![value];
                                     }
-                                    cx.notify();
-                                })
-                                .ok();
+                                }
+                                cx.notify();
                             })
-                            .child(Chip::new(title.clone()).selected(on))
+                            .ok();
+                        })
                     }))
                     .into_any_element()
             }
@@ -2188,13 +2183,7 @@ fn form_card(
             service.update(cx, |s, cx| s.answer(thread, pending, Answer::Deny, cx));
         }
     };
-    v_flex()
-        .gap(u(8.0))
-        .p(u(10.0))
-        .rounded(u(6.0))
-        .border_1()
-        .border_color(colors.yellow)
-        .bg(colors.elevated)
+    attention_card(colors)
         .child(
             h_flex()
                 .gap(u(6.0))
@@ -2419,7 +2408,7 @@ fn mention_candidates(cluster: &ClusterId, cx: &App) -> Vec<Mention> {
 fn mention_list(items: &[Mention], weak: &WeakEntity<AgentPanel>, colors: &Colors) -> AnyElement {
     v_flex()
         .py(u(4.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(colors.border)
         .bg(colors.elevated)
@@ -3018,9 +3007,11 @@ fn session_settings(thread: &Thread, colors: &Colors) -> Option<AnyElement> {
             ConfigValue::Select { .. } => config_dropdown(id, i, option, colors),
             ConfigValue::Bool(on) => {
                 let (config, on) = (option.id.clone(), *on);
-                div()
-                    .id(("agent-config-bool", i))
-                    .cursor_pointer()
+                Button::new(("agent-config-bool", i))
+                    .ghost()
+                    .small()
+                    .label(option.name.clone())
+                    .selected(on)
                     .on_click(move |_, _, cx| {
                         if let Some(service) = AgentService::global(cx) {
                             let config = config.clone();
@@ -3029,7 +3020,6 @@ fn session_settings(thread: &Thread, colors: &Colors) -> Option<AnyElement> {
                             });
                         }
                     })
-                    .child(Chip::new(option.name.clone()).selected(on))
                     .into_any_element()
             }
         });
@@ -3049,10 +3039,10 @@ fn session_settings(thread: &Thread, colors: &Colors) -> Option<AnyElement> {
             .unwrap_or_else(|| "Mode".into());
         let modes = thread.modes.clone();
         controls.push(
-            dropdown_button(
+            kubyl_ui::dropdown_button(
                 ("agent-legacy-mode", 0usize),
-                IconName::SlidersVertical,
                 label,
+                Some(IconName::SlidersVertical),
                 colors,
             )
             .dropdown_menu(move |menu, _, _| {
@@ -3082,23 +3072,6 @@ fn session_settings(thread: &Thread, colors: &Colors) -> Option<AnyElement> {
     })
 }
 
-fn dropdown_button(
-    id: impl Into<gpui::ElementId>,
-    icon: IconName,
-    label: String,
-    colors: &Colors,
-) -> MenuButton {
-    MenuButton::new(id).ghost().compact().child(
-        h_flex()
-            .gap(u(4.0))
-            .text_size(u(12.0))
-            .text_color(colors.text_muted)
-            .child(Icon::new(icon).size(12.0))
-            .child(label)
-            .child(Icon::new(IconName::ChevronDown).size(10.0)),
-    )
-}
-
 /// One select setting as a dropdown, its choices grouped as the agent groups them.
 fn config_dropdown(
     thread: ThreadId,
@@ -3117,10 +3090,10 @@ fn config_dropdown(
     };
     let (config, current, choices) = (option.id.clone(), current.clone(), choices.clone());
     let title = option.name.clone();
-    let button = dropdown_button(
+    let button = kubyl_ui::dropdown_button(
         ("agent-config", index),
-        icon,
         option.current_label(),
+        Some(icon),
         colors,
     )
     .dropdown_menu(move |menu, _, _| {
@@ -3213,7 +3186,7 @@ fn changes_toggle(thread: Option<ThreadId>, cx: &App) -> Option<AnyElement> {
             .gap(u(4.0))
             .px(u(6.0))
             .h(u(22.0))
-            .rounded(u(4.0))
+            .rounded(u(6.0))
             .border_1()
             .border_color(if on {
                 colors.yellow

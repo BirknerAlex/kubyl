@@ -10,7 +10,6 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
@@ -21,7 +20,10 @@ use kubyl_helm_core::decode::Driver;
 use kubyl_helm_core::preview;
 use kubyl_helm_core::repo::{self, ChartDetails, ChartRef};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Icon, IconName, ProdBadge, Segment, Segmented, dropdown_button, fonts,
+    h_flex, u, v_flex,
+};
 
 use super::preview::{PreviewKind, PreviewPane};
 use super::{
@@ -678,28 +680,12 @@ impl InstallDialog {
             })
             .collect();
         let weak = cx.entity().downgrade();
-        MenuButton::new("install-version")
-            .outline()
-            .w_full()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(u(8.0))
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .child(label),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(u(11.5))
-                            .text_color(colors.text_dim)
-                            .child(app),
-                    )
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let label = if app.is_empty() {
+            label
+        } else {
+            format!("{label} · {app}")
+        };
+        dropdown_button("install-version", label, None, &colors)
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.max_h(px(320.0)).scrollable(true);
                 for (version, label) in &items {
@@ -732,10 +718,8 @@ impl InstallDialog {
         let unknown = !namespaces.listed;
         let names = namespaces.names;
         let weak = cx.entity().downgrade();
-        let menu = MenuButton::new("install-namespace-pick")
-            .ghost()
-            .compact()
-            .child(Icon::new(IconName::ChevronDown).size(11.0))
+        let menu = dropdown_button("install-namespace-pick", "Pick", None, &colors)
+            .flex_none()
             .dropdown_menu(move |mut menu, _, _| {
                 menu = menu.max_h(px(320.0)).scrollable(true);
                 for ns in &names {
@@ -883,22 +867,11 @@ impl InstallDialog {
                     .gap(u(6.0))
                     .child(widgets::dialog_title("Values", &colors))
                     .child(div().w(u(8.0)))
-                    .child(widgets::toggle_chip(
-                        "install-values-defaults",
-                        "Chart defaults",
-                        self.mode == ValuesMode::Defaults,
-                        cx.listener(|this, _, window, cx| {
+                    .child(Segmented::new().child(Segment::new("install-values-defaults", "Chart defaults").selected(self.mode == ValuesMode::Defaults).on_click(cx.listener(|this, _, window, cx| {
                             this.set_mode(ValuesMode::Defaults, window, cx)
-                        }),
-                    ))
-                    .child(widgets::toggle_chip(
-                        "install-values-overrides",
-                        "Override only",
-                        self.mode == ValuesMode::Overrides,
-                        cx.listener(|this, _, window, cx| {
+                        }))).child(Segment::new("install-values-overrides", "Override only").selected(self.mode == ValuesMode::Overrides).on_click(cx.listener(|this, _, window, cx| {
                             this.set_mode(ValuesMode::Overrides, window, cx)
-                        }),
-                    ))
+                        }))))
                     .child(div().flex_1())
                     .child(state),
             )

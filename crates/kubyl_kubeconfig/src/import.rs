@@ -13,7 +13,6 @@ use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     SharedString, Task, Window, div, prelude::*,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::InputState;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestSpec};
@@ -23,7 +22,7 @@ use kube::api::{ObjectMeta, PostParams};
 use kube::{Api, Client};
 use kubyl_core::{ClusterId, spawn_kube};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, IconName, dropdown_button, fonts, u, v_flex};
 use serde_json::{Map, json};
 
 use crate::dialogs;
@@ -535,16 +534,8 @@ impl Render for SaView {
             .unwrap_or_else(|| "choose a cluster".into());
         let cluster_picker = {
             let weak = weak.clone();
-            MenuButton::new("sa-cluster")
-                .outline()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.5))
-                        .child(current)
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button("sa-cluster", current, None, &colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for (id, name) in &contexts {
@@ -580,7 +571,6 @@ impl Render for SaView {
                     (false, "Long-lived token Secret".into(), Some(IconName::Key)),
                 ],
                 matches!(kind, TokenKind::Request(_)),
-                &colors,
                 move |request, _, cx| {
                     let request = *request;
                     weak.update(cx, |this, cx| {
@@ -604,15 +594,8 @@ impl Render for SaView {
                     .map(|(_, l)| *l)
                     .unwrap_or("custom");
                 Some(
-                    MenuButton::new("sa-duration")
-                        .outline()
-                        .child(
-                            h_flex()
-                                .gap(u(6.0))
-                                .text_size(u(12.5))
-                                .child(format!("valid for {label}"))
-                                .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                        )
+                    dropdown_button("sa-duration", format!("Valid for {label}"), None, &colors)
+                        .flex_none()
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             for (seconds, label) in DURATIONS {
@@ -636,15 +619,8 @@ impl Render for SaView {
         let grant = self.grant;
         let grant_picker = {
             let weak = weak.clone();
-            MenuButton::new("sa-grant")
-                .outline()
-                .child(
-                    h_flex()
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .child(grant.label())
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            dropdown_button("sa-grant", grant.label(), None, &colors)
+                .flex_none()
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for g in Grant::ALL {
@@ -1047,7 +1023,6 @@ impl Render for CloudView {
                     .map(|c| (*c, SharedString::from(c.label()), Some(IconName::Cloud)))
                     .collect(),
                 cloud,
-                &colors,
                 move |c, _, cx| {
                     let c = *c;
                     weak.update(cx, |this, cx| {

@@ -11,7 +11,6 @@ use gpui::{
     IntoElement, KeyBinding, Render, SharedString, Subscription, Task, Window, actions, div,
     prelude::*,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use jiff::Timestamp;
@@ -28,8 +27,9 @@ use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::store::find_resource;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey, StoreStatus};
 use kubyl_ui::{
-    ActiveColors, Chip, Colors, DataTable, DataTableEvent, Icon, IconName, KeyHints,
-    SelectionScope, StatusPill, TableDelegate, fonts, h_flex, sizes, u, v_flex,
+    ActiveColors, Chip, Colors, DataTable, DataTableEvent, Icon, IconName, KeyHints, KvList,
+    LiveIndicator, Section, SelectionScope, StatusPill, TableDelegate, card, filter_field, fonts,
+    h_flex, kv_text, u, v_flex, view_bar, vsep,
 };
 
 actions!(
@@ -551,25 +551,10 @@ impl AppsView {
         namespaces.sort();
         namespaces.dedup();
         let current = self.namespace.clone();
-        let label = match &current {
-            Some(ns) => format!("Namespace: {ns}"),
-            None => "All namespaces".to_string(),
-        };
-        let namespace_menu = MenuButton::new("apps-namespace")
-            .ghost()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .text_size(u(12.0))
-                    .text_color(if current.is_some() {
-                        colors.chip_selected_text
-                    } else {
-                        colors.text_muted
-                    })
-                    .child(label)
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let label = current
+            .clone()
+            .unwrap_or_else(|| "All namespaces".to_string());
+        let namespace_menu = kubyl_ui::dropdown_button("apps-namespace", label, None, &colors)
             .dropdown_menu({
                 let weak = weak.clone();
                 move |menu, _, _| {
@@ -608,66 +593,43 @@ impl AppsView {
             });
         let export = {
             let weak = weak.clone();
-            MenuButton::new("apps-menu")
-                .ghost()
-                .compact()
-                .child(Icon::new(IconName::SlidersVertical).size(13.0))
-                .dropdown_menu(move |menu, _, _| {
+            kubyl_ui::dropdown_button("apps-menu", "Export", None, &colors).dropdown_menu(
+                move |menu, _, _| {
                     let weak = weak.clone();
                     menu.item(PopupMenuItem::new("Export CSV…").on_click(move |_, _, cx| {
                         weak.update(cx, |this, cx| this.export_csv(cx)).ok();
                     }))
-                })
+                },
+            )
         };
         let focused = self
             .filter_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let filter = div()
-            .flex_none()
-            .w(u(180.0))
-            .h(u(sizes::CONTROL))
-            .px(u(8.0))
-            .flex()
-            .items_center()
-            .gap(u(7.0))
-            .rounded(u(5.0))
-            .bg(colors.input_background)
-            .border_1()
-            .border_color(if focused {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .text_size(u(12.0))
-            .child(Icon::new(IconName::Funnel).size(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.filter_input).appearance(false)),
-            );
-        let (live, live_color) = if self.sources.is_empty() {
-            ("…", colors.text_dim)
+        let filter = filter_field(focused, &colors).max_w(u(320.0)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&self.filter_input).appearance(false)),
+        );
+        let live = if self.sources.is_empty() {
+            LiveIndicator::new(false).label("Connecting…")
         } else if self.problems(cx).is_empty() {
-            ("live", colors.green)
+            LiveIndicator::new(true)
         } else {
-            ("partial", colors.yellow)
+            LiveIndicator::new(true).detail("partial")
         };
-        h_flex()
-            .flex_none()
-            .h(u(sizes::TOOLBAR))
-            .px(u(12.0))
-            .gap(u(8.0))
+        view_bar()
             .border_b_1()
             .border_color(colors.border_variant)
             .child(crumb)
+            .child(vsep(&colors))
+            .child(filter)
             .child(div().flex_1())
             .child(namespace_menu)
-            .child(filter)
             .child(export)
-            .child(Chip::new(live).dot(live_color).text_color(live_color))
+            .child(live)
     }
 
     fn render_details(
@@ -678,44 +640,19 @@ impl AppsView {
         let colors = cx.colors().clone();
         let now = Timestamp::now();
         let kv = |key: &'static str, value: String| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(96.0))
-                        .text_color(colors.text_dim)
-                        .child(key),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(if value.is_empty() {
+            kv_text(
+                SharedString::from(format!("apps-kv-{key}")),
+                if value.is_empty() {
                     "—".to_string()
                 } else {
                     value
-                }))
-        };
-        let section = |title: String| {
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase())
+                },
+            )
         };
         let sources: Vec<Member> = app.log_sources().cloned().collect();
         let logs_button = (!sources.is_empty()).then(|| {
             let weak = cx.entity().downgrade();
-            MenuButton::new("apps-logs")
-                .compact()
-                .child(
-                    h_flex()
-                        .gap(u(5.0))
-                        .text_size(u(12.0))
-                        .child(Icon::new(IconName::List).size(12.0))
-                        .child("Logs")
-                        .when(sources.len() > 1, |this| {
-                            this.child(Icon::new(IconName::ChevronDown).size(10.0))
-                        }),
-                )
+            kubyl_ui::dropdown_button("apps-logs", "Logs", Some(IconName::List), &colors)
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for member in &sources {
@@ -823,25 +760,26 @@ impl AppsView {
                 v_flex()
                     .px(u(14.0))
                     .py(u(12.0))
-                    .gap(u(6.0))
-                    .text_size(u(12.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(section("Application".into()))
-                    .child(kv("Managed by", app.manager.label()))
-                    .child(kv("Version", app.version.clone()))
-                    .child(kv("Name", names))
-                    .child(kv("Part of", app.part_of.clone().unwrap_or_default()))
-                    .child(kv("Age", table::age(app, now)))
-                    .child(kv("Selector", app.selector())),
-            )
-            .child(
-                v_flex()
-                    .px(u(14.0))
-                    .py(u(12.0))
-                    .gap(u(6.0))
-                    .child(section(format!("Objects · {}", app.members.len())))
-                    .child(members),
+                    .gap(u(14.0))
+                    .child(
+                        Section::new("apps-application", "Application").child(
+                            KvList::new()
+                                .row("Managed by", kv("Managed by", app.manager.label()))
+                                .row("Version", kv("Version", app.version.clone()))
+                                .row("Name", kv("Name", names))
+                                .row(
+                                    "Part of",
+                                    kv("Part of", app.part_of.clone().unwrap_or_default()),
+                                )
+                                .row("Age", kv("Age", table::age(app, now)))
+                                .row("Selector", kv("Selector", app.selector())),
+                        ),
+                    )
+                    .child(
+                        Section::new("apps-objects", "Objects")
+                            .count(app.members.len())
+                            .child(card(&colors).px(u(11.0)).py(u(6.0)).child(members)),
+                    ),
             )
     }
 

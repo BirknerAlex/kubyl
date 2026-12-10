@@ -19,8 +19,8 @@ use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, FocusHandle, Focusable, FontWeight,
     Global, IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use kubyl_core::Tone;
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
     ActiveContext, ClusterId, Gvr, ResourceRef, TabView, ViewKind, ViewRegistry, ViewRequest,
@@ -29,7 +29,10 @@ use kubyl_core::{
 use kubyl_kube::ConnectionManager;
 use kubyl_metrics::prometheus::PromError;
 use kubyl_settings::Settings;
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, ProdBadge, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, Pill, ProdBadge, UnderlineTab, dropdown_button,
+    fonts, h_flex, sizes, u, underline_tabs, v_flex,
+};
 
 use crate::actions::{
     AcceptSuggestion, DismissSuggestions, NextSuggestion, PreviousSuggestion, RunQuery,
@@ -474,34 +477,15 @@ impl PrometheusView {
             .when(production, |this| this.child(ProdBadge))
             .children(selector)
             .when_some(version, |this, version| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .px(u(7.0))
-                        .h(u(22.0))
-                        .flex()
-                        .items_center()
-                        .rounded(u(4.0))
-                        .bg(colors.chip_background)
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.0))
-                        .text_color(colors.text_muted)
-                        .child(format!("v{}", version.trim_start_matches('v'))),
-                )
+                this.child(Pill::neutral(format!("v{}", version.trim_start_matches('v'))).mono())
             })
             .child(div().flex_1())
             .when_some(ui, |this, (namespace, service, port, path)| {
                 this.child(
-                    h_flex()
-                        .id("open-prometheus-ui")
-                        .flex_none()
-                        .gap(u(6.0))
-                        .text_size(u(12.5))
-                        .text_color(colors.text_muted)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(colors.text))
-                        .child(Icon::new(IconName::Globe).size(13.0))
-                        .child("Open web UI")
+                    Button::new("open-prometheus-ui")
+                        .ghost()
+                        .icon(IconName::Globe)
+                        .label("Open web UI")
                         .on_click(move |_, window, cx| {
                             let target = ResourceRef::object(
                                 cluster.clone(),
@@ -582,41 +566,34 @@ impl PrometheusView {
             })
             .collect();
         let current_id = current.id.clone();
-        MenuButton::new("prometheus-instance")
-            .outline()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(6.0))
-                    .text_size(u(12.0))
-                    .child(
-                        Icon::new(if current.is_readable() {
-                            IconName::Server
-                        } else {
-                            IconName::Lock
-                        })
-                        .size(12.0),
-                    )
-                    .child(div().max_w(u(320.0)).truncate().child(text))
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for (id, label) in &list {
-                    let weak = weak.clone();
-                    let pick = id.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(*id == current_id)
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                let pick = pick.clone();
-                                weak.update(cx, |this, cx| this.select_instance(pick, cx))
-                                    .ok();
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        dropdown_button(
+            "prometheus-instance",
+            text,
+            Some(if current.is_readable() {
+                IconName::Server
+            } else {
+                IconName::Lock
+            }),
+            colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |mut menu, _, _| {
+            for (id, label) in &list {
+                let weak = weak.clone();
+                let pick = id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(*id == current_id)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let pick = pick.clone();
+                            weak.update(cx, |this, cx| this.select_instance(pick, cx))
+                                .ok();
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -639,48 +616,15 @@ impl PrometheusView {
                    label: &'static str,
                    count: Option<(usize, bool)>,
                    cx: &mut Context<Self>| {
-            let active = self.tab == tab;
-            h_flex()
-                .id(id)
-                .h_full()
-                .px(u(10.0))
-                .gap(u(7.0))
-                .cursor_pointer()
-                .text_size(u(13.0))
-                .text_color(if active {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .border_b_2()
-                .border_color(if active {
-                    colors.accent
-                } else {
-                    gpui::transparent_black()
-                })
-                .child(Icon::new(icon).size(13.0))
-                .child(label)
+            UnderlineTab::new(id, label)
+                .icon(icon)
+                .selected(self.tab == tab)
                 .when_some(count, |this, (count, bad)| {
-                    this.child(
-                        div()
-                            .px(u(6.0))
-                            .rounded(u(4.0))
-                            .bg(colors.chip_background)
-                            .font_family(fonts::MONO)
-                            .text_size(u(11.0))
-                            .text_color(if bad { colors.red } else { colors.text_muted })
-                            .child(count.to_string()),
-                    )
+                    this.count(count, if bad { Tone::Bad } else { Tone::Neutral })
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
         };
-        h_flex()
-            .flex_none()
-            .h(u(34.0))
-            .px(u(8.0))
-            .gap(u(4.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
+        underline_tabs(&colors)
             .child(tab(
                 "prometheus-tab-overview",
                 Tab::Overview,
@@ -774,19 +718,17 @@ impl PrometheusView {
                     .child(text),
             )
             .when(look_again, |this| {
-                this.child(widgets::button(
-                    "prometheus-look-again",
-                    Some(IconName::Search),
-                    "Look again",
-                    false,
-                    &colors,
-                    move |_, _, cx| {
-                        if let Some(service) = PrometheusService::global(cx) {
-                            let cluster = cluster.clone();
-                            service.update(cx, |s, cx| s.redetect(&cluster, cx));
-                        }
-                    },
-                ))
+                this.child(
+                    Button::new("prometheus-look-again")
+                        .icon(IconName::Search)
+                        .label("Look again")
+                        .on_click(move |_, _, cx| {
+                            if let Some(service) = PrometheusService::global(cx) {
+                                let cluster = cluster.clone();
+                                service.update(cx, |s, cx| s.redetect(&cluster, cx));
+                            }
+                        }),
+                )
             })
             .into_any_element()
     }

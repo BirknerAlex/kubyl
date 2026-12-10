@@ -38,7 +38,7 @@ impl Render for DragPreview {
             .px(u(8.0))
             .py(u(3.0))
             .gap(u(6.0))
-            .rounded(u(4.0))
+            .rounded(u(kubyl_ui::sizes::RADIUS))
             .bg(colors.elevated)
             .border_1()
             .border_color(colors.accent)
@@ -151,23 +151,18 @@ fn activate_favorite(favorite: &Favorite, cx: &mut App) -> Option<kubyl_core::Cl
         );
         return None;
     };
-    let manager = ConnectionManager::global(cx);
-    if manager.read(cx).active() != Some(&cluster) {
-        manager.update(cx, |m, cx| m.activate(&cluster, cx));
-    } else {
-        manager.update(cx, |m, cx| m.ensure_connected(&cluster, cx));
-    }
-    // A view that isn't scoped to a namespace leaves the title bar's alone; one that shows all
-    // of them switches it to "all namespaces" (a list adopts the title bar's namespace).
+    // Shown like an activated tab: other tabs keep their namespace. A view that isn't scoped to
+    // a namespace leaves the title bar's alone; one that shows all of them switches it to "all
+    // namespaces" (a new list adopts the title bar's namespace).
     if favorite.namespace.is_some() || favorite.all_namespaces {
-        let active = ActiveContext::global(cx).clone();
-        ActiveContext::set(
-            cx,
-            ActiveContext {
-                namespace: favorite.namespace.clone().map(Into::into),
-                ..active
-            },
-        );
+        kubyl_kube::ui::show_scope(&cluster, favorite.namespace.clone(), cx);
+    } else {
+        let manager = ConnectionManager::global(cx);
+        if manager.read(cx).active() != Some(&cluster) {
+            manager.update(cx, |m, cx| m.activate(&cluster, cx));
+        } else {
+            manager.update(cx, |m, cx| m.ensure_connected(&cluster, cx));
+        }
     }
     Some(cluster)
 }
@@ -213,10 +208,7 @@ impl Render for FavoritesSection {
                     .py(u(4.0))
                     .text_size(u(12.0))
                     .text_color(colors.text_faint)
-                    .child(
-                        "Star a namespace in the namespace switcher, or use the star in the \
-                         tab bar to pin the current view here.",
-                    ),
+                    .child("Star a view to pin it here."),
             );
         }
         for (index, favorite) in items.iter().enumerate() {

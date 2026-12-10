@@ -16,11 +16,11 @@ pub struct PlaceholderView {
 
 impl PlaceholderView {
     pub fn for_request(request: ViewRequest, cx: &mut Context<Self>) -> Self {
-        let (title, icon, phase) = describe(&request.kind);
+        let (title, icon) = describe(&request.kind);
         Self {
             title: title.into(),
             icon,
-            message: format!("{title} arrives with {phase}.").into(),
+            message: format!("{title} isn't available in this build.").into(),
             request: Some(request),
             focus: cx.focus_handle(),
         }
@@ -50,37 +50,21 @@ impl PlaceholderView {
     }
 }
 
-fn describe(kind: &ViewKind) -> (&str, IconName, &'static str) {
+fn describe(kind: &ViewKind) -> (&str, IconName) {
     match kind {
-        ViewKind::Welcome => ("Welcome", IconName::Info, "phase 00"),
-        ViewKind::Table => (
-            "Resources",
-            IconName::List,
-            "the resource explorer (phase 02)",
-        ),
-        ViewKind::Details => (
-            "Details",
-            IconName::Info,
-            "the resource explorer (phase 02)",
-        ),
-        ViewKind::Yaml => ("YAML", IconName::Code, "the YAML editor (phase 04)"),
-        ViewKind::Logs => ("Logs", IconName::Terminal, "logs and exec (phase 05)"),
-        ViewKind::Terminal => ("Terminal", IconName::Terminal, "logs and exec (phase 05)"),
-        ViewKind::Files => ("Files", IconName::Folder, "the file browser (phase 06)"),
-        ViewKind::Overview => (
-            "Overview",
-            IconName::Gauge,
-            "metrics and overview (phase 07)",
-        ),
-        ViewKind::Events => ("Events", IconName::Bell, "metrics and overview (phase 07)"),
-        ViewKind::Operators => ("Operators", IconName::Blocks, "operators (phase 12)"),
-        ViewKind::Updates => (
-            "Cluster Updates",
-            IconName::ArrowUp,
-            "cluster updates (phase 13)",
-        ),
-        ViewKind::Settings => ("Settings", IconName::Settings, "a settings editor"),
-        ViewKind::Custom(name) => (name.as_str(), IconName::File, "a later phase"),
+        ViewKind::Welcome => ("Welcome", IconName::Info),
+        ViewKind::Table => ("Resources", IconName::List),
+        ViewKind::Details => ("Details", IconName::Info),
+        ViewKind::Yaml => ("YAML", IconName::Code),
+        ViewKind::Logs => ("Logs", IconName::Terminal),
+        ViewKind::Terminal => ("Terminal", IconName::Terminal),
+        ViewKind::Files => ("Files", IconName::Folder),
+        ViewKind::Overview => ("Overview", IconName::Gauge),
+        ViewKind::Events => ("Events", IconName::Bell),
+        ViewKind::Operators => ("Operators", IconName::Blocks),
+        ViewKind::Updates => ("Cluster Updates", IconName::ArrowUp),
+        ViewKind::Settings => ("Settings", IconName::Settings),
+        ViewKind::Custom(name) => (name.as_str(), IconName::File),
     }
 }
 

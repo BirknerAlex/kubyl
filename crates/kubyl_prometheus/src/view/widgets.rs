@@ -1,33 +1,20 @@
 //! Small pieces shared by the tabs.
 
-use gpui::{
-    AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla, IntoElement, SharedString,
-    Window, div, prelude::*,
-};
-use gpui_component::input::{Input, InputState};
+use gpui::{AnyElement, App, ElementId, IntoElement, SharedString, div, prelude::*};
 use jiff::Timestamp;
-use kubyl_core::{ColumnDef, ColumnWidth};
-use kubyl_ui::{Colors, Icon, IconName, StatusDot, fonts, h_flex, sizes, u, v_flex};
+use kubyl_core::{ColumnDef, ColumnWidth, Tone};
+use kubyl_ui::{Chip, Colors, StatusPill, fonts, h_flex, sizes, u, v_flex};
 
 use crate::model::Health;
 
-pub fn health_color(health: Health, colors: &Colors) -> Hsla {
-    match health {
-        Health::Up => colors.green,
-        Health::Down => colors.red,
-        Health::Unknown => colors.text_dim,
-    }
-}
-
-/// `● up`, `● down`.
-pub fn health_label(health: Health, colors: &Colors) -> AnyElement {
-    let color = health_color(health, colors);
-    h_flex()
-        .gap(u(6.0))
-        .text_color(color)
-        .child(StatusDot::new(color))
-        .child(health.label())
-        .into_any_element()
+/// `● up`, `● down`: a [`StatusPill`] for cells and key/value rows.
+pub fn health_label(health: Health) -> AnyElement {
+    let tone = match health {
+        Health::Up => Tone::Good,
+        Health::Down => Tone::Bad,
+        Health::Unknown => Tone::Muted,
+    };
+    StatusPill::new(health.label(), tone).into_any_element()
 }
 
 /// `14s`, `19m`, `2h 14m`, `3d 1h`.
@@ -156,14 +143,15 @@ pub fn header(columns: &[ColumnDef], colors: &Colors) -> impl IntoElement {
         .bg(colors.subheader_background)
         .border_b_1()
         .border_color(colors.border_variant)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
         .whitespace_nowrap()
         .overflow_hidden()
         .children(
             columns
                 .iter()
-                .map(|def| column_cell(def).child(def.title.to_uppercase())),
+                .map(|def| column_cell(def).child(def.title.clone())),
         )
 }
 
@@ -204,82 +192,18 @@ pub fn row(
         })
 }
 
-/// A panel section: `TITLE` and its content.
-pub fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Div {
-    let title: SharedString = title.into();
-    v_flex()
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
+/// Wrapping `name=value` [`Chip`]s.
+pub fn chips<'a>(labels: impl IntoIterator<Item = (&'a String, &'a String)>) -> gpui::Div {
+    h_flex().flex_wrap().gap(u(4.0)).children(
+        labels
+            .into_iter()
+            .map(|(k, v)| Chip::new(format!("{k}={v}")).mono()),
+    )
 }
 
-/// Key/value rows.
-pub fn kv(rows: Vec<(&'static str, AnyElement)>, colors: &Colors) -> impl IntoElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().map(|(key, value)| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(116.0))
-                        .text_color(colors.text_dim)
-                        .child(key),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(value))
-        }))
-}
-
-/// A muted `name=value` chip.
-pub fn label_chip(name: &str, value: &str, colors: &Colors) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(u(6.0))
-        .py(u(1.0))
-        .rounded(u(4.0))
-        .bg(colors.chip_background)
-        .font_family(fonts::MONO)
-        .text_size(u(11.0))
-        .text_color(colors.text_muted)
-        .max_w_full()
-        .truncate()
-        .child(format!("{name}={value}"))
-}
-
-/// Wrapping label chips.
-pub fn chips<'a>(
-    labels: impl IntoIterator<Item = (&'a String, &'a String)>,
-    colors: &Colors,
-) -> gpui::Div {
-    h_flex()
-        .flex_wrap()
-        .gap(u(4.0))
-        .children(labels.into_iter().map(|(k, v)| label_chip(k, v, colors)))
-}
-
-pub fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(u(24.0))
-        .text_color(colors.text_dim)
-        .text_size(u(12.5))
-        .child(message.into())
-        .into_any_element()
+/// The scrolling column of sections in a details panel.
+pub fn sections() -> gpui::Div {
+    v_flex().p(u(12.0)).gap(u(14.0))
 }
 
 /// A monospace block (an expression, an error).
@@ -288,96 +212,12 @@ pub fn code(text: impl Into<SharedString>, colors: &Colors) -> gpui::Div {
         .w_full()
         .px(u(8.0))
         .py(u(6.0))
-        .rounded(u(5.0))
+        .rounded(u(6.0))
         .bg(colors.chip_background)
         .font_family(fonts::MONO)
         .text_size(u(11.5))
         .text_color(colors.text)
         .child(text.into())
-}
-
-/// A small bordered button.
-pub fn button(
-    id: impl Into<ElementId>,
-    icon: Option<IconName>,
-    label: impl Into<SharedString>,
-    primary: bool,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, fg, border) = if primary {
-        (colors.accent, colors.on_accent, colors.accent)
-    } else {
-        (colors.button_background, colors.text, colors.border)
-    };
-    let hover = colors.hover;
-    h_flex()
-        .id(id.into())
-        .flex_none()
-        .h(u(sizes::CONTROL))
-        .px(u(10.0))
-        .gap(u(6.0))
-        .rounded(u(5.0))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_color(fg)
-        .text_size(u(12.0))
-        .cursor_pointer()
-        .when(!primary, |this| this.hover(move |s| s.bg(hover)))
-        .when_some(icon, |this, icon| {
-            this.child(Icon::new(icon).size(12.0).color(fg))
-        })
-        .child(label.into())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-}
-
-/// A filter box around an input.
-pub fn filter_box(
-    input: &Entity<InputState>,
-    width: f32,
-    focused: bool,
-    colors: &Colors,
-) -> gpui::Div {
-    div()
-        .flex_none()
-        .w(u(width))
-        .h(u(sizes::CONTROL))
-        .px(u(8.0))
-        .flex()
-        .items_center()
-        .gap(u(7.0))
-        .rounded(u(5.0))
-        .bg(colors.input_background)
-        .border_1()
-        .border_color(if focused {
-            colors.accent
-        } else {
-            colors.border
-        })
-        .child(Icon::new(IconName::Funnel).size(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(input).appearance(false).text_size(u(12.0))),
-        )
-}
-
-/// A toolbar row above a tab's list.
-pub fn toolbar(colors: &Colors) -> gpui::Div {
-    h_flex()
-        .flex_none()
-        .h(u(40.0))
-        .px(u(12.0))
-        .gap(u(10.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .text_size(u(12.0))
-        .text_color(colors.text_muted)
 }
 
 /// Copies text and says so.

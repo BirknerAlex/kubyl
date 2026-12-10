@@ -13,11 +13,14 @@ use kubyl_resources::format::{human_duration, seconds_since, str_at, timestamp};
 use kubyl_resources::object_key;
 use kubyl_resources::route::{self, Route, ServicePortMatch};
 use kubyl_ui::{
-    Chip, Colors, Icon, IconButton, IconName, Selectable, StatusPill, fonts, h_flex, u, v_flex,
+    Colors, Icon, IconButton, IconName, KvList, Pill, Selectable, fonts, h_flex, u, v_flex,
 };
 use serde_json::Value;
 
-use super::{DetailsContent, PortRow, SECRET_MASK, Target, chips, link, row_button, section};
+use super::{
+    DetailsContent, KV_LABEL, PortRow, SECRET_MASK, Target, bare_section, chips, link, row_button,
+    section,
+};
 
 /// The `revealed` entry of the inline key.
 pub(super) const KEY_REVEAL: &str = "route:spec.tls.key";
@@ -25,10 +28,9 @@ pub(super) const KEY_REVEAL: &str = "route:spec.tls.key";
 /// Admitted / not admitted per router, then the TLS chip.
 pub(super) fn route_pills(route: &Route, mut pills: gpui::Div) -> gpui::Div {
     if route.routers.is_empty() {
-        pills = pills
-            .child(StatusPill::new("Not admitted yet", Tone::Warning).selectable_as("router-none"));
+        pills = pills.child(Pill::new("Not admitted yet", Tone::Warning));
     }
-    for (ix, router) in route.routers.iter().enumerate() {
+    for router in &route.routers {
         let (label, tone) = if router.is_admitted() {
             (format!("Admitted · {}", router.router), Tone::Good)
         } else if router.is_rejected() {
@@ -36,31 +38,12 @@ pub(super) fn route_pills(route: &Route, mut pills: gpui::Div) -> gpui::Div {
         } else {
             (format!("Pending · {}", router.router), Tone::Warning)
         };
-        pills = pills.child(StatusPill::new(label, tone).selectable_as(("router", ix as u64)));
+        pills = pills.child(Pill::new(label, tone));
     }
-    pills.child(
-        Chip::new(match &route.tls {
-            Some(tls) => tls.label(),
-            None => "no TLS".to_string(),
-        })
-        .selectable_as("tls"),
-    )
-}
-
-/// A label and a value element, aligned like the details' key/value rows.
-fn kv_row(label: &'static str, value: impl IntoElement, colors: &Colors) -> impl IntoElement {
-    h_flex()
-        .gap(u(8.0))
-        .min_h(u(20.0))
-        .text_size(u(12.0))
-        .child(
-            div()
-                .flex_none()
-                .w(u(104.0))
-                .text_color(colors.text_dim)
-                .child(Selectable::new(ElementId::Name(label.into()), label)),
-        )
-        .child(div().flex_1().min_w_0().child(value))
+    pills.child(Pill::neutral(match &route.tls {
+        Some(tls) => tls.label(),
+        None => "no TLS".to_string(),
+    }))
 }
 
 /// The id of selectable text: the call site, plus the row index for calls in a loop.
@@ -322,20 +305,19 @@ impl DetailsContent {
                 .text_color(colors.text)
                 .child(Selectable::new(id, value))
         }
-        let mut body = v_flex().gap(u(5.0)).child(kv_row(
+        let mut body = KvList::new().label_width(KV_LABEL).row(
             if hosts.len() > 1 { "Hosts" } else { "Host" },
             if hosts.is_empty() {
                 text("none yet", colors.text_dim).into_any_element()
             } else {
                 mono(hosts.join(", "), colors).into_any_element()
             },
-            colors,
-        ));
+        );
         if let Some(path) = &route.path {
-            body = body.child(kv_row("Path", mono(path.clone(), colors), colors));
+            body = body.row("Path", mono(path.clone(), colors));
         }
         let url = route::url(route);
-        body = body.child(kv_row(
+        body = body.row(
             "URL",
             match (&url, route.is_wildcard()) {
                 (Some(url), _) => {
@@ -365,7 +347,6 @@ impl DetailsContent {
                                 "route-open-browser",
                                 IconName::ExternalLink,
                                 "Open in browser",
-                                colors,
                             )
                             .on_click(move |_, _, cx| cx.open_url(&open))
                         })
@@ -376,9 +357,8 @@ impl DetailsContent {
                 }
                 (None, false) => text("No host yet", colors.text_dim).into_any_element(),
             },
-            colors,
-        ));
-        body = body.child(kv_row(
+        );
+        body = body.row(
             "TLS",
             text(
                 route
@@ -387,13 +367,11 @@ impl DetailsContent {
                     .map_or_else(|| "none".to_string(), |t| t.describe()),
                 colors.text,
             ),
-            colors,
-        ));
-        body = body.child(kv_row(
+        );
+        body = body.row(
             "Wildcard policy",
             text(route.wildcard_policy.clone(), colors.text),
-            colors,
-        ));
+        );
         // `http → Service port 80 → 8080`, against the primary backend.
         let primary = route
             .services()
@@ -418,8 +396,8 @@ impl DetailsContent {
             (None, None) => text("all ports", colors.text),
             (Some(_), None) => text(target, colors.text),
         };
-        body = body.child(kv_row("Target port", port, colors));
-        section("Route", colors).child(body)
+        body = body.row("Target port", port);
+        bare_section("Route").child(body)
     }
 
     /// Termination, insecure policy and which certificates are set; the key masked until
@@ -439,14 +417,10 @@ impl DetailsContent {
                 text(unset, colors.text_dim)
             }
         };
-        let mut body = v_flex()
-            .gap(u(5.0))
-            .child(kv_row(
-                "Termination",
-                text(tls.termination.clone(), colors.text),
-                colors,
-            ))
-            .child(kv_row(
+        let mut body = KvList::new()
+            .label_width(KV_LABEL)
+            .row("Termination", text(tls.termination.clone(), colors.text))
+            .row(
                 "Insecure traffic",
                 text(
                     tls.insecure_policy
@@ -454,37 +428,29 @@ impl DetailsContent {
                         .unwrap_or_else(|| "not set".into()),
                     colors.text,
                 ),
-                colors,
-            ));
+            );
         if tls.termination != "passthrough" {
-            body = body.child(kv_row(
+            body = body.row(
                 "Certificate",
                 present(tls.certificate, "the router's default"),
-                colors,
-            ));
+            );
         }
         let key = route::inline_key(object).map(String::from);
-        body = body.child(kv_row(
+        body = body.row(
             "Key",
             match key {
                 Some(key) => self.key_row(key, target, colors, cx).into_any_element(),
                 None => text("not set", colors.text_dim).into_any_element(),
             },
-            colors,
-        ));
-        body = body.child(kv_row(
-            "CA certificate",
-            present(tls.ca_certificate, "not set"),
-            colors,
-        ));
+        );
+        body = body.row("CA certificate", present(tls.ca_certificate, "not set"));
         if tls.termination == "reencrypt" {
-            body = body.child(kv_row(
+            body = body.row(
                 "Destination CA",
                 present(tls.destination_ca_certificate, "the service CA"),
-                colors,
-            ));
+            );
         }
-        section("TLS", colors).child(body).into_any_element()
+        bare_section("TLS").child(body).into_any_element()
     }
 
     /// The inline key: masked with reveal and copy, or the revealed PEM.
@@ -542,7 +508,7 @@ impl DetailsContent {
                 .child(
                     div()
                         .p(u(6.0))
-                        .rounded(u(4.0))
+                        .rounded(u(6.0))
                         .border_1()
                         .border_color(colors.border_variant)
                         .bg(colors.subheader_background)
@@ -652,7 +618,6 @@ impl DetailsContent {
                     Ok(matched) => self.forward_rows(
                         reference,
                         vec![port_row(&matched)],
-                        None,
                         &format!("route-{ix}-"),
                         colors,
                         cx,

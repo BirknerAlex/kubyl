@@ -5,11 +5,11 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, FontWeight, Hsla, IntoElement, PathBuilder,
     SharedString, Window, canvas, div, point, prelude::*, px,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ClusterId, Notification, NotificationCenter, ResourceRef, ViewKind, ViewRequest};
 use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{KvList, Pill, ProgressBar, Section, card, kv_link, kv_mono, sizes};
 
 use crate::check::{Check, CheckStatus, Counts, Fix};
 use crate::model::{
@@ -18,8 +18,7 @@ use crate::model::{
 use crate::service::Updates;
 use crate::view::UpdatesView;
 use crate::view::widgets::{
-    self, ago, bar, card, card_header, cell, date, kv, kv_mono, link, mono, row_button,
-    status_icon, table_header, table_row, took,
+    self, ago, cell, date, mono, status_icon, table_header, table_row, took,
 };
 
 /// Height of one target row of the update path.
@@ -51,7 +50,7 @@ pub fn banner(
         .gap(u(10.0))
         .px(u(14.0))
         .py(u(10.0))
-        .rounded(u(8.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(color.opacity(0.5))
         .bg(color.opacity(0.06))
@@ -88,11 +87,12 @@ pub fn banner(
         )
         .when_some(command, |this, command| {
             this.child(
-                row_button(
-                    gpui::ElementId::NamedChild(std::sync::Arc::new(id.clone()), "copy".into()),
-                    "Copy command",
-                    colors,
-                )
+                Button::new(gpui::ElementId::NamedChild(
+                    std::sync::Arc::new(id.clone()),
+                    "copy".into(),
+                ))
+                .label("Copy command")
+                .small()
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
                     NotificationCenter::push(cx, Notification::info("Copied the command."));
@@ -101,11 +101,12 @@ pub fn banner(
         })
         .when_some(url, |this, url| {
             this.child(
-                row_button(
-                    gpui::ElementId::NamedChild(std::sync::Arc::new(id.clone()), "docs".into()),
-                    "Docs",
-                    colors,
-                )
+                Button::new(gpui::ElementId::NamedChild(
+                    std::sync::Arc::new(id.clone()),
+                    "docs".into(),
+                ))
+                .label("Docs")
+                .small()
                 .on_click(move |_, window, cx| widgets::open_url(&url, window, cx)),
             )
         })
@@ -168,11 +169,7 @@ pub fn progress(status: &Status, progress: &Progress, colors: &Colors) -> AnyEle
                                 .text_color(colors.text_dim),
                         ),
                 )
-                .child(widgets::wide_bar(
-                    percent.unwrap_or(0.0),
-                    colors.accent,
-                    colors,
-                ))
+                .child(ProgressBar::new(percent.unwrap_or(0.0)).color(colors.accent))
                 .when(!progress.message.is_empty(), |this| {
                     this.child(
                         h_flex()
@@ -371,19 +368,7 @@ pub fn version_card(
             let weak = cx.entity().downgrade();
             let channels = current.channels.clone();
             let active = current.channel.clone();
-            MenuButton::new("updates-channel")
-                .outline()
-                .compact()
-                .w_full()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(u(6.0))
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .child(div().flex_1().child(label))
-                        .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                )
+            kubyl_ui::dropdown_button("updates-channel", label, None, &colors)
                 .dropdown_menu(move |mut menu, _, _| {
                     for channel in &channels {
                         let weak = weak.clone();
@@ -427,11 +412,13 @@ pub fn version_card(
         );
     }
     let _ = view;
-    card(&colors)
+    div()
+        .flex_none()
         .w(u(260.0))
-        .px(u(16.0))
-        .py(u(14.0))
-        .child(body)
+        .child(
+            Section::new("updates-version", "Version")
+                .child(card(&colors).px(u(16.0)).py(u(14.0)).child(body)),
+        )
         .into_any_element()
 }
 
@@ -539,20 +526,23 @@ pub fn path_card(
                 .into_any_element(),
         );
     }
-    let mut card = card(&colors).flex_1().min_w_0().child(card_header(
-        "Update path",
-        None,
-        if status.targets.is_empty() {
-            Vec::new()
-        } else {
-            header_end
-        },
-        &colors,
-    ));
+    let section = |body: gpui::Div, end: Vec<AnyElement>| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                Section::new("updates-path", "Update path")
+                    .trailing(h_flex().gap(u(8.0)).children(end))
+                    .child(body),
+            )
+            .into_any_element()
+    };
+    let mut card = card(&colors).pt(u(10.0));
     if status.targets.is_empty() {
-        return card
-            .child(empty_path(view, status, target, &colors, cx))
-            .into_any_element();
+        return section(
+            card.child(empty_path(view, status, target, &colors, cx)),
+            Vec::new(),
+        );
     }
     let rows: Vec<AnyElement> = status
         .targets
@@ -610,7 +600,7 @@ pub fn path_card(
     if let Some(selected) = selected {
         card = card.child(target_details(&selected, &colors, cx));
     }
-    card.pb(u(12.0)).into_any_element()
+    section(card.pb(u(12.0)), header_end)
 }
 
 /// No targets: why, and (read-only providers) the version the checks run against.
@@ -663,36 +653,30 @@ fn empty_path(
                 .text_size(u(12.5))
                 .child(div().text_color(colors.text_dim).child("Check against"))
                 .child(
-                    MenuButton::new("updates-check-target")
-                        .outline()
-                        .compact()
-                        .child(
-                            h_flex()
-                                .gap(u(6.0))
-                                .font_family(fonts::MONO)
-                                .text_size(u(12.0))
-                                .child(format!("v{label}"))
-                                .child(Icon::new(IconName::ChevronDown).size(11.0)),
-                        )
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for option in &options {
-                                let weak = weak.clone();
-                                let value = option.clone();
-                                menu =
-                                    menu.item(PopupMenuItem::new(format!("v{option}")).on_click(
-                                        move |_, _, cx| {
-                                            let value = value.clone();
-                                            weak.update(cx, |view, cx| {
-                                                view.check_target = Some(value);
-                                                view.rerun_preflight(cx);
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                        },
-                                    ));
-                            }
-                            menu
-                        }),
+                    kubyl_ui::dropdown_button(
+                        "updates-check-target",
+                        format!("v{label}"),
+                        None,
+                        colors,
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for option in &options {
+                            let weak = weak.clone();
+                            let value = option.clone();
+                            menu = menu.item(PopupMenuItem::new(format!("v{option}")).on_click(
+                                move |_, _, cx| {
+                                    let value = value.clone();
+                                    weak.update(cx, |view, cx| {
+                                        view.check_target = Some(value);
+                                        view.rerun_preflight(cx);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                },
+                            ));
+                        }
+                        menu
+                    }),
                 ),
         );
     }
@@ -726,7 +710,7 @@ fn target_row(
         .h(u(ROW))
         .gap(u(8.0))
         .px(u(6.0))
-        .rounded(u(5.0))
+        .rounded(u(6.0))
         .cursor_pointer()
         .when(selected, |this| this.bg(selection))
         .hover(|s| s.bg(colors.hover))
@@ -753,14 +737,9 @@ fn target_row(
                 }),
         )
         .child(
-            div()
-                .flex_none()
-                .px(u(6.0))
-                .rounded(u(4.0))
-                .text_size(u(11.0))
-                .text_color(color)
-                .bg(color.opacity(0.12))
-                .child(target.kind.label()),
+            Pill::new(target.kind.label(), kubyl_core::Tone::Neutral)
+                .color(color)
+                .no_dot(),
         )
         .child(
             div()
@@ -798,34 +777,34 @@ fn target_details(target: &Target, colors: &Colors, cx: &mut Context<UpdatesView
                     if target.minor { " · minor update" } else { "" }
                 ))),
         );
-    if let Some(url) = &target.url {
-        let url = url.clone();
-        col = col.child(kv(
-            "Release notes",
-            link("target-url", url.clone(), colors)
-                .text_size(u(12.0))
-                .on_click(move |_, window, cx| widgets::open_url(&url, window, cx)),
-            104.0,
-            colors,
-        ));
-    }
-    if !target.channels.is_empty() {
-        col = col.child(kv(
-            "Channels",
-            kv_mono(target.channels.join(" · ")),
-            104.0,
-            colors,
-        ));
-    }
-    if let Some(image) = &target.image {
-        let short = match image.split_once("@sha256:") {
+    let image = target
+        .image
+        .as_ref()
+        .map(|image| match image.split_once("@sha256:") {
             Some((repo, digest)) => {
                 let repo = repo.rsplit('/').next().unwrap_or(repo);
                 format!("{repo}@sha256:{}…", &digest[..digest.len().min(10)])
             }
             None => image.clone(),
-        };
-        col = col.child(kv("Image", kv_mono(short), 104.0, colors));
+        });
+    let facts = KvList::new()
+        .label_width(104.0)
+        .row_opt(
+            "Release notes",
+            target.url.clone().map(|url| {
+                kv_link("target-url", url.clone(), colors, move |_, window, cx| {
+                    widgets::open_url(&url, window, cx)
+                })
+            }),
+        )
+        .row_opt(
+            "Channels",
+            (!target.channels.is_empty())
+                .then(|| kv_mono("target-channels", target.channels.join(" · "))),
+        )
+        .row_opt("Image", image.map(|short| kv_mono("target-image", short)));
+    if !facts.is_empty() {
+        col = col.child(facts);
     }
     for reason in &target.blocked {
         col = col.child(
@@ -864,10 +843,12 @@ fn target_details(target: &Target, colors: &Colors, cx: &mut Context<UpdatesView
                         .child(risk.message.clone()),
                 )
                 .when_some(url, |this, url| {
-                    this.child(
-                        link(("risk-link", ix), "Learn more", colors)
-                            .on_click(move |_, window, cx| widgets::open_url(&url, window, cx)),
-                    )
+                    this.child(kv_link(
+                        ("risk-link", ix),
+                        "Learn more",
+                        colors,
+                        move |_, window, cx| widgets::open_url(&url, window, cx),
+                    ))
                 }),
         );
     }
@@ -955,15 +936,12 @@ pub fn run_fix(cluster: &ClusterId, fix: &Fix, window: &mut Window, cx: &mut App
     }
 }
 
-fn fix_button(
-    id: impl Into<gpui::ElementId>,
-    cluster: &ClusterId,
-    fix: &Fix,
-    colors: &Colors,
-) -> AnyElement {
+fn fix_button(id: impl Into<gpui::ElementId>, cluster: &ClusterId, fix: &Fix) -> AnyElement {
     let cluster = cluster.clone();
     let fix = fix.clone();
-    row_button(id, fix.label().to_string(), colors)
+    Button::new(id)
+        .label(fix.label().to_string())
+        .small()
         .on_click(move |_, window, cx| run_fix(&cluster, &fix, window, cx))
         .into_any_element()
 }
@@ -1031,7 +1009,7 @@ fn check_row(
                         ),
                 )
                 .when_some(check.fix.as_ref(), |this, fix| {
-                    this.child(fix_button(("check-fix", ix), &view.cluster, fix, colors))
+                    this.child(fix_button(("check-fix", ix), &view.cluster, fix))
                 }),
         );
     if expanded {
@@ -1071,7 +1049,6 @@ fn check_row(
                             ),
                             &view.cluster,
                             fix,
-                            colors,
                         ))
                     }),
             );
@@ -1166,12 +1143,16 @@ pub fn preflight_card(
                                 .child(format!("{} passed: {}", titles.len(), titles.join(", "))),
                         )
                         .child(
-                            link("show-passed", "Show all", &colors)
-                                .text_size(u(12.0))
-                                .on_click(cx.listener(|view, _, _, cx| {
+                            kv_link(
+                                "show-passed",
+                                "Show all",
+                                &colors,
+                                cx.listener(|view, _, _, cx| {
                                     view.show_passed = true;
                                     cx.notify();
-                                })),
+                                }),
+                            )
+                            .text_size(u(12.0)),
                         ),
                 );
             }
@@ -1188,9 +1169,10 @@ pub fn preflight_card(
             );
         }
     }
-    card(&colors)
-        .child(card_header(label, summary, end, &colors))
-        .child(body)
+    Section::new("updates-preflight", label)
+        .when_some(summary, |this, note| this.count(note))
+        .trailing(h_flex().gap(u(8.0)).children(end))
+        .child(card(&colors).child(body))
         .into_any_element()
 }
 
@@ -1254,7 +1236,7 @@ pub fn components_card(
     let mut end = Vec::new();
     if total > 10 {
         end.push(
-            link(
+            kv_link(
                 "components-all",
                 if view.show_all_components {
                     "Show fewer".to_string()
@@ -1262,23 +1244,19 @@ pub fn components_card(
                     format!("Show all {total}")
                 },
                 &colors,
+                cx.listener(|view, _, _, cx| {
+                    view.show_all_components = !view.show_all_components;
+                    cx.notify();
+                }),
             )
             .text_size(u(12.0))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.show_all_components = !view.show_all_components;
-                cx.notify();
-            }))
             .into_any_element(),
         );
     }
-    card(&colors)
-        .child(card_header(
-            title,
-            Some("progressing first".into()),
-            end,
-            &colors,
-        ))
-        .child(table)
+    Section::new("updates-components", title)
+        .count("progressing first")
+        .trailing(h_flex().gap(u(8.0)).children(end))
+        .child(card(&colors).child(table))
         .into_any_element()
 }
 
@@ -1381,16 +1359,15 @@ pub fn pools_card(
             (Some(updated), Some(nodes)) if nodes > 0 => h_flex()
                 .gap(u(8.0))
                 .child(mono(format!("{updated} / {nodes}")))
-                .child(bar(
-                    updated as f32 * 100.0 / nodes as f32,
-                    70.0,
-                    if updated == nodes {
-                        colors.green
-                    } else {
-                        colors.accent
-                    },
-                    &colors,
-                ))
+                .child(
+                    ProgressBar::new(updated as f32 * 100.0 / nodes as f32)
+                        .width(px(70.0))
+                        .color(if updated == nodes {
+                            colors.green
+                        } else {
+                            colors.accent
+                        }),
+                )
                 .into_any_element(),
             (_, Some(nodes)) => mono(match nodes {
                 1 => "1 node".to_string(),
@@ -1414,7 +1391,9 @@ pub fn pools_card(
                 _ => target.map(str::to_string),
             };
             let name = pool.name.clone();
-            row_button(("pool-update", ix), "Update…", &colors)
+            Button::new(("pool-update", ix))
+                .label("Update…")
+                .small()
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if capi {
                         // Cluster API has no update graph: ask for the version.
@@ -1518,7 +1497,7 @@ pub fn pools_card(
             .unwrap_or_else(|| status.current.version.clone());
         let cluster = view.cluster.clone();
         end.push(
-            row_button("new-plans", "New plans…", &colors)
+            Button::new("new-plans").label("New plans…").small()
                 .on_click(move |_, window, cx| {
                     let list = ResourceRef::list(
                         cluster.clone(),
@@ -1536,9 +1515,10 @@ pub fn pools_card(
                 .into_any_element(),
         );
     }
-    card(&colors)
-        .child(card_header(title, Some(note.into()), end, &colors))
-        .child(table)
+    Section::new("updates-pools", title)
+        .count(note)
+        .trailing(h_flex().gap(u(8.0)).children(end))
+        .child(card(&colors).child(table))
         .into_any_element()
 }
 
@@ -1583,7 +1563,9 @@ pub fn addons_card(
             (Some(recommended), true) if addon.compatible == Some(false) => {
                 let name = addon.name.clone();
                 let recommended = recommended.clone();
-                row_button(("addon-update", ix), "Update add-on…", &colors)
+                Button::new(("addon-update", ix))
+                    .label("Update add-on…")
+                    .small()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.confirm(Scope::AddOn(name.clone()), recommended.clone(), window, cx)
                     }))
@@ -1600,9 +1582,8 @@ pub fn addons_card(
         );
     }
     let _ = view;
-    card(&colors)
-        .child(card_header("Add-ons", None, Vec::new(), &colors))
-        .child(table)
+    Section::new("updates-addons", "Add-ons")
+        .child(card(&colors).child(table))
         .into_any_element()
 }
 
@@ -1660,9 +1641,8 @@ pub fn history_card(status: &Status, colors: &Colors) -> AnyElement {
                 )),
         );
     }
-    card(colors)
-        .child(card_header("Update history", None, Vec::new(), colors))
-        .child(table)
+    Section::new("updates-history", "Update history")
+        .child(card(colors).child(table))
         .into_any_element()
 }
 
@@ -1680,19 +1660,15 @@ pub fn docs_card(status: &Status, colors: &Colors) -> AnyElement {
                         .size(12.0)
                         .color(colors.accent),
                 )
-                .child(
-                    link(("doc", ix), SharedString::from(label.clone()), colors)
-                        .on_click(move |_, window, cx| widgets::open_url(&url, window, cx)),
-                ),
+                .child(kv_link(
+                    ("doc", ix),
+                    SharedString::from(label.clone()),
+                    colors,
+                    move |_, window, cx| widgets::open_url(&url, window, cx),
+                )),
         );
     }
-    card(colors)
-        .child(card_header(
-            "How to update this cluster",
-            None,
-            Vec::new(),
-            colors,
-        ))
-        .child(col)
+    Section::new("updates-docs", "How to update this cluster")
+        .child(card(colors).child(col))
         .into_any_element()
 }

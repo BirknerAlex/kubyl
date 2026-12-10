@@ -245,7 +245,7 @@ pub(crate) fn local_shell_confirmation(name: &str, caps: &ClusterCaps) -> Option
     }
     let mut spec = ConfirmSpec::new(
         format!("Open a local shell for {name}?"),
-        "Open Local Shell",
+        "Open local shell",
     );
     let flags = match (caps.production, caps.read_only) {
         (true, true) => "production and read-only",
@@ -350,7 +350,7 @@ pub(crate) fn confirm_node_shell(
         return;
     }
     // Opening a shell changes nothing on the node by itself: no typed name, even on PROD.
-    let mut spec = ConfirmSpec::new(format!("Open a shell on node {node}?"), "Start Node Shell");
+    let mut spec = ConfirmSpec::new(format!("Open a shell on node {node}?"), "Start node shell");
     spec.note = Some(
         format!(
             "Creates a privileged pod in {namespace} (host PID, network and IPC) on {node}, with \

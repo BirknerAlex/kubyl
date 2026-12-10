@@ -14,14 +14,13 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
     FontWeight, Hsla, IntoElement, Render, SharedString, Subscription, Task, Window, div,
-    prelude::*,
+    linear_color_stop, linear_gradient, prelude::*, relative,
 };
-use gpui_component::button::{Button as MenuButton, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_charts::data::top_n;
 use kubyl_charts::{
     ChartData, ChartKind, ColorRegistry, LineChart, Meter, Series, Sparkline, TimeRange,
-    TimeRangePicker, other_color, series_color,
+    other_color, series_color,
 };
 use kubyl_core::actions::{OpenSettings, OpenView};
 use kubyl_core::{
@@ -32,14 +31,16 @@ use kubyl_kube::ConnectionManager;
 use kubyl_kube::cluster_info::Distribution;
 use kubyl_metrics::panels::Unit;
 use kubyl_metrics::{MetricsService, RangeKey, RangeState, Source};
+use kubyl_overview_core::attention::{self, Attention, NextStep, Problem};
 use kubyl_resources::columns::{node_status, pod_status};
 use kubyl_resources::format::{format_bytes, format_cpu, int_at, parse_quantity, str_at};
 use kubyl_resources::metrics::{Usage, pod_resource};
 use kubyl_resources::{ResourceSelection, ResourceStores, Selected, StoreHandle, StoreKey};
 use kubyl_settings::{Settings, State};
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, Icon, IconName, ProdBadge, ProgressBar, StatusPill, fonts,
-    h_flex, sizes, u, v_flex,
+    ActiveColors, Button, Colors, EmptyState, Icon, IconName, Pill, ProdBadge, ProgressBar,
+    Section, Segment, Segmented, StatusDot, StatusPill, dropdown_button, fonts, h_flex, sizes,
+    tone_color, u, v_flex,
 };
 use serde_json::Value;
 
@@ -57,6 +58,13 @@ struct ChartSpec {
     /// Left out unless the Prometheus has this metric (node-exporter, CFS stats…).
     needs: &'static str,
 }
+
+/// The height of a section header row (title and trailing buttons or note).
+const SECTION_HEADER: f32 = 24.0;
+/// The width of an attention row's action (Open / Logs / Why?).
+const ROW_ACTION_WIDTH: f32 = 56.0;
+/// A node name's length in the Nodes card before it is cut in the middle.
+const NODE_NAME_CHARS: usize = 32;
 
 const CLUSTER_CHARTS: &[ChartSpec] = &[
     ChartSpec {
@@ -164,11 +172,31 @@ struct Totals {
     pods_allocatable: f64,
     pods: usize,
     running: usize,
-    failing: usize,
+    /// Pods with a red status (CrashLoopBackOff, ImagePullBackOff…). Filled from the attention
+    /// list, like `pending`, so the banner and the Pods card agree.
+    crashing: usize,
+    /// Pods pending past the start-up grace period.
+    pending: usize,
+    /// Pods that ran to completion (not counted in `pods`).
+    completed: usize,
+    /// Cordoned nodes.
+    cordoned: usize,
     cpu_requests: f64,
     cpu_limits: f64,
     memory_requests: f64,
     memory_limits: f64,
+}
+
+/// The health-line chip for pods: green only when every active pod runs, red while any is in
+/// a red state, amber otherwise (Pending, ContainerCreating, Unknown…).
+fn pods_check(totals: &Totals) -> Tone {
+    if totals.crashing > 0 {
+        Tone::Bad
+    } else if totals.running < totals.pods {
+        Tone::Warning
+    } else {
+        Tone::Good
+    }
 }
 
 fn active(pod: &Value) -> bool {
@@ -180,7 +208,9 @@ fn totals(nodes: Option<&StoreHandle>, pods: &StoreHandle, cx: &App) -> Totals {
     if let Some(nodes) = nodes {
         for node in nodes.read(cx).objects().values() {
             t.nodes += 1;
-            t.ready += node_status(node).starts_with("Ready") as usize;
+            let status = node_status(node);
+            t.ready += status.starts_with("Ready") as usize;
+            t.cordoned += status.ends_with("SchedulingDisabled") as usize;
             let allocatable = |key: &str| {
                 parse_quantity(str_at(node, &format!("/status/allocatable/{key}"))).unwrap_or(0.0)
             };
@@ -191,11 +221,15 @@ fn totals(nodes: Option<&StoreHandle>, pods: &StoreHandle, cx: &App) -> Totals {
     }
     for pod in pods.read(cx).objects().values() {
         if !active(pod) {
+            t.completed += (str_at(pod, "/status/phase") == "Succeeded") as usize;
             continue;
         }
         t.pods += 1;
-        t.running += (str_at(pod, "/status/phase") == "Running") as usize;
-        t.failing += pod_status(pod).is_degraded() as usize;
+        // The Pods list's Running chip: phase Running and not failing (a crash-looping pod
+        // is phase Running but counts as Failing there), so both show the same number.
+        let phase = str_at(pod, "/status/phase");
+        t.running +=
+            (phase == "Running" && !kubyl_resources::columns::is_failing("", "Pod", pod)) as usize;
         let sum = |kind: &str, resource: &str| pod_resource(pod, kind, resource).unwrap_or(0.0);
         t.cpu_requests += sum("requests", "cpu");
         t.cpu_limits += sum("limits", "cpu");
@@ -568,10 +602,12 @@ impl OverviewView {
 
     // ----- Rendering -----
 
-    fn header(&self, source: &Source, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The slim view bar (the window toolbar already shows the title): what the cluster is, the
+    /// scope switch, the metrics source and the time range.
+    fn view_bar(&self, source: &Source, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let manager = ConnectionManager::try_global(cx);
-        let (name, production, meta) = match &manager {
+        let (production, meta) = match &manager {
             Some(manager) => {
                 let manager = manager.read(cx);
                 let info = manager.cluster(&self.cluster).and_then(|c| c.info.as_ref());
@@ -596,22 +632,17 @@ impl OverviewView {
                             meta.push(format!("{} namespaces", namespaces.names.len()));
                         }
                     }
-                    Some(_) => {
+                    Some(ns) => {
                         meta.insert(
                             0,
-                            format!("namespace in {}", manager.display_name(&self.cluster)),
+                            format!("{ns} in {}", manager.display_name(&self.cluster)),
                         );
                     }
                 }
-                (
-                    manager.display_name(&self.cluster).to_string(),
-                    manager.caps(&self.cluster).production,
-                    meta.join(" · "),
-                )
+                (manager.caps(&self.cluster).production, meta.join(" · "))
             }
-            None => (self.cluster.to_string(), false, String::new()),
+            None => (false, String::new()),
         };
-        let title = self.namespace.clone().unwrap_or(name);
         let active_namespace = ActiveContext::global(cx)
             .cluster
             .as_ref()
@@ -623,29 +654,27 @@ impl OverviewView {
             (None, None) => None,
         };
         h_flex()
-            .gap(u(10.0))
-            .child(
-                div()
-                    .text_size(u(18.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
+            .flex_none()
+            .h(u(sizes::CONTROL))
+            .gap(u(8.0))
             .when(production && self.namespace.is_none(), |this| {
                 this.child(ProdBadge)
             })
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child(meta),
             )
             .when_some(scope_switch, |this, (label, namespace)| {
                 this.child(
-                    div()
-                        .id("overview-scope")
-                        .cursor_pointer()
-                        .child(Chip::new(label).icon(IconName::ArrowRight))
+                    Button::new("overview-scope")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ArrowRight)
+                        .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_namespace(namespace.clone(), cx)
                         })),
@@ -655,50 +684,38 @@ impl OverviewView {
             .child(
                 div()
                     .min_w_0()
-                    .flex_shrink_1()
+                    .flex_shrink(1.0)
                     .child(self.source_chip(source, &colors)),
             )
-            .child(
-                TimeRangePicker::new("overview-range", self.range)
-                    .disabled(!source.has_history())
-                    .on_change({
-                        let weak = cx.weak_entity();
-                        move |range, _, cx| {
-                            weak.update(cx, |this, cx| this.set_range(range, cx)).ok();
-                        }
-                    }),
-            )
+            .child(self.range_segment(source.has_history(), cx))
     }
 
-    /// `Prometheus · monitoring/prometheus-k8s`; truncates first when the header is narrow.
+    /// The time range as a segmented control; dimmed and inert without metrics history.
+    fn range_segment(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        Segmented::new().children(TimeRange::ALL.into_iter().map(|range| {
+            Segment::new(
+                SharedString::from(format!("overview-range-{}", range.label())),
+                range.label(),
+            )
+            // Without history the control is inert, but the active range still reads as chosen.
+            .selected(range == self.range)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
+        }))
+    }
+
+    /// `Prometheus · monitoring/prometheus-k8s` as a `.chip`; truncates first when the bar is
+    /// narrow.
     fn source_chip(&self, source: &Source, colors: &Colors) -> impl IntoElement {
-        let (label, color): (String, Hsla) = match source {
-            Source::Prometheus { target } => {
-                (format!("Prometheus · {}", target.label()), colors.green)
-            }
-            Source::MetricsServer { .. } => ("metrics-server".into(), colors.text_muted),
-            Source::None { .. } => ("No metrics".into(), colors.text_dim),
-            Source::Detecting | Source::Unknown => ("Looking for metrics…".into(), colors.text_dim),
+        let label = match source {
+            Source::Prometheus { target } => format!("Prometheus · {}", target.label()),
+            Source::MetricsServer { .. } => "metrics-server".into(),
+            Source::None { .. } => "No metrics".into(),
+            Source::Detecting | Source::Unknown => "Looking for metrics…".into(),
         };
         let cluster = self.cluster.clone();
-        MenuButton::new("overview-source")
-            .ghost()
-            .compact()
-            .p_0()
+        dropdown_button("overview-source", label, Some(IconName::Activity), colors)
             .min_w_0()
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .h(u(20.0))
-                    .px(u(7.0))
-                    .gap(u(5.0))
-                    .rounded(u(4.0))
-                    .bg(colors.chip_background)
-                    .text_size(u(11.5))
-                    .text_color(color)
-                    .child(Icon::new(IconName::Activity).size(11.0).color(color))
-                    .child(div().min_w_0().truncate().child(label)),
-            )
             .dropdown_menu(move |menu, _, _| {
                 let cluster = cluster.clone();
                 menu.item(PopupMenuItem::new("Look for Prometheus again").on_click(
@@ -714,6 +731,127 @@ impl OverviewView {
                     }),
                 )
             })
+    }
+
+    /// The health line (`.health`): one sentence on what is going on, green checks for what is
+    /// fine.
+    fn health_line(&self, items: &[Attention], totals: &Totals, cx: &App) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let healthy = items.is_empty();
+        let (tint, fg, icon) = if healthy {
+            (colors.green_soft, colors.green, IconName::CircleCheck)
+        } else {
+            (colors.yellow_soft, colors.yellow, IconName::TriangleAlert)
+        };
+        // Separate facts, laid out with a gap: a wrap never leaves a dangling `·`.
+        let facts: Vec<String> = if healthy {
+            match &self.namespace {
+                None => vec![
+                    format!("{} of {} nodes ready", totals.ready, totals.nodes),
+                    format!("{} pods running", format_count(totals.running)),
+                ],
+                Some(_) => vec![format!("{} pods running", format_count(totals.running))],
+            }
+        } else {
+            attention::summary(items)
+                .split(" · ")
+                .map(str::to_string)
+                .collect()
+        };
+        let mut checks = Vec::new();
+        match &self.namespace {
+            None => checks.push((
+                format!("{}/{} Nodes", totals.ready, totals.nodes),
+                if totals.ready == totals.nodes {
+                    Tone::Good
+                } else {
+                    Tone::Bad
+                },
+            )),
+            Some(_) => {
+                let (healthy, total) = self.workload_counts(cx);
+                checks.push((
+                    format!("{healthy}/{total} Workloads"),
+                    if healthy == total {
+                        Tone::Good
+                    } else {
+                        Tone::Warning
+                    },
+                ));
+            }
+        }
+        checks.push((
+            format!("{}/{} Pods running", totals.running, totals.pods),
+            pods_check(totals),
+        ));
+        h_flex()
+            .flex_none()
+            .gap(u(12.0))
+            .px(u(14.0))
+            .py(u(12.0))
+            .rounded(u(sizes::RADIUS_PANEL))
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(linear_gradient(
+                90.0,
+                linear_color_stop(tint, 0.0),
+                linear_color_stop(tint.opacity(0.0), 0.7),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .size(u(30.0))
+                    .rounded(u(sizes::RADIUS))
+                    .bg(tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).size(15.0).color(fg)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(u(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(attention::headline(items.len())),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_x(u(10.0))
+                            .text_size(u(12.0))
+                            .text_color(colors.text_muted)
+                            .children(
+                                facts
+                                    .into_iter()
+                                    .map(|fact| div().flex_none().whitespace_nowrap().child(fact)),
+                            ),
+                    ),
+            )
+            // Good checks stay quiet; only what is off is coloured.
+            .children(checks.into_iter().map(|(label, tone)| match tone {
+                Tone::Good => Pill::neutral(label).icon(IconName::Check),
+                Tone::Bad => Pill::new(label, tone).icon(IconName::X),
+                _ => Pill::new(label, tone).icon(IconName::TriangleAlert),
+            }))
+    }
+
+    /// `(healthy, total)` workloads of the namespace variant.
+    fn workload_counts(&self, cx: &App) -> (usize, usize) {
+        self.workloads
+            .iter()
+            .flat_map(|(kind, store)| {
+                store
+                    .read(cx)
+                    .objects()
+                    .values()
+                    .map(|w| workload_health(kind, w).3 == Tone::Good)
+                    .collect::<Vec<_>>()
+            })
+            .fold((0, 0), |(h, t), ok| (h + ok as usize, t + 1))
     }
 
     fn kpis(
@@ -743,173 +881,306 @@ impl OverviewView {
                 .map(|p| format!("{p:.0}%"))
                 .unwrap_or_else(|| "—".into())
         };
-        // The big number: one decimal below 10% so a quiet cluster doesn't read "0%".
+        // The big number, without the `%` (that starts the unit): one decimal below 10% so a
+        // quiet cluster doesn't read "0".
         let big_pct = |value: f64, of: f64| match percent(value, of) {
-            Some(p) if p < 9.95 => format!("{p:.1}%"),
-            Some(p) => format!("{p:.0}%"),
+            Some(p) if p < 9.95 => format!("{p:.1}"),
+            Some(p) => format!("{p:.0}"),
             None => "—".into(),
         };
+        let over = |value: f64, of: f64| {
+            if percent(value, of).is_some_and(|p| p > 100.0) {
+                colors.yellow
+            } else {
+                colors.text_muted
+            }
+        };
         let namespace = self.namespace.is_some();
+        let muted = colors.text_muted;
 
         // CPU
-        let (cpu_big, cpu_sub) = match usage {
-            Some(u) if !namespace => (
-                big_pct(u.cpu, totals.cpu_allocatable),
-                format!("{} / {} cores", cores(u.cpu), cores(totals.cpu_allocatable)),
-            ),
-            Some(u) => (
-                cores(u.cpu),
-                format!("of {} req", cores(totals.cpu_requests)),
-            ),
-            None if !namespace => (
-                "—".into(),
-                format!("{} cores allocatable", cores(totals.cpu_allocatable)),
-            ),
-            None => (
-                "—".into(),
-                format!("{} requested", cores(totals.cpu_requests)),
-            ),
-        };
-        let cpu_right = if namespace {
-            format!("lim {}", cores(totals.cpu_limits))
+        let (cpu_big, cpu_unit, cpu_sub) = if namespace {
+            (
+                usage.map(|u| cores(u.cpu)).unwrap_or_else(|| "—".into()),
+                format!("cores of {} requested", cores(totals.cpu_requests)),
+                vec![(format!("Limits {}", cores(totals.cpu_limits)), muted)],
+            )
         } else {
-            format!(
-                "req {} · lim {}",
-                pct(totals.cpu_requests, totals.cpu_allocatable),
-                pct(totals.cpu_limits, totals.cpu_allocatable)
+            (
+                usage
+                    .map(|u| big_pct(u.cpu, totals.cpu_allocatable))
+                    .unwrap_or_else(|| "—".into()),
+                format!(
+                    "{}of {} cores",
+                    if usage.is_some() { "% " } else { "" },
+                    cores(totals.cpu_allocatable)
+                ),
+                vec![
+                    (
+                        format!(
+                            "Requests {}",
+                            pct(totals.cpu_requests, totals.cpu_allocatable)
+                        ),
+                        over(totals.cpu_requests, totals.cpu_allocatable),
+                    ),
+                    (
+                        format!("Limits {}", pct(totals.cpu_limits, totals.cpu_allocatable)),
+                        muted,
+                    ),
+                ],
             )
         };
         // Memory
-        let (memory_big, memory_sub) = match usage {
-            Some(u) if !namespace => (
-                big_pct(u.memory, totals.memory_allocatable),
+        let (memory_big, memory_unit, memory_sub) = if namespace {
+            (
+                usage
+                    .map(|u| format_bytes(u.memory))
+                    .unwrap_or_else(|| "—".into()),
+                format!("of {} requested", format_bytes(totals.memory_requests)),
+                vec![(
+                    format!("Limits {}", format_bytes(totals.memory_limits)),
+                    muted,
+                )],
+            )
+        } else {
+            (
+                usage
+                    .map(|u| big_pct(u.memory, totals.memory_allocatable))
+                    .unwrap_or_else(|| "—".into()),
                 format!(
-                    "{} / {}",
-                    format_bytes(u.memory),
+                    "{}of {}",
+                    if usage.is_some() { "% " } else { "" },
                     format_bytes(totals.memory_allocatable)
                 ),
-            ),
-            Some(u) => (
-                format_bytes(u.memory),
-                format!("of {} req", format_bytes(totals.memory_requests)),
-            ),
-            None if !namespace => (
-                "—".into(),
-                format!("{} allocatable", format_bytes(totals.memory_allocatable)),
-            ),
-            None => (
-                "—".into(),
-                format!("{} requested", format_bytes(totals.memory_requests)),
-            ),
-        };
-        let memory_right = if namespace {
-            format!("lim {}", format_bytes(totals.memory_limits))
-        } else {
-            format!(
-                "req {} · lim {}",
-                pct(totals.memory_requests, totals.memory_allocatable),
-                pct(totals.memory_limits, totals.memory_allocatable)
+                vec![
+                    (
+                        format!(
+                            "Requests {}",
+                            pct(totals.memory_requests, totals.memory_allocatable)
+                        ),
+                        over(totals.memory_requests, totals.memory_allocatable),
+                    ),
+                    (
+                        format!(
+                            "Limits {}",
+                            pct(totals.memory_limits, totals.memory_allocatable)
+                        ),
+                        muted,
+                    ),
+                ],
             )
         };
         // Pods
-        let pods_card = if namespace {
-            kpi(
-                "Pods",
-                if totals.failing > 0 {
-                    (format!("{} failing", totals.failing), colors.red)
-                } else {
-                    ("none failing".into(), colors.text_dim)
-                },
-                format_count(totals.pods),
-                format!("{} running", totals.running),
-                spark("pods_running", &|_| 0.0),
-                colors.cyan,
-                &colors,
-            )
-        } else {
-            kpi(
-                "Pods",
-                (
-                    pct(totals.pods as f64, totals.pods_allocatable),
-                    colors.text_dim,
-                ),
-                format_count(totals.pods),
+        let mut pods_sub = Vec::new();
+        if totals.crashing > 0 {
+            pods_sub.push((format!("{} failing", totals.crashing), colors.red));
+        }
+        if totals.pending > 0 {
+            pods_sub.push((format!("{} pending", totals.pending), colors.yellow));
+        }
+        if totals.completed > 0 {
+            pods_sub.push((format!("{} completed", totals.completed), muted));
+        }
+        if !namespace {
+            pods_sub.push((
                 format!(
-                    "of {} capacity",
-                    format_count(totals.pods_allocatable as usize)
+                    "{} of capacity",
+                    pct(totals.pods as f64, totals.pods_allocatable)
                 ),
-                spark("pods_running", &|_| 0.0),
-                colors.cyan,
-                &colors,
-            )
-        };
+                muted,
+            ));
+        } else if pods_sub.is_empty() {
+            pods_sub.push(("none failing".into(), muted));
+        }
+        let pods_card = kpi(
+            IconName::Box,
+            "Pods",
+            format_count(totals.running),
+            format!("/ {} running", format_count(totals.pods)),
+            pods_sub,
+            spark("pods_running", &|_| 0.0),
+            colors.text_muted,
+            &colors,
+        );
         // Nodes, or workloads in the namespace variant.
         let last = if namespace {
-            let (healthy, total) = self
-                .workloads
-                .iter()
-                .flat_map(|(kind, store)| {
-                    store
-                        .read(cx)
-                        .objects()
-                        .values()
-                        .map(|w| workload_health(kind, w).3 == Tone::Good)
-                        .collect::<Vec<_>>()
-                })
-                .fold((0, 0), |(h, t), ok| (h + ok as usize, t + 1));
+            let (healthy, total) = self.workload_counts(cx);
             let unhealthy = total - healthy;
             kpi(
+                IconName::Layers,
                 "Workloads",
-                if unhealthy > 0 {
+                healthy.to_string(),
+                format!("/ {total} healthy"),
+                vec![if unhealthy > 0 {
                     (format!("{unhealthy} not ready"), colors.red)
                 } else {
-                    ("all ready".into(), colors.text_dim)
-                },
-                format!("{healthy} / {total}"),
-                "healthy".into(),
+                    ("all ready".into(), muted)
+                }],
                 Vec::new(),
                 colors.green,
                 &colors,
             )
         } else {
             let not_ready = totals.nodes - totals.ready;
+            let mut sub = Vec::new();
+            if not_ready > 0 {
+                sub.push((format!("{not_ready} not ready"), colors.red));
+            }
+            if totals.cordoned > 0 {
+                sub.push((format!("{} cordoned", totals.cordoned), colors.yellow));
+            }
+            if sub.is_empty() {
+                sub.push(("all ready".into(), muted));
+            }
             kpi(
+                IconName::Server,
                 "Nodes",
-                if not_ready > 0 {
-                    (format!("{not_ready} NotReady"), colors.red)
-                } else {
-                    ("all ready".into(), colors.text_dim)
-                },
-                format!("{} / {}", totals.ready, totals.nodes),
-                "ready".into(),
+                totals.ready.to_string(),
+                format!("/ {} ready", totals.nodes),
+                sub,
                 spark("nodes_ready", &|_| 0.0),
-                colors.green,
+                colors.text_muted,
                 &colors,
             )
         };
+        // Equal heights: the cards stretch to the tallest; their numbers stay top-aligned and
+        // the sparklines sit at the bottom.
         h_flex()
+            .flex_none()
             .items_stretch()
             .gap(u(12.0))
             .child(kpi(
+                IconName::Cpu,
                 "CPU",
-                (cpu_right, colors.text_dim),
                 cpu_big,
+                cpu_unit,
                 cpu_sub,
                 spark("cluster_cpu", &|u| u.cpu),
                 colors.accent,
                 &colors,
             ))
             .child(kpi(
+                IconName::Database,
                 "Memory",
-                (memory_right, colors.text_dim),
                 memory_big,
+                memory_unit,
                 memory_sub,
                 spark("cluster_memory", &|u| u.memory),
-                colors.purple,
+                colors.green,
                 &colors,
             ))
             .child(pods_card)
             .child(last)
+    }
+
+    /// "Needs attention": problems first, each with its next step.
+    fn attention_panel(&self, items: &[Attention], cx: &App) -> impl IntoElement {
+        const SHOWN: usize = 8;
+        let colors = cx.colors().clone();
+        let more = items.len().saturating_sub(SHOWN);
+        let rows = items.iter().take(SHOWN).enumerate().map(|(i, item)| {
+            let target = attention_target(&self.cluster, item);
+            let step = item.step;
+            let open_name = target.clone();
+            h_flex()
+                .items_start()
+                .gap(u(10.0))
+                .px(u(14.0))
+                .py(u(11.0))
+                .when(i + 1 < items.len().min(SHOWN) || more > 0, |this| {
+                    this.border_b_1().border_color(colors.border_variant)
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(u(5.0))
+                        .child(StatusDot::new(tone_color(item.tone, &colors))),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(u(12.5))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap(u(5.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(colors.text_faint)
+                                        .child(item.kind),
+                                )
+                                .child(
+                                    div()
+                                        .id(("attention-name", i))
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .font_family(fonts::MONO)
+                                        .hover(|this| this.underline())
+                                        // Generated names differ at the end: cut in the middle.
+                                        .child(event_ui::middle_truncated(&item.path()))
+                                        .on_click(move |_, window, cx| {
+                                            open_view(
+                                                ViewKind::Details,
+                                                open_name.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(u(2.0))
+                                .text_size(u(12.0))
+                                .line_height(u(17.0))
+                                .text_color(colors.text_faint)
+                                .child(item.message.clone()),
+                        ),
+                )
+                // Open / Logs / Why? share one width.
+                .child(
+                    div().flex_none().w(u(ROW_ACTION_WIDTH)).child(
+                        Button::new(("attention-step", i))
+                            .small()
+                            .full_width()
+                            .label(step.label())
+                            .on_click(move |_, window, cx| {
+                                let kind = match step {
+                                    NextStep::Logs => ViewKind::Logs,
+                                    NextStep::Why | NextStep::Open => ViewKind::Details,
+                                };
+                                open_view(kind, target.clone(), window, cx)
+                            }),
+                    ),
+                )
+        });
+        let card = panel(&colors).children(rows).when(more > 0, |this| {
+            this.child(
+                div()
+                    .px(u(14.0))
+                    .py(u(9.0))
+                    .text_size(u(12.0))
+                    .text_color(colors.text_faint)
+                    .child(format!("{more} more")),
+            )
+        });
+        // An inline empty note: one quiet line, never inside a card.
+        let body = if items.is_empty() {
+            div()
+                .text_size(u(12.0))
+                .text_color(colors.text_faint)
+                .child("Nothing needs attention.")
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
+        div().flex_1().min_w_0().child(
+            Section::new("overview-attention", "Needs attention")
+                .trailing(section_trailing(note("sorted by severity", &colors)))
+                .child(body),
+        )
     }
 
     fn charts(&self, source: &Source, cx: &App) -> AnyElement {
@@ -956,19 +1227,9 @@ impl OverviewView {
             _ => String::new(),
         };
         let cluster = self.cluster.clone();
-        card(colors)
-            .p(u(14.0))
-            .gap(u(8.0))
-            .child(
-                h_flex()
-                    .gap(u(8.0))
-                    .child(Icon::new(IconName::Activity).color(colors.text_dim))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Connect Prometheus for charts"),
-                    ),
-            )
+        // An explainer card: the standard padded card and the same buttons as the other
+        // "not found" states (Alerts' "Look again").
+        let card = kubyl_ui::padded_card(colors)
             .child(
                 div()
                     .text_size(u(12.0))
@@ -978,7 +1239,7 @@ impl OverviewView {
             .child(
                 div()
                     .text_size(u(12.0))
-                    .text_color(colors.text_dim)
+                    .text_color(colors.text_faint)
                     .child(
                         "Kubyl looks for kube-prometheus-stack, prometheus-operated, prometheus-server, \
                          OpenShift's thanos-querier and VictoriaMetrics through the API server's service \
@@ -989,22 +1250,26 @@ impl OverviewView {
                 h_flex()
                     .gap(u(8.0))
                     .pt(u(4.0))
-                    .child(Button::new("prometheus-redetect").label("Look again").on_click(
-                        move |_, _, cx| {
-                            if let Some(service) = MetricsService::global(cx) {
-                                service.update(cx, |s, cx| s.redetect(&cluster, cx));
-                            }
-                        },
-                    ))
+                    .child(
+                        Button::new("prometheus-redetect")
+                            .icon(IconName::RefreshCw)
+                            .label("Look again")
+                            .on_click(move |_, _, cx| {
+                                if let Some(service) = MetricsService::global(cx) {
+                                    service.update(cx, |s, cx| s.redetect(&cluster, cx));
+                                }
+                            }),
+                    )
                     .child(
                         Button::new("prometheus-settings")
-                            .ghost()
+                            .icon(IconName::Settings)
                             .label("Open settings.json")
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(OpenSettings), cx)
                             }),
                     ),
-            )
+            );
+        Section::new("overview-connect", "Connect Prometheus for charts").child(card)
     }
 
     fn nodes_card(&self, pods: &[Arc<Value>], cx: &mut Context<Self>) -> impl IntoElement {
@@ -1015,6 +1280,8 @@ impl OverviewView {
         let usage = MetricsService::global(cx)
             .and_then(|s| s.read(cx).nodes(&self.cluster).cloned())
             .unwrap_or_default();
+        // Without metrics the CPU and Memory columns would only show dashes.
+        let metrics = !usage.is_empty();
         let mut per_node: HashMap<&str, usize> = HashMap::new();
         for pod in pods.iter().filter(|p| active(p)) {
             *per_node.entry(str_at(pod, "/spec/nodeName")).or_default() += 1;
@@ -1036,55 +1303,109 @@ impl OverviewView {
                 .unwrap_or(false)
         });
         let has_selection = selected.is_some();
-        const W: [f32; 6] = [84.0, 110.0, 110.0, 50.0, 96.0, 64.0];
-        let cell = |w: f32| div().flex_none().w(u(w)).min_w_0().truncate();
+        // The header note: `3 Ready · v1.37.0` (the kubelet version when all nodes share it).
+        let ready = nodes
+            .iter()
+            .filter(|n| node_status(n).starts_with("Ready"))
+            .count();
+        let mut kubelets: Vec<&str> = nodes
+            .iter()
+            .map(|n| str_at(n, "/status/nodeInfo/kubeletVersion"))
+            .filter(|v| !v.is_empty())
+            .collect();
+        kubelets.sort_unstable();
+        kubelets.dedup();
+        let header_note = match kubelets.as_slice() {
+            [] => format!("{ready} ready"),
+            [one] => format!("{ready} ready · {one}"),
+            many => format!("{ready} ready · {} kubelet versions", many.len()),
+        };
+        // Name flexes; CPU, Memory, Pods, Condition share the rest like the mockup's columns.
+        const W: [f32; 4] = [0.21, 0.21, 0.10, 0.23];
         let header = h_flex()
+            .flex_none()
             .h(u(sizes::TABLE_HEADER))
-            .px(u(12.0))
-            .bg(colors.subheader_background)
-            .border_y_1()
+            .px(u(14.0))
+            .border_b_1()
             .border_color(colors.border_variant)
-            .text_size(u(11.5))
-            .text_color(colors.text_dim)
-            .child(div().flex_1().child("NAME"))
-            .children(
-                ["STATUS", "CPU", "MEMORY", "PODS", "TYPE", "KUBELET"]
-                    .iter()
-                    .zip(W)
-                    .map(|(t, w)| cell(w).child(*t)),
+            .text_size(u(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(colors.text_faint)
+            .whitespace_nowrap()
+            .child(div().flex_1().min_w_0().child("Name"))
+            // Right-aligned over their percentages.
+            .when(metrics, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .w(relative(W[0]))
+                        .pr(u(10.0))
+                        .text_right()
+                        .child("CPU"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(relative(W[1]))
+                        .pr(u(10.0))
+                        .text_right()
+                        .child("Memory"),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w(relative(W[2]))
+                    .pr(u(12.0))
+                    .text_right()
+                    .child("Pods"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(relative(W[3]))
+                    .pl(u(12.0))
+                    .child("Condition"),
             );
         let bar_cell = |value: Option<f64>, w: f32| {
             h_flex()
                 .flex_none()
-                .w(u(w))
+                .w(relative(w))
                 .gap(u(6.0))
-                .pr(u(12.0))
+                .pr(u(10.0))
+                .child(div().flex_1().map(|this| match value {
+                    Some(v) => this.child(ProgressBar::new(v as f32).color(if v >= 80.0 {
+                        colors.yellow
+                    } else {
+                        colors.accent
+                    })),
+                    None => this,
+                }))
                 .child(
                     div()
                         .flex_none()
-                        .w(u(34.0))
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
+                        .w(u(30.0))
+                        .text_right()
+                        .text_size(u(11.0))
+                        .text_color(colors.text_muted)
                         .child(value.map(|v| format!("{v:.0}%")).unwrap_or("—".into())),
                 )
-                .when_some(value, |this, v| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .w(u(56.0))
-                            .child(ProgressBar::new(v as f32)),
-                    )
-                })
         };
         let rows = nodes.iter().take(200).enumerate().map(|(i, node)| {
             let name = str_at(node, "/metadata/name").to_string();
             let status = node_status(node);
-            let tone = if status.starts_with("NotReady") {
-                Tone::Bad
-            } else if status.starts_with("Ready") && !status.contains("SchedulingDisabled") {
-                Tone::Good
+            let (condition, dot, text) = if !status.starts_with("Ready") {
+                (
+                    status.split(',').next().unwrap_or_default().to_string(),
+                    colors.red,
+                    colors.red,
+                )
+            } else if let Some(pressure) = attention::node_pressure(node) {
+                (pressure.to_string(), colors.yellow, colors.yellow)
+            } else if status.ends_with("SchedulingDisabled") {
+                ("Cordoned".to_string(), colors.grey, colors.text_muted)
             } else {
-                Tone::Warning
+                ("Ready".to_string(), colors.green, colors.text_muted)
             };
             let allocatable =
                 |key: &str| parse_quantity(str_at(node, &format!("/status/allocatable/{key}")));
@@ -1095,50 +1416,72 @@ impl OverviewView {
             let instance = labels["node.kubernetes.io/instance-type"]
                 .as_str()
                 .or(labels["beta.kubernetes.io/instance-type"].as_str())
-                .unwrap_or("—")
-                .to_string();
-            let kubelet = str_at(node, "/status/nodeInfo/kubeletVersion").to_string();
+                .map(str::to_string);
             let is_selected = self.selected_node.as_deref() == Some(name.as_str());
             let select = name.clone();
             let cluster = self.cluster.clone();
             h_flex()
                 .id(("node", i))
-                .h(u(sizes::TABLE_ROW))
-                .px(u(12.0))
+                .relative()
+                .h(u(38.0))
+                .px(u(14.0))
                 .border_b_1()
-                .border_color(colors.row_border)
+                .border_color(colors.border_variant)
+                .text_size(u(12.5))
                 .cursor_pointer()
                 .when(is_selected, |this| {
-                    this.bg(colors.selection)
-                        .border_1()
-                        .border_color(colors.accent)
+                    this.bg(colors.accent_soft).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(u(2.0))
+                            .bg(colors.accent),
+                    )
                 })
                 .when(!is_selected, |this| {
                     this.hover(|this| this.bg(colors.hover))
                 })
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .child(name.clone()),
+                        .gap(u(8.0))
+                        .pr(u(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                // Node names differ at the end (`…-worker2`): cut in the
+                                // middle; the end ellipsis only when even that doesn't fit.
+                                .child(kubyl_ui::truncate_middle(&name, NODE_NAME_CHARS)),
+                        )
+                        .when_some(instance, |this, instance| {
+                            // The instance type gives way first.
+                            this.child(
+                                div()
+                                    .flex_shrink(8.0)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(u(11.0))
+                                    .text_color(colors.text_faint)
+                                    .child(instance),
+                            )
+                        }),
                 )
-                .child(cell(W[0]).child(StatusPill::new(
-                    if status == "Ready,SchedulingDisabled" {
-                        "Cordoned".to_string()
-                    } else {
-                        status.split(',').next().unwrap_or_default().to_string()
-                    },
-                    tone,
-                )))
-                .child(bar_cell(cpu, W[1]))
-                .child(bar_cell(memory, W[2]))
+                .when(metrics, |this| {
+                    this.child(bar_cell(cpu, W[0]))
+                        .child(bar_cell(memory, W[1]))
+                })
                 .child(
-                    cell(W[3])
+                    div()
+                        .flex_none()
+                        .w(relative(W[2]))
+                        .pr(u(12.0))
+                        .text_right()
                         .font_family(fonts::MONO)
-                        .text_size(u(12.0))
                         .child(
                             per_node
                                 .get(name.as_str())
@@ -1148,18 +1491,14 @@ impl OverviewView {
                         ),
                 )
                 .child(
-                    cell(W[4])
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .text_color(colors.text_muted)
-                        .child(instance),
-                )
-                .child(
-                    cell(W[5])
-                        .font_family(fonts::MONO)
-                        .text_size(u(12.0))
-                        .text_color(colors.text_muted)
-                        .child(kubelet),
+                    h_flex()
+                        .flex_none()
+                        .w(relative(W[3]))
+                        .pl(u(12.0))
+                        .gap(u(6.0))
+                        .min_w_0()
+                        .child(StatusDot::new(dot))
+                        .child(div().min_w_0().truncate().text_color(text).child(condition)),
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.select_node(&select, cx);
@@ -1177,53 +1516,42 @@ impl OverviewView {
                     }
                 }))
         });
-        let action_button = |id: &'static str,
-                             label: &'static str,
-                             icon: Option<IconName>,
-                             action: fn() -> Box<dyn gpui::Action>| {
-            let mut button = Button::new(id)
-                .ghost()
-                .label(label)
-                .disabled(!has_selection);
-            if let Some(icon) = icon {
-                button = button.icon(icon);
-            }
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                if this.publish_node(cx) {
-                    window.dispatch_action(action(), cx);
-                }
-            }))
-        };
-        card(&colors)
-            .overflow_hidden()
+        let action_button =
+            |id: &'static str, label: &'static str, action: fn() -> Box<dyn gpui::Action>| {
+                Button::new(id)
+                    .small()
+                    .label(label)
+                    .disabled(!has_selection)
+                    .when(!has_selection, |this| this.tooltip("Select a node first"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.publish_node(cx) {
+                            window.dispatch_action(action(), cx);
+                        }
+                    }))
+            };
+        let actions = h_flex()
+            .gap(u(6.0))
+            .child(if cordoned {
+                action_button("node-uncordon", "Uncordon", || {
+                    Box::new(kubyl_explorer::actions::Uncordon)
+                })
+            } else {
+                action_button("node-cordon", "Cordon", || {
+                    Box::new(kubyl_explorer::actions::Cordon)
+                })
+            })
+            .child(action_button("node-drain", "Drain…", || {
+                Box::new(kubyl_explorer::actions::Drain)
+            }));
+        div()
+            .flex_1()
+            .min_w_0()
             .child(
-                h_flex()
-                    .px(u(12.0))
-                    .py(u(10.0))
-                    .gap(u(8.0))
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Nodes"))
-                    .child(
-                        div()
-                            .text_size(u(12.0))
-                            .text_color(colors.text_dim)
-                            .child(nodes.len().to_string()),
-                    )
-                    .child(div().flex_1())
-                    .child(if cordoned {
-                        action_button("node-uncordon", "Uncordon", Some(IconName::Server), || {
-                            Box::new(kubyl_explorer::actions::Uncordon)
-                        })
-                    } else {
-                        action_button("node-cordon", "Cordon", Some(IconName::Server), || {
-                            Box::new(kubyl_explorer::actions::Cordon)
-                        })
-                    })
-                    .child(action_button("node-drain", "Drain…", None, || {
-                        Box::new(kubyl_explorer::actions::Drain)
-                    })),
+                Section::new("overview-nodes", "Nodes")
+                    .count(header_note)
+                    .trailing(section_trailing(actions))
+                    .child(panel(&colors).child(header).children(rows)),
             )
-            .child(header)
-            .children(rows)
             .into_any_element()
     }
 
@@ -1255,6 +1583,7 @@ impl OverviewView {
                 )
             })
         });
+        let total = rows.len();
         let cluster = self.cluster.clone();
         let namespace = self.namespace.clone();
         let list = rows.into_iter().take(12).enumerate().map(|(i, (kind, w))| {
@@ -1271,30 +1600,20 @@ impl OverviewView {
                 namespace.clone(),
                 name.clone(),
             );
-            h_flex()
-                .id(("workload", i))
-                .h(u(sizes::TABLE_ROW))
-                .px(u(12.0))
-                .gap(u(8.0))
-                .border_t_1()
-                .border_color(colors.row_border)
-                .cursor_pointer()
-                .hover(|this| this.bg(colors.hover))
+            table_row(("workload", i), &colors)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .font_family(fonts::MONO)
-                        .text_size(u(12.0))
                         .child(name),
                 )
                 .child(
                     div()
                         .flex_none()
                         .w(u(84.0))
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
+                        .text_color(colors.text_muted)
                         .child(kind),
                 )
                 .child(
@@ -1302,7 +1621,6 @@ impl OverviewView {
                         .flex_none()
                         .w(u(48.0))
                         .font_family(fonts::MONO)
-                        .text_size(u(12.0))
                         .text_color(if ready < desired {
                             colors.red
                         } else {
@@ -1320,12 +1638,23 @@ impl OverviewView {
                     this.open_details(target.clone(), window, cx)
                 }))
         });
-        card(&colors)
-            .overflow_hidden()
-            .flex_1()
-            .min_w_0()
-            .child(card_title("Workloads", "health", &colors))
-            .children(list)
+        let card = panel(&colors)
+            .child(table_header(
+                &[
+                    ("Name", None),
+                    ("Kind", Some(84.0)),
+                    ("Ready", Some(48.0)),
+                    ("Status", Some(96.0)),
+                ],
+                &colors,
+            ))
+            .children(list);
+        div().flex_1().min_w_0().child(
+            Section::new("overview-workloads", "Workloads")
+                .count(total)
+                .trailing(note("problems first", &colors))
+                .child(card),
+        )
     }
 
     fn top_pods_card(&self, pods: &[Arc<Value>], cx: &mut Context<Self>) -> impl IntoElement {
@@ -1394,22 +1723,13 @@ impl OverviewView {
                     namespace.clone(),
                     name.clone(),
                 );
-                h_flex()
-                    .id(("top-pod", i))
-                    .h(u(sizes::TABLE_ROW))
-                    .px(u(12.0))
-                    .gap(u(8.0))
-                    .border_t_1()
-                    .border_color(colors.row_border)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(colors.hover))
+                table_row(("top-pod", i), &colors)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .font_family(fonts::MONO)
-                            .text_size(u(12.0))
                             .child(name),
                     )
                     .child(meter(u_.cpu, &pod, "cpu", format_cpu))
@@ -1417,10 +1737,9 @@ impl OverviewView {
                     .child(
                         div()
                             .flex_none()
-                            .w(u(28.0))
+                            .w(u(52.0))
                             .text_right()
                             .font_family(fonts::MONO)
-                            .text_size(u(12.0))
                             .text_color(if restarts >= 3 {
                                 colors.red
                             } else {
@@ -1432,22 +1751,25 @@ impl OverviewView {
                         this.open_details(target.clone(), window, cx)
                     }))
             });
-        card(&colors)
-            .overflow_hidden()
-            .flex_1()
-            .min_w_0()
-            .child(card_title("Top pods", "by CPU · bars vs limit", &colors))
-            .children(rows)
-            .when(empty, |this| {
-                this.child(
-                    div()
-                        .px(u(12.0))
-                        .pb(u(12.0))
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child("No usage yet."),
-                )
+        let card = panel(&colors)
+            .when(!empty, |this| {
+                this.child(table_header(
+                    &[
+                        ("Name", None),
+                        ("CPU", Some(96.0)),
+                        ("Memory", Some(96.0)),
+                        ("Restarts", Some(52.0)),
+                    ],
+                    &colors,
+                ))
             })
+            .children(rows)
+            .when(empty, |this| this.child(EmptyState::new("No usage yet")));
+        div().flex_1().min_w_0().child(
+            Section::new("overview-top-pods", "Top pods")
+                .trailing(note("by CPU, bars against the limit", &colors))
+                .child(card),
+        )
     }
 
     fn warnings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1465,102 +1787,193 @@ impl OverviewView {
             .cloned()
             .collect();
         let empty = rows.is_empty();
-        card(&colors)
-            .overflow_hidden()
-            .child(card_title("Recent warnings", "", &colors))
-            .children(
-                rows.iter()
-                    .enumerate()
-                    .map(|(i, row)| event_ui::event_item(i, row, feed, now, &colors)),
+        let card = panel(&colors)
+            .child(
+                v_flex().py(u(4.0)).children(
+                    rows.iter()
+                        .enumerate()
+                        .map(|(i, row)| event_ui::event_item(i, row, feed, now, &colors)),
+                ),
             )
-            .when(empty, |this| {
-                this.child(
-                    div()
-                        .px(u(12.0))
-                        .pb(u(12.0))
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child("No warnings."),
-                )
-            })
+            .when(empty, |this| this.child(EmptyState::new("No warnings")));
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(Section::new("overview-warnings", "Recent warnings").child(card))
             .into_any_element()
     }
 }
 
-fn card(colors: &Colors) -> gpui::Div {
+/// The object an attention row is about.
+fn attention_target(cluster: &ClusterId, item: &Attention) -> ResourceRef {
+    let resource = match item.kind {
+        "Node" => "nodes",
+        _ => "pods",
+    };
+    ResourceRef::object(
+        cluster.clone(),
+        Gvr::new("", "v1", resource),
+        item.namespace.clone(),
+        item.name.clone(),
+    )
+}
+
+fn open_view(kind: ViewKind, target: ResourceRef, window: &mut Window, cx: &mut App) {
+    window.dispatch_action(
+        Box::new(OpenView(ViewRequest::for_resource(kind, target))),
+        cx,
+    );
+}
+
+/// A panel (`.panel`): surface, subtle border, 12px corners.
+fn panel(colors: &Colors) -> gpui::Div {
     v_flex()
         .bg(colors.panel)
         .border_1()
-        .border_color(colors.border)
-        .rounded(u(8.0))
+        .border_color(colors.border_variant)
+        .rounded(u(sizes::RADIUS_PANEL))
+        .overflow_hidden()
 }
 
-fn card_title(title: &'static str, sub: &'static str, colors: &Colors) -> impl IntoElement {
+/// A panel header (`.ph`): 38px, the title in 12.5px semibold; children go to the right.
+fn panel_header(title: impl Into<SharedString>, colors: &Colors) -> gpui::Div {
     h_flex()
-        .px(u(12.0))
-        .py(u(10.0))
+        .flex_none()
+        .h(u(38.0))
+        .px(u(14.0))
         .gap(u(8.0))
-        .child(div().font_weight(FontWeight::MEDIUM).child(title))
-        .child(div().flex_1())
+        .border_b_1()
+        .border_color(colors.border_variant)
         .child(
             div()
-                .text_size(u(11.5))
-                .text_color(colors.text_dim)
-                .child(sub),
+                .flex_none()
+                .text_size(u(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
         )
+        .child(div().flex_1())
 }
 
-/// A KPI tile: title and a note on the right, a big number with a subtitle, a sparkline.
+/// A section header's trailing element in a fixed 24 pt row, so headers with buttons and
+/// headers with a note line up side by side.
+fn section_trailing(element: impl IntoElement) -> impl IntoElement {
+    h_flex().h(u(SECTION_HEADER)).items_center().child(element)
+}
+
+/// The quiet note on the right of a panel header (`.ph .r`).
+fn note(text: impl Into<SharedString>, colors: &Colors) -> impl IntoElement {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(u(11.5))
+        .text_color(colors.text_faint)
+        .child(text.into())
+}
+
+/// A table header inside a panel: sentence case, 11px medium, tertiary text. `None` flexes.
+fn table_header(columns: &[(&'static str, Option<f32>)], colors: &Colors) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .h(u(sizes::TABLE_HEADER))
+        .px(u(14.0))
+        .gap(u(8.0))
+        .border_b_1()
+        .border_color(colors.border_variant)
+        .text_size(u(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
+        .children(columns.iter().map(|(title, width)| match width {
+            Some(w) => div().flex_none().w(u(*w)).child(*title),
+            None => div().flex_1().min_w_0().child(*title),
+        }))
+}
+
+/// A clickable 32px table row inside a panel.
+fn table_row(id: (&'static str, usize), colors: &Colors) -> gpui::Stateful<gpui::Div> {
+    h_flex()
+        .id(id)
+        .h(u(sizes::TABLE_ROW))
+        .px(u(14.0))
+        .gap(u(8.0))
+        .border_b_1()
+        .border_color(colors.border_variant)
+        .text_size(u(12.5))
+        .cursor_pointer()
+        .hover(|this| this.bg(colors.hover))
+}
+
+/// A KPI card (`.kpi`): icon and label, a big number with its unit, a line of context, and a
+/// sparkline along the bottom edge.
+#[allow(clippy::too_many_arguments)]
 fn kpi(
-    title: &'static str,
-    right: (String, Hsla),
+    icon: IconName,
+    label: &'static str,
     big: String,
-    sub: String,
+    unit: String,
+    sub: Vec<(String, Hsla)>,
     spark: Vec<f64>,
     color: Hsla,
     colors: &Colors,
 ) -> gpui::Div {
-    card(colors)
+    panel(colors)
         .flex_1()
         .min_w_0()
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(6.0))
         .child(
-            h_flex()
-                .justify_between()
-                .gap(u(8.0))
-                .text_size(u(12.0))
-                .text_color(colors.text_dim)
-                .child(title)
+            v_flex()
+                .flex_1()
+                .px(u(14.0))
+                .pt(u(12.0))
                 .child(
-                    div()
-                        .truncate()
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.5))
-                        .text_color(right.1)
-                        .child(right.0),
-                ),
-        )
-        .child(
-            h_flex()
-                .items_baseline()
-                .gap(u(8.0))
-                .child(
-                    div()
-                        .text_size(u(24.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(big),
+                    h_flex()
+                        .gap(u(6.0))
+                        .text_size(u(12.0))
+                        .text_color(colors.text_faint)
+                        .child(Icon::new(icon).size(13.0).color(colors.text_faint))
+                        .child(label),
                 )
                 .child(
-                    div()
-                        .truncate()
-                        .text_size(u(12.0))
-                        .text_color(colors.text_dim)
-                        .child(sub),
+                    h_flex()
+                        .mt(u(6.0))
+                        .items_baseline()
+                        .gap(u(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(26.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(big),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(u(12.0))
+                                .text_color(colors.text_faint)
+                                .child(unit),
+                        ),
+                )
+                // Separate facts with a gap: a wrap never leaves a dangling `·`.
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x(u(10.0))
+                        .mt(u(2.0))
+                        .mb(u(if spark.is_empty() { 12.0 } else { 8.0 }))
+                        .text_size(u(11.5))
+                        .text_color(colors.text_muted)
+                        .children(sub.into_iter().map(|(text, color)| {
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(color)
+                                .child(text)
+                        })),
                 ),
         )
-        .child(Sparkline::new(spark, color).height(30.0))
+        .when(!spark.is_empty(), |this| {
+            this.child(Sparkline::new(spark, color).height(38.0))
+        })
 }
 
 fn chart_card(
@@ -1569,26 +1982,11 @@ fn chart_card(
     chart: Entity<LineChart>,
     colors: &Colors,
 ) -> impl IntoElement {
-    card(colors)
+    panel(colors)
         .flex_1()
         .min_w_0()
-        .px(u(14.0))
-        .py(u(12.0))
-        .child(
-            h_flex()
-                .justify_between()
-                .gap(u(8.0))
-                .mb(u(8.0))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(u(11.5))
-                        .text_color(colors.text_dim)
-                        .child(sub),
-                ),
-        )
-        .child(chart)
+        .child(panel_header(title, colors).child(note(sub, colors)))
+        .child(div().px(u(14.0)).py(u(12.0)).child(chart))
 }
 
 impl Focusable for OverviewView {
@@ -1629,7 +2027,7 @@ impl Render for OverviewView {
             .as_ref()
             .map(|s| s.read(cx).source(&self.cluster))
             .unwrap_or(Source::Unknown);
-        let totals = totals(self.nodes.as_ref(), &self.pods, cx);
+        let mut totals = totals(self.nodes.as_ref(), &self.pods, cx);
         let pods: Vec<Arc<Value>> = self.pods.read(cx).objects().values().cloned().collect();
         // Current usage: node totals (cluster), or the namespace's pods.
         let usage = service.as_ref().and_then(|s| {
@@ -1658,26 +2056,50 @@ impl Render for OverviewView {
                 }
             }
         });
+        let nodes: Vec<Arc<Value>> = self
+            .nodes
+            .as_ref()
+            .map(|n| n.read(cx).objects().values().cloned().collect())
+            .unwrap_or_default();
+        let items = attention::collect(
+            pods.iter().map(|p| p.as_ref()),
+            nodes.iter().map(|n| n.as_ref()),
+            jiff::Timestamp::now(),
+        );
+        // The banner and the Pods card count failing and pending pods from the same list (it
+        // leaves out pods that are still starting).
+        let count = |problem: Problem| items.iter().filter(|a| a.problem == problem).count();
+        totals.crashing = count(Problem::PodCrashing);
+        totals.pending = count(Problem::PodPending);
         let body = v_flex()
             .px(u(18.0))
-            .py(u(16.0))
+            .pt(u(10.0))
+            .pb(u(16.0))
             .gap(u(14.0))
-            .child(self.header(&source, cx))
+            .child(self.view_bar(&source, cx))
+            .child(self.health_line(&items, &totals, cx))
             .child(self.kpis(&totals, usage, &source, cx))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(u(12.0))
+                    .child(self.attention_panel(&items, cx))
+                    .map(|this| match self.namespace {
+                        None => this.child(self.nodes_card(&pods, cx)),
+                        Some(_) => this.child(self.workloads_card(cx)),
+                    }),
+            )
+            .when(self.namespace.is_some(), |this| {
+                this.child(
+                    h_flex()
+                        .items_start()
+                        .gap(u(12.0))
+                        .child(self.top_pods_card(&pods, cx))
+                        .child(self.warnings_card(cx)),
+                )
+            })
             .children(self.sections.iter().cloned())
-            .child(self.charts(&source, cx))
-            .map(|this| match self.namespace {
-                None => this.child(self.nodes_card(&pods, cx)),
-                Some(_) => this
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .gap(u(12.0))
-                            .child(self.workloads_card(cx))
-                            .child(self.top_pods_card(&pods, cx)),
-                    )
-                    .child(self.warnings_card(cx)),
-            });
+            .child(self.charts(&source, cx));
         div()
             .id("overview")
             .track_focus(&self.focus)
@@ -1686,6 +2108,24 @@ impl Render for OverviewView {
             .bg(colors.background)
             .text_color(colors.text)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod pods_check_tests {
+    use super::{Tone, Totals, pods_check};
+
+    #[test]
+    fn pods_chip_is_green_only_when_all_run() {
+        let totals = |pods, running, crashing| Totals {
+            pods,
+            running,
+            crashing,
+            ..Totals::default()
+        };
+        assert_eq!(pods_check(&totals(524, 524, 0)), Tone::Good);
+        assert_eq!(pods_check(&totals(524, 520, 0)), Tone::Warning);
+        assert_eq!(pods_check(&totals(524, 520, 1)), Tone::Bad);
     }
 }
 

@@ -13,7 +13,6 @@ use gpui::{
     IntoElement, Render, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
     Window, actions, div, prelude::*, px, uniform_list,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::TextView;
@@ -25,7 +24,10 @@ use kubyl_core::{
 use kubyl_helm_core::cli::{self, Probe};
 use kubyl_helm_core::repo::{self, ChartDetails, ChartHit, ChartRef, Repository};
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, EmptyState, Icon, IconName, KvList, UnderlineTab,
+    dropdown_button, fonts, h_flex, kv_link, kv_mono, kv_text, sizes, u, underline_tabs, v_flex,
+};
 
 use crate::cli::{CliState, HelmCli};
 use crate::dialogs::{self, InstallRequest};
@@ -635,7 +637,7 @@ impl ChartsView {
                 .id(id)
                 .h(u(24.0))
                 .px(u(8.0))
-                .rounded(u(5.0))
+                .rounded(u(sizes::RADIUS))
                 .cursor_pointer()
                 .text_size(u(12.5))
                 .when(on, |this| this.bg(colors.selection).text_color(colors.text))
@@ -735,7 +737,7 @@ impl ChartsView {
                 }
                 _ => "No charts match the search.".into(),
             };
-            widgets::empty(message, &colors)
+            EmptyState::new(message).into_any_element()
         } else {
             uniform_list(
                 "chart-rows",
@@ -799,25 +801,13 @@ impl ChartsView {
         } else {
             dialogs::version_label(&versions, &shown)
         };
-        let version_menu = MenuButton::new("chart-version")
-            .outline()
-            .child(
-                h_flex()
-                    .gap(u(8.0))
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .child(shown_version),
-                    )
-                    .child(
-                        div()
-                            .text_size(u(11.5))
-                            .text_color(colors.text_dim)
-                            .child(shown_note),
-                    )
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
+        let shown_label = if shown_note.is_empty() {
+            shown_version.to_string()
+        } else {
+            format!("{shown_version} · {shown_note}")
+        };
+        let version_menu = dropdown_button("chart-version", shown_label, None, &colors)
+            .flex_none()
             .dropdown_menu({
                 let items: Vec<(String, String)> = versions
                     .iter()
@@ -861,43 +851,47 @@ impl ChartsView {
                 .label("Install…")
                 .on_click(cx.listener(|this, _, window, cx| this.install(window, cx)))
         });
-        let mut kv: Vec<(&'static str, AnyElement)> = Vec::new();
+        let mut kv = KvList::new();
         let body: AnyElement = match details {
             Some(Load::Ready(details)) => {
                 let chart = &details.chart;
                 if let Some(app) = &chart.app_version {
-                    kv.push(("App version", widgets::kv_mono(app.clone())));
+                    kv = kv.row("App version", kv_mono("chart-app-version", app.clone()));
                 }
                 if !versions.is_empty() {
                     let shown: Vec<String> =
                         versions.iter().take(5).map(|(v, _)| v.clone()).collect();
                     let more = versions.len().saturating_sub(5);
-                    kv.push((
+                    kv = kv.row(
                         "Versions",
-                        widgets::kv_text(if more > 0 {
-                            format!("{} · and {more} more", shown.join(" · "))
-                        } else {
-                            shown.join(" · ")
-                        }),
-                    ));
+                        kv_text(
+                            "chart-versions",
+                            if more > 0 {
+                                format!("{} · and {more} more", shown.join(" · "))
+                            } else {
+                                shown.join(" · ")
+                            },
+                        ),
+                    );
                 }
                 if let Some(t) = &chart.chart_type {
-                    kv.push(("Type", widgets::kv_text(t.clone())));
+                    kv = kv.row("Type", kv_text("chart-type", t.clone()));
                 }
                 if let Some(home) = &chart.home {
                     let url = home.clone();
-                    kv.push((
+                    kv = kv.row(
                         "Home",
-                        widgets::link("chart-home", home.clone(), &colors, move |_, _, cx| {
+                        kv_link("chart-home", home.clone(), &colors, move |_, _, cx| {
                             widgets::open_url(&url, cx)
                         })
                         .into_any_element(),
-                    ));
+                    );
                 }
                 if !chart.maintainers.is_empty() {
-                    kv.push((
+                    kv = kv.row(
                         "Maintainers",
-                        widgets::kv_text(
+                        kv_text(
+                            "chart-maintainers",
                             chart
                                 .maintainers
                                 .iter()
@@ -905,30 +899,36 @@ impl ChartsView {
                                 .collect::<Vec<_>>()
                                 .join(", "),
                         ),
-                    ));
+                    );
                 }
                 if !chart.keywords.is_empty() {
-                    kv.push(("Keywords", widgets::kv_text(chart.keywords.join(", "))));
+                    kv = kv.row(
+                        "Keywords",
+                        kv_text("chart-keywords", chart.keywords.join(", ")),
+                    );
                 }
                 if let Some(kube) = &chart.kube_version {
-                    kv.push(("Kubernetes", widgets::kv_mono(kube.clone())));
+                    kv = kv.row("Kubernetes", kv_mono("chart-kubernetes", kube.clone()));
                 }
                 if !details.crds.is_empty() {
-                    kv.push(("CRDs", widgets::kv_mono(details.crds.join(", "))));
+                    kv = kv.row("CRDs", kv_mono("chart-crds", details.crds.join(", ")));
                 }
-                kv.push((
+                kv = kv.row(
                     "Values schema",
-                    widgets::kv_text(if details.schema.is_some() {
-                        "yes"
-                    } else {
-                        "no"
-                    }),
-                ));
+                    kv_text(
+                        "chart-values-schema",
+                        if details.schema.is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                    ),
+                );
                 if chart.deprecated {
-                    kv.push((
+                    kv = kv.row(
                         "Deprecated",
-                        widgets::kv_text("yes: the chart is deprecated"),
-                    ));
+                        kv_text("chart-deprecated", "yes: the chart is deprecated"),
+                    );
                 }
                 match self.tab {
                     DetailsTab::Readme => match &details.readme {
@@ -940,7 +940,7 @@ impl ChartsView {
                                 readme.clone(),
                             ))
                             .into_any_element(),
-                        None => widgets::empty("The chart has no README.", &colors),
+                        None => EmptyState::new("The chart has no README.").into_any_element(),
                     },
                     DetailsTab::Values => v_flex()
                         .py(u(6.0))
@@ -952,7 +952,7 @@ impl ChartsView {
                         )
                         .into_any_element(),
                     DetailsTab::Crds if details.crds.is_empty() => {
-                        widgets::empty("The chart has no CRDs in crds/.", &colors)
+                        EmptyState::new("The chart has no CRDs in crds/.").into_any_element()
                     }
                     DetailsTab::Crds => v_flex()
                         .p(u(14.0))
@@ -976,40 +976,19 @@ impl ChartsView {
                     &colors,
                 ))
                 .into_any_element(),
-            _ => widgets::empty("Pulling the chart…", &colors),
+            _ => EmptyState::new("Pulling the chart…").into_any_element(),
         };
         let tab =
             |id: &'static str, label: &'static str, which: DetailsTab, cx: &mut Context<Self>| {
-                let active = self.tab == which;
-                h_flex()
-                    .id(id)
-                    .h_full()
-                    .px(u(10.0))
-                    .cursor_pointer()
-                    .text_color(if active {
-                        colors.text
-                    } else {
-                        colors.text_muted
-                    })
-                    .border_b_2()
-                    .border_color(if active {
-                        colors.accent
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .child(label)
+                UnderlineTab::new(id, label)
+                    .selected(self.tab == which)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = which;
                         cx.notify();
                     }))
             };
-        let tabs = h_flex()
-            .flex_none()
-            .h(u(32.0))
+        let tabs = underline_tabs(&colors)
             .px(u(8.0))
-            .gap(u(2.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
             .child(tab("chart-tab-readme", "README", DetailsTab::Readme, cx))
             .child(tab(
                 "chart-tab-values",
@@ -1039,7 +1018,7 @@ impl ChartsView {
                             div()
                                 .flex_none()
                                 .size(u(34.0))
-                                .rounded(u(6.0))
+                                .rounded(u(sizes::RADIUS))
                                 .bg(colors.accent.opacity(0.14))
                                 .border_1()
                                 .border_color(colors.accent.opacity(0.35))
@@ -1057,7 +1036,7 @@ impl ChartsView {
                                 .child(
                                     div()
                                         .font_family(fonts::MONO)
-                                        .text_size(u(14.0))
+                                        .text_size(u(15.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(name.clone()),
                                 )
@@ -1096,7 +1075,7 @@ impl ChartsView {
                                     .py(u(10.0))
                                     .border_b_1()
                                     .border_color(colors.border_variant)
-                                    .child(widgets::kv(kv, &colors)),
+                                    .child(kv),
                             )
                         })
                         .child(tabs)
@@ -1149,7 +1128,7 @@ impl ChartsView {
                     .h(u(sizes::CONTROL))
                     .px(u(8.0))
                     .gap(u(7.0))
-                    .rounded(u(5.0))
+                    .rounded(u(sizes::RADIUS))
                     .bg(colors.input_background)
                     .border_1()
                     .border_color(colors.border)

@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 
 use crate::{ActiveColors, Icon, IconName, sizes, u};
 
-/// The bottom status bar (`.status`) with left and right item slots.
+/// The bottom status bar (`.status`, 26 px) with left and right item slots.
 #[derive(IntoElement, Default)]
 pub struct StatusBar {
     left: SmallVec<[AnyElement; 8]>,
@@ -33,13 +33,13 @@ impl RenderOnce for StatusBar {
         h_flex()
             .flex_none()
             .h(u(sizes::STATUS_BAR))
-            .px(u(10.0))
-            .gap(u(14.0))
-            .bg(colors.panel)
+            .px(u(14.0))
+            .gap(u(16.0))
+            .bg(colors.background)
             .border_t_1()
-            .border_color(colors.border)
-            .text_size(u(sizes::SMALL_FONT))
-            .text_color(colors.text_dim)
+            .border_color(colors.border_variant)
+            .text_size(u(11.0))
+            .text_color(colors.text_faint)
             .whitespace_nowrap()
             .overflow_hidden()
             .children(self.left)

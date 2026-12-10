@@ -148,19 +148,57 @@ impl ColorTag {
         if production {
             return ColorTag::Red;
         }
-        const PALETTE: [ColorTag; 5] = [
-            ColorTag::Blue,
-            ColorTag::Green,
-            ColorTag::Cyan,
-            ColorTag::Purple,
-            ColorTag::Orange,
-        ];
-        // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
-        let hash = id.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ b as u64).wrapping_mul(0x100000001b3)
-        });
-        PALETTE[(hash % PALETTE.len() as u64) as usize]
+        DEFAULT_PALETTE[default_slot(id)]
     }
+
+    /// The default for `id` among `others` (every other context without a color of its own):
+    /// contexts sorted by id take their hashed color in turn, moving on to the next free one
+    /// when an earlier context has it, so a few clusters never share a color. Adding a context
+    /// can only move later ones that collided.
+    pub fn default_among<'a>(
+        id: &str,
+        production: bool,
+        others: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if production {
+            return ColorTag::Red;
+        }
+        let mut ids: Vec<&str> = others.into_iter().filter(|o| *o != id).collect();
+        ids.push(id);
+        ids.sort_unstable();
+        ids.dedup();
+        let mut used = [false; DEFAULT_PALETTE.len()];
+        for other in ids {
+            let mut slot = default_slot(other);
+            if used.iter().all(|u| *u) {
+                used = [false; DEFAULT_PALETTE.len()];
+            }
+            while used[slot] {
+                slot = (slot + 1) % DEFAULT_PALETTE.len();
+            }
+            if other == id {
+                return DEFAULT_PALETTE[slot];
+            }
+            used[slot] = true;
+        }
+        DEFAULT_PALETTE[default_slot(id)]
+    }
+}
+
+const DEFAULT_PALETTE: [ColorTag; 5] = [
+    ColorTag::Blue,
+    ColorTag::Green,
+    ColorTag::Cyan,
+    ColorTag::Purple,
+    ColorTag::Orange,
+];
+
+/// The hashed palette slot of `id`. FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+fn default_slot(id: &str) -> usize {
+    let hash = id.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+    (hash % DEFAULT_PALETTE.len() as u64) as usize
 }
 
 /// The color tag of a context: its own, or a stable default.
@@ -250,6 +288,20 @@ mod tests {
     #[test]
     fn default_color_is_stable_and_red_for_production() {
         assert_eq!(ColorTag::default_for("a", true), ColorTag::Red);
+        // Five contexts get five colors, whatever their hashes.
+        let ids = ["kind-a", "kind-b", "kind-c", "kind-d", "kind-e"];
+        let mut tags: Vec<ColorTag> = ids
+            .iter()
+            .map(|id| ColorTag::default_among(id, false, ids))
+            .collect();
+        tags.sort_by_key(|t| *t as u8);
+        tags.dedup();
+        assert_eq!(tags.len(), 5);
+        // The first context (by id) keeps its hashed color.
+        assert_eq!(
+            ColorTag::default_among("kind-a", false, ids),
+            ColorTag::default_for("kind-a", false)
+        );
         assert_eq!(
             ColorTag::default_for("kind-dev@/x", false),
             ColorTag::default_for("kind-dev@/x", false)

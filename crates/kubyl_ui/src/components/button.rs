@@ -1,10 +1,11 @@
+use gpui::div;
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window,
     prelude::*,
 };
-use gpui_component::h_flex;
+use gpui_component::{h_flex, tooltip::Tooltip};
 
-use crate::{ActiveColors, Icon, IconName, u};
+use crate::{ActiveColors, Icon, IconName, fonts, format_keystroke, sizes, u};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -21,7 +22,8 @@ pub enum ButtonVariant {
     Danger,
 }
 
-/// A 26px button with an optional icon and label.
+/// A button (`.btn`): 28 px, radius 7, 12.5 px medium in every variant; [`Button::small`] is the
+/// 26 px size for actions inside cards and rows.
 #[derive(IntoElement)]
 pub struct Button {
     id: ElementId,
@@ -29,6 +31,11 @@ pub struct Button {
     icon: Option<IconName>,
     variant: ButtonVariant,
     disabled: bool,
+    small: bool,
+    selected: bool,
+    full_width: bool,
+    kbd: Option<SharedString>,
+    tooltip: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -40,8 +47,41 @@ impl Button {
             icon: None,
             variant: ButtonVariant::Default,
             disabled: false,
+            small: false,
+            selected: false,
+            full_width: false,
+            kbd: None,
+            tooltip: None,
             on_click: None,
         }
+    }
+
+    /// 26 px, 12 px text: actions inside cards, rows and issue cards.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    /// A toggle button that is on (Follow, Wrap): raised with a strong border, never the accent.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    /// A trailing shortcut badge, as a GPUI keystroke (`cmd-s`, `enter`).
+    pub fn kbd(mut self, keystroke: impl Into<SharedString>) -> Self {
+        self.kbd = Some(keystroke.into());
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -98,11 +138,12 @@ impl RenderOnce for Button {
                 colors.text_muted,
                 colors.hover,
             ),
+            // `accent_strong`: white text on it keeps 4.5:1 in both themes.
             ButtonVariant::Primary => (
-                colors.accent,
-                colors.accent,
+                colors.accent_strong,
+                colors.accent_strong,
                 colors.on_accent,
-                colors.accent.opacity(0.88),
+                colors.accent_strong.opacity(0.88),
             ),
             ButtonVariant::Danger => (
                 colors.button_background,
@@ -111,21 +152,32 @@ impl RenderOnce for Button {
                 colors.hover,
             ),
         };
+        let primary = self.variant == ButtonVariant::Primary;
+        let (bg, border) = if self.selected && !primary {
+            (colors.elevated, colors.border)
+        } else {
+            (bg, border)
+        };
+        let kbd = self.kbd.map(|keys| format_keystroke(&keys));
+        let tooltip = self.tooltip;
         h_flex()
             .id(self.id)
             .flex_none()
-            .h(u(26.0))
-            .px(u(10.0))
+            .h(u(if self.small { 26.0 } else { 28.0 }))
+            .px(u(if self.small { 9.0 } else { 11.0 }))
             .gap(u(6.0))
-            .rounded(u(5.0))
+            .justify_center()
+            .rounded(u(sizes::RADIUS))
             .border_1()
             .border_color(border)
             .bg(bg)
             .text_color(fg)
-            .text_size(u(13.0))
+            .text_size(u(if self.small { 12.0 } else { 12.5 }))
+            .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap()
-            .when(self.variant == ButtonVariant::Primary, |this| {
-                this.font_weight(FontWeight::SEMIBOLD)
+            .when(self.full_width, |this| this.w_full())
+            .when(self.selected && !primary, |this| {
+                this.text_color(colors.text).shadow_xs()
             })
             .when(self.disabled, |this| this.opacity(0.5))
             .when(!self.disabled, |this| {
@@ -135,6 +187,18 @@ impl RenderOnce for Button {
                 this.child(Icon::new(icon).size(13.0).color(fg))
             })
             .when_some(self.label, |this, label| this.child(label))
+            .when_some(kbd, |this, keys| {
+                this.child(
+                    div()
+                        .font_family(fonts::MONO)
+                        .text_size(u(11.0))
+                        .opacity(0.7)
+                        .child(keys),
+                )
+            })
+            .when_some(tooltip, |this, text| {
+                this.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
             .when_some(
                 self.on_click.filter(|_| !self.disabled),
                 |this, on_click| this.on_click(on_click),
@@ -142,13 +206,15 @@ impl RenderOnce for Button {
     }
 }
 
-/// A square 26px icon-only button (`.ib`), used in headers and toolbars.
+/// A square icon-only button: 26 px in panels (`.ib`), 30 px in toolbars (`.tb`, [`IconButton::toolbar`]).
 #[derive(IntoElement)]
 pub struct IconButton {
     id: ElementId,
     icon: IconName,
     icon_size: f32,
+    size: f32,
     toggled: bool,
+    tooltip: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -158,13 +224,26 @@ impl IconButton {
             id: id.into(),
             icon,
             icon_size: 14.0,
+            size: 26.0,
             toggled: false,
+            tooltip: None,
             on_click: None,
         }
     }
 
     pub fn icon_size(mut self, px: f32) -> Self {
         self.icon_size = px;
+        self
+    }
+
+    /// The 30 px toolbar size (`.tb`).
+    pub fn toolbar(mut self) -> Self {
+        self.size = 30.0;
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -192,12 +271,15 @@ impl RenderOnce for IconButton {
         h_flex()
             .id(self.id)
             .flex_none()
-            .size(u(26.0))
+            .size(u(self.size))
             .justify_center()
-            .rounded(u(5.0))
+            .rounded(u(sizes::RADIUS))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .child(Icon::new(self.icon).size(self.icon_size).color(color))
+            .when_some(self.tooltip, |this, text| {
+                this.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
     }
 }

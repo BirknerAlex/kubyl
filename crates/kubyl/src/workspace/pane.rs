@@ -110,10 +110,51 @@ pub struct Pane {
     /// A close of tabs that asked for it ([`kubyl_core::TabView::wants_close`]) is scheduled.
     closing_wanted: bool,
     item_subscriptions: HashMap<EntityId, Subscription>,
+    /// The pane's width at the last layout, for fitting the tab strip.
+    width: std::rc::Rc<std::cell::Cell<f32>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
+
+/// The panes show different scopes (a split of dev and prod): each pane names the part of its
+/// active tab's scope that differs in its tab bar, and the active pane (the one the scope card
+/// shows) gets an accent line under its tabs. The workspace sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MixedScopes {
+    /// The active pane; `None` while all panes show the same scope.
+    pub active: Option<EntityId>,
+    /// The pane keys go to, while there's more than one: the others dim their tab bars.
+    pub focused: Option<EntityId>,
+    /// The panes show different clusters.
+    pub clusters: bool,
+    /// The panes show different namespaces.
+    pub namespaces: bool,
+}
+
+impl gpui::Global for MixedScopes {}
+
+/// The cluster and namespace label of a tab (`gp-dev-fra01 / payments`), for comparing panes.
+pub fn scope_key(item: &dyn TabHandle, cx: &App) -> Option<(kubyl_core::ClusterId, String)> {
+    let context = item.tab_context(cx)?;
+    let namespace = match item.scope_namespaces(cx) {
+        Some(namespaces) => namespace_label(&namespaces),
+        None => match context.namespace {
+            kubyl_core::TabNamespace::One(ns) => ns,
+            kubyl_core::TabNamespace::All => "all namespaces".into(),
+            kubyl_core::TabNamespace::Keep => String::new(),
+        },
+    };
+    Some((context.cluster, namespace))
+}
+
+fn namespace_label(namespaces: &[String]) -> String {
+    match namespaces {
+        [] => "all namespaces".into(),
+        [one] => one.clone(),
+        many => format!("{} namespaces", many.len()),
+    }
+}
 
 impl Focusable for Pane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -128,6 +169,7 @@ impl Pane {
         // The star in the tab bar follows the favorites.
         let favorites_sub = Favorites::try_global(cx)
             .map(|favorites| cx.observe(&favorites, |_, _, cx| cx.notify()));
+        let scopes_sub = cx.observe_global::<MixedScopes>(|_, cx| cx.notify());
         Self {
             items: Vec::new(),
             active: 0,
@@ -138,14 +180,14 @@ impl Pane {
             navigating: false,
             closing_wanted: false,
             item_subscriptions: HashMap::new(),
-            _subscriptions: [Some(focus_sub), favorites_sub]
+            width: Default::default(),
+            _subscriptions: [Some(focus_sub), favorites_sub, Some(scopes_sub)]
                 .into_iter()
                 .flatten()
                 .collect(),
         }
     }
 
-    #[cfg(test)]
     pub fn items(&self) -> &[Box<dyn TabHandle>] {
         &self.items
     }
@@ -183,6 +225,29 @@ impl Pane {
             self.active + 1
         };
         self.insert_item(index, item, focus, window, cx);
+    }
+
+    /// Replaces the active tab with `item` (a view moved to another cluster). When a tab for the
+    /// same request is already open, activates that one and leaves the active tab.
+    pub fn replace_active(
+        &mut self,
+        item: Box<dyn TabHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.items.is_empty()
+            || item.view_request(cx).is_some_and(|request| {
+                self.items
+                    .iter()
+                    .any(|i| i.view_request(cx).as_ref() == Some(&request))
+            })
+        {
+            self.add_item(item, true, window, cx);
+            return;
+        }
+        let old = self.active;
+        self.insert_item(old + 1, item, true, window, cx);
+        self.close(old, window, cx);
     }
 
     /// Inserts `item` at `index` (clamped) and activates it.
@@ -527,6 +592,25 @@ impl Pane {
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> TabBar {
         let drop_background = cx.colors().accent.opacity(0.12);
+        // When the titles don't fit, inactive tabs show only their icon (title in a tooltip)
+        // rather than a letter and an ellipsis.
+        let squeezed = {
+            let width = self.width.get();
+            let tools = 16.0
+                + 4.0 * 28.0
+                + if self.scope_label(cx).is_some() {
+                    140.0
+                } else {
+                    0.0
+                }
+                + 16.0;
+            let tabs: f32 = self
+                .items
+                .iter()
+                .map(|item| 60.0 + 7.2 * item.title(cx).chars().count() as f32)
+                .sum();
+            width > 0.0 && tabs > width - tools
+        };
         let tabs = self.items.iter().enumerate().map(|(index, item)| {
             let this = cx.entity().downgrade();
             let dragged = DraggedTab {
@@ -544,6 +628,7 @@ impl Pane {
                 item.title(cx),
             )
             .icon(item.icon(cx))
+            .icon_only(squeezed && index != self.active)
             .dot(item.dot(cx))
             .active(index == self.active)
             .dirty(item.is_dirty(cx))
@@ -566,7 +651,7 @@ impl Pane {
             });
             h_flex()
                 .id(SharedString::from(format!("tab-menu-{}", item.entity_id())))
-                .flex_none()
+                .flex_shrink(if index == self.active { 0.0 } else { 1.0 })
                 .h_full()
                 .child(tab)
                 .context_menu(move |menu, _, cx| {
@@ -607,6 +692,9 @@ impl Pane {
         for tab in tabs {
             bar = bar.tab_element(tab);
         }
+        if let Some(scope) = self.scope_label(cx) {
+            bar = bar.tool(scope);
+        }
         if let Some(button) = favorite_button {
             bar = bar.tool(button);
         }
@@ -638,6 +726,54 @@ impl Pane {
     }
 }
 
+impl Pane {
+    /// `gp-dev-fra01 / payments` with the cluster's avatar, while panes show different scopes.
+    fn scope_label(&self, cx: &App) -> Option<gpui::AnyElement> {
+        let mixed = *cx.try_global::<MixedScopes>()?;
+        mixed.active?;
+        let item = self.items.get(self.active)?;
+        let (cluster, namespace) = scope_key(item.as_ref(), cx)?;
+        let manager = kubyl_kube::ConnectionManager::try_global(cx)?;
+        let manager = manager.read(cx);
+        let name = manager.display_name(&cluster);
+        let color = manager.color(&cluster, cx);
+        let production = manager.context_settings(&cluster).production;
+        let colors = cx.colors();
+        // Only the part that differs between the panes, the full scope in the tooltip, so the
+        // label stays narrow enough for the tabs of a split pane.
+        let full: SharedString = if namespace.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} / {namespace}").into()
+        };
+        let text: SharedString = match (mixed.clusters, mixed.namespaces) {
+            (true, true) if !namespace.is_empty() => full.clone(),
+            (false, true) if !namespace.is_empty() => namespace.into(),
+            _ => name.clone(),
+        };
+        Some(
+            h_flex()
+                .id("pane-scope")
+                .flex_none()
+                .max_w(u(120.0))
+                .ml(u(8.0))
+                .mr(u(4.0))
+                .gap(u(6.0))
+                .text_size(u(11.5))
+                .text_color(colors.text_dim)
+                .whitespace_nowrap()
+                .child(kubyl_ui::cluster_avatar(
+                    &name, color, production, 16.0, colors,
+                ))
+                .child(div().min_w_0().truncate().child(text))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                })
+                .into_any_element(),
+        )
+    }
+}
+
 /// Whether the view of `item` is a favorite (`None`: it can't be one).
 fn favorite_state(item: &dyn TabHandle, cx: &App) -> Option<bool> {
     let favorite = favorites::from_tab(item, cx)?;
@@ -660,6 +796,13 @@ fn toggle_favorite(item: &dyn TabHandle, cx: &mut App) {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = cx.try_global::<MixedScopes>().and_then(|m| m.active);
+        let dimmed = cx
+            .try_global::<MixedScopes>()
+            .and_then(|m| m.focused)
+            .is_some_and(|focused| focused != cx.entity_id());
+        let mixed = active.is_some();
+        let active_pane = active == Some(cx.entity_id());
         // Items notify the pane when they change; one may have asked to be closed.
         if !self.closing_wanted && self.items.iter().any(|item| item.wants_close(cx)) {
             self.closing_wanted = true;
@@ -686,9 +829,29 @@ impl Render for Pane {
                 )
                 .into_any_element(),
         };
+        let width = self.width.clone();
+        let pane = cx.entity().downgrade();
+        let measure = gpui::canvas(
+            move |bounds, window, cx| {
+                let scale = f32::from(window.rem_size()) / 16.0;
+                let new = f32::from(bounds.size.width) / scale;
+                if (width.get() - new).abs() > 0.5 {
+                    width.set(new);
+                    let pane = pane.clone();
+                    cx.defer(move |cx| {
+                        pane.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         v_flex()
             .key_context("Pane")
             .track_focus(&self.focus)
+            .relative()
+            .child(measure)
             .size_full()
             .min_w_0()
             .bg(colors.background)
@@ -712,7 +875,31 @@ impl Render for Pane {
                 }),
             )
             .on_action(cx.listener(|_, _: &ToggleZoom, _, cx| cx.emit(PaneEvent::ToggleZoom)))
-            .child(self.render_tab_bar(cx))
+            // The tab strip shows only with more than one tab (mockup 01): the window toolbar
+            // already names the single view. Panes of different scopes show it to name theirs.
+            .when(self.items.len() > 1 || mixed, |this| {
+                let accent = cx.colors().accent;
+                this.child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .child(self.render_tab_bar(cx))
+                        // Another pane has the keys.
+                        .when(dimmed, |this| this.opacity(0.6))
+                        // The pane the scope card shows.
+                        .when(active_pane, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(gpui::px(1.0))
+                                    .bg(accent),
+                            )
+                        }),
+                )
+            })
             .child(div().flex_1().min_h_0().overflow_hidden().child(content))
     }
 }

@@ -369,7 +369,8 @@ pub fn build(
             }
             for key in order {
                 let (label, members) = &groups[&key];
-                if members.len() == 1 {
+                // Severity groups always get their header (Critical, Warning, Info).
+                if members.len() == 1 && by != GroupBy::Severity {
                     rows.push(Row::Alert {
                         index: members[0],
                         resolved: false,
@@ -384,7 +385,9 @@ pub fn build(
                     .cloned()
                     .unwrap_or(Severity::None);
                 let oldest = members.iter().filter_map(|&i| alerts[i].since()).min();
-                let collapsed = collapsed_by_default(&severity) != toggled.contains(&key);
+                // Severity groups start open: they are the whole list.
+                let collapsed = (by != GroupBy::Severity && collapsed_by_default(&severity))
+                    != toggled.contains(&key);
                 rows.push(Row::Group {
                     key: key.clone(),
                     label: label.clone(),

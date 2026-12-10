@@ -15,7 +15,6 @@ use gpui::{
     IntoElement, Render, SharedString, Task, UniformListScrollHandle, Window, actions, div,
     prelude::*, px, uniform_list,
 };
-use gpui_component::button::Button as MenuButton;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
@@ -23,7 +22,10 @@ use kubyl_core::{
     ResourceRef, TabView, ViewKind, ViewRegistry, ViewRequest, spawn_kube,
 };
 use kubyl_kube::ConnectionManager;
-use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, EmptyState, Icon, IconName, Segment, Segmented, StatusPill,
+    UnderlineTab, dropdown_button, fonts, h_flex, kv_link, sizes, u, underline_tabs, v_flex,
+};
 
 use crate::decode::{Driver, Release, Summary};
 use crate::present::{self, Line, ManifestObject};
@@ -557,18 +559,15 @@ impl ReleaseView {
     }
 
     fn render_lines(&mut self, lines: Arc<Vec<Line>>, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors().clone();
         if lines.is_empty() {
-            return widgets::empty(
-                match self.tab {
-                    ReleaseTab::Notes => "The chart has no notes.",
-                    ReleaseTab::Values if !self.all_values => {
-                        "No user-supplied values (the chart's defaults apply)."
-                    }
-                    _ => "Empty.",
-                },
-                &colors,
-            );
+            return EmptyState::new(match self.tab {
+                ReleaseTab::Notes => "The chart has no notes.",
+                ReleaseTab::Values if !self.all_values => {
+                    "No user-supplied values (the chart's defaults apply)."
+                }
+                _ => "Empty.",
+            })
+            .into_any_element();
         }
         let count = lines.len();
         uniform_list(
@@ -619,7 +618,7 @@ impl ReleaseView {
                 widgets::row(
                     ("history-row", i),
                     revision.object == current,
-                    32.0,
+                    sizes::TABLE_ROW,
                     &colors,
                 )
                 .gap(u(8.0))
@@ -630,10 +629,9 @@ impl ReleaseView {
                         .font_family(fonts::MONO)
                         .child(revision.revision.to_string()),
                 )
-                .child(div().flex_none().w(u(130.0)).child(widgets::pill(
+                .child(div().flex_none().w(u(130.0)).child(StatusPill::new(
                     revision.status.clone(),
                     crate::releases::status_tone(&revision.status),
-                    &colors,
                 )))
                 .child(
                     div()
@@ -688,17 +686,17 @@ impl ReleaseView {
                     .h(u(sizes::TABLE_HEADER))
                     .px(u(12.0))
                     .gap(u(8.0))
-                    .bg(colors.subheader_background)
                     .border_b_1()
                     .border_color(colors.border_variant)
-                    .text_size(u(11.5))
-                    .text_color(colors.text_dim)
-                    .child(div().w(u(70.0)).child("REVISION"))
-                    .child(div().w(u(130.0)).child("STATUS"))
-                    .child(div().flex_1().child("CHART"))
-                    .child(div().w(u(100.0)).child("APP VERSION"))
-                    .child(div().flex_1().child("DESCRIPTION"))
-                    .child(div().w(u(70.0)).child("UPDATED")),
+                    .text_size(u(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.text_faint)
+                    .child(div().w(u(70.0)).child("Revision"))
+                    .child(div().w(u(130.0)).child("Status"))
+                    .child(div().flex_1().child("Chart"))
+                    .child(div().w(u(100.0)).child("App version"))
+                    .child(div().flex_1().child("Description"))
+                    .child(div().w(u(70.0)).child("Updated")),
             )
             .children(rows)
             .into_any_element()
@@ -707,7 +705,7 @@ impl ReleaseView {
     fn render_resources(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let State::Ready(loaded) = &self.state else {
-            return widgets::empty("Loading…", &colors);
+            return EmptyState::new("Loading…").into_any_element();
         };
         let discovery =
             ConnectionManager::try_global(cx).and_then(|m| m.read(cx).discovery(&self.cluster));
@@ -742,7 +740,7 @@ impl ReleaseView {
                     )
                 });
                 let name: AnyElement = match target {
-                    Some(target) => widgets::link(
+                    Some(target) => kv_link(
                         ("release-resource", i),
                         object.name.clone(),
                         &colors,
@@ -759,7 +757,7 @@ impl ReleaseView {
                     .into_any_element(),
                     None => widgets::mono(object.name.clone()),
                 };
-                widgets::row(("resource-row", i), false, 30.0, &colors)
+                widgets::row(("resource-row", i), false, sizes::TABLE_ROW, &colors)
                     .gap(u(8.0))
                     .child(
                         div()
@@ -1000,38 +998,36 @@ impl Render for ReleaseView {
         let writable = !crate::cli::read_only(&self.cluster, cx);
         let weak = cx.entity().downgrade();
         let current = self.object.clone();
-        let revision_menu = MenuButton::new("release-revision")
-            .outline()
-            .compact()
-            .child(
-                h_flex()
-                    .gap(u(4.0))
-                    .font_family(fonts::MONO)
-                    .text_size(u(12.0))
-                    .child(self.revision().map(|r| r.to_string()).unwrap_or_default())
-                    .child(Icon::new(IconName::ChevronDown).size(11.0)),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.max_h(px(360.0)).scrollable(true);
-                for revision in &revisions {
-                    let weak = weak.clone();
-                    let object = revision.object.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!(
-                            "{} · {} · {} ago",
-                            revision.revision,
-                            revision.status,
-                            widgets::ago(revision.modified)
-                        ))
-                        .checked(revision.object == current)
-                        .on_click(move |_, _, cx| {
-                            weak.update(cx, |this, cx| this.show_revision(object.clone(), cx))
-                                .ok();
-                        }),
-                    );
-                }
-                menu
-            });
+        let revision_menu = dropdown_button(
+            "release-revision",
+            self.revision()
+                .map(|r| format!("Rev {r}"))
+                .unwrap_or_default(),
+            None,
+            &colors,
+        )
+        .flex_none()
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.max_h(px(360.0)).scrollable(true);
+            for revision in &revisions {
+                let weak = weak.clone();
+                let object = revision.object.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!(
+                        "{} · {} · {} ago",
+                        revision.revision,
+                        revision.status,
+                        widgets::ago(revision.modified)
+                    ))
+                    .checked(revision.object == current)
+                    .on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.show_revision(object.clone(), cx))
+                            .ok();
+                    }),
+                );
+            }
+            menu
+        });
         let header = h_flex()
             .flex_none()
             .h(u(44.0))
@@ -1045,7 +1041,7 @@ impl Render for ReleaseView {
                 div()
                     .flex_none()
                     .font_family(fonts::MONO)
-                    .text_size(u(14.0))
+                    .text_size(u(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.name.clone()),
             )
@@ -1056,10 +1052,9 @@ impl Render for ReleaseView {
                     .child(self.namespace.clone()),
             )
             .when(!status.is_empty(), |this| {
-                this.child(div().flex_none().child(widgets::pill(
+                this.child(div().flex_none().child(StatusPill::new(
                     status.clone(),
                     crate::releases::status_tone(&status),
-                    &colors,
                 )))
             })
             .when_some(summary.clone(), |this, s| {
@@ -1127,33 +1122,12 @@ impl Render for ReleaseView {
             );
         let tab =
             |id: &'static str, tab: ReleaseTab, label: &'static str, cx: &mut Context<Self>| {
-                let active = self.tab == tab;
-                h_flex()
-                    .id(id)
-                    .h_full()
-                    .px(u(10.0))
-                    .cursor_pointer()
-                    .text_color(if active {
-                        colors.text
-                    } else {
-                        colors.text_muted
-                    })
-                    .border_b_2()
-                    .border_color(if active {
-                        colors.accent
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .child(label)
+                UnderlineTab::new(id, label)
+                    .selected(self.tab == tab)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
             };
-        let tabs = h_flex()
-            .flex_none()
-            .h(u(34.0))
+        let tabs = underline_tabs(&colors)
             .px(u(8.0))
-            .gap(u(2.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
             .child(tab("release-tab-values", ReleaseTab::Values, "Values", cx))
             .child(tab(
                 "release-tab-manifest",
@@ -1183,24 +1157,25 @@ impl Render for ReleaseView {
                 .border_b_1()
                 .border_color(colors.border_variant)
                 .text_size(u(12.5))
-                .child(widgets::toggle_chip(
-                    "values-user",
-                    "User-supplied",
-                    !self.all_values,
-                    cx.listener(|this, _, _, cx| {
-                        this.all_values = false;
-                        cx.notify();
-                    }),
-                ))
-                .child(widgets::toggle_chip(
-                    "values-all",
-                    "All (with chart defaults)",
-                    self.all_values,
-                    cx.listener(|this, _, _, cx| {
-                        this.all_values = true;
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    Segmented::new()
+                        .child(
+                            Segment::new("values-user", "User-supplied")
+                                .selected(!self.all_values)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.all_values = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Segment::new("values-all", "All (with chart defaults)")
+                                .selected(self.all_values)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.all_values = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(div().flex_1())
                 .child(
                     h_flex()
@@ -1245,9 +1220,9 @@ impl Render for ReleaseView {
                 .child("The data of Secrets in the manifest is masked.")
         });
         let body: AnyElement = match &self.state {
-            State::Waiting => widgets::empty("Connecting to the cluster…", &colors),
-            State::Loading(_) => widgets::empty("Reading the release…", &colors),
-            State::Failed(err) if err.is_empty() => widgets::empty("", &colors),
+            State::Waiting => EmptyState::new("Connecting to the cluster…").into_any_element(),
+            State::Loading(_) => EmptyState::new("Reading the release…").into_any_element(),
+            State::Failed(err) if err.is_empty() => EmptyState::new("").into_any_element(),
             State::Failed(err) => v_flex()
                 .size_full()
                 .items_center()
@@ -1270,7 +1245,7 @@ impl Render for ReleaseView {
                 ReleaseTab::Resources => self.render_resources(cx),
                 _ => match self.lines() {
                     Some(lines) => self.render_lines(lines, cx),
-                    None => widgets::empty("", &colors),
+                    None => EmptyState::new("").into_any_element(),
                 },
             },
         };

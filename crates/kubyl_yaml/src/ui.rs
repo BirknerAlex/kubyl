@@ -5,15 +5,15 @@ use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, ExternalPaths, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, Styled as _, TextAlign, TextRun, Window, canvas,
-    div, fill, point, prelude::FluentBuilder as _, px, rgb, size,
+    div, fill, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::input::{Editor, Input};
 use kubyl_core::actions::OpenView;
-use kubyl_core::{ChromeRegistry, ViewKind, ViewRequest};
+use kubyl_core::{ChromeRegistry, Tone, ViewKind, ViewRequest};
 use kubyl_settings::Settings;
 use kubyl_ui::{
-    ActiveColors, Button, Chip, Colors, Icon, IconButton, IconName, ProdBadge, fonts, h_flex,
-    sizes, u, v_flex,
+    ActiveColors, Button, Chip, Colors, EmptyState, Icon, IconButton, IconName, PanelHeader, Pill,
+    ProdBadge, Section, Segment, Segmented, Toggle, fonts, h_flex, sizes, switch_row, u, v_flex,
 };
 
 use crate::apply::Outcome;
@@ -30,8 +30,10 @@ use crate::view::{
 };
 
 const PANEL_HEIGHT: f32 = 188.0;
-const SIDEBAR_WIDTH: f32 = 300.0;
+const SIDEBAR_WIDTH: f32 = 320.0;
 const MAX_OUTLINE_ROWS: usize = 240;
+/// Related objects listed in the sidebar card; the rest are counted.
+const MAX_RELATED_ROWS: usize = 6;
 
 impl gpui::Render for YamlEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -50,6 +52,7 @@ impl gpui::Render for YamlEditor {
         if self.panel_open {
             center = center.child(self.render_panel(cx));
         }
+        center = center.child(self.render_apply_bar(cx));
         v_flex()
             .key_context(CONTEXT)
             .track_focus(self.root_focus())
@@ -111,54 +114,68 @@ impl YamlEditor {
         cx.notify();
     }
 
-    // ----- Toolbar -----
+    // ----- View bar -----
 
+    /// The slim bar above the editor: Edit/Diff/Problems/History, the target cluster and
+    /// namespace, and the new-resource templates. The shell's toolbar has the title.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let caps = self.caps(cx);
-        let mut crumb = h_flex()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .gap(u(6.0))
-            .font_family(fonts::MONO)
-            .text_size(u(12.0))
-            .text_color(colors.text_dim)
-            .child(Icon::new(IconName::File).size(13.0).color(colors.accent));
-        match (&self.object, &self.gvk) {
-            (Some(target), gvk) => {
-                let api_version = gvk
-                    .as_ref()
-                    .map(|g| g.api_version())
-                    .unwrap_or_else(|| target.gvr.api_version());
-                let name = match &target.namespace {
-                    Some(ns) => format!("{ns}/{}", target.name.clone().unwrap_or_default()),
-                    None => target.name.clone().unwrap_or_default(),
-                };
-                crumb = crumb
-                    .child(api_version)
-                    .child("›")
-                    .child(self.kind())
-                    .child("›")
-                    .child(
-                        div()
-                            .text_color(colors.text)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name),
-                    );
-            }
-            (None, gvk) => {
-                crumb = crumb.child(
-                    div()
-                        .text_color(colors.text)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("New resource"),
-                );
-                if let Some(gvk) = gvk {
-                    crumb = crumb.child("›").child(gvk.kind.clone());
-                }
-            }
-        }
+        let problems = self.all_problems().len();
+        let open_tab = self.panel_open.then_some(self.panel_tab);
+        let segment = |id: &'static str,
+                       icon: IconName,
+                       label: &'static str,
+                       on: bool,
+                       cx: &mut Context<Self>| {
+            Segment::new(id, label)
+                .icon(icon)
+                .selected(on)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match id {
+                        "seg-edit" => this.panel_open = false,
+                        "seg-diff" => this.show_tab(PanelTab::Diff, cx),
+                        "seg-problems" => this.show_tab(PanelTab::Problems, cx),
+                        _ => this.show_tab(PanelTab::History, cx),
+                    }
+                    cx.notify();
+                }))
+        };
+        let segmented = Segmented::new()
+            .child(segment(
+                "seg-edit",
+                IconName::File,
+                "Edit",
+                open_tab.is_none(),
+                cx,
+            ))
+            .child(segment(
+                "seg-diff",
+                IconName::Diff,
+                "Diff",
+                open_tab == Some(PanelTab::Diff),
+                cx,
+            ))
+            .child(
+                segment(
+                    "seg-problems",
+                    IconName::CircleX,
+                    "Problems",
+                    open_tab == Some(PanelTab::Problems),
+                    cx,
+                )
+                .when(problems > 0, |this| {
+                    this.count(problems.to_string())
+                        .count_tone(kubyl_core::Tone::Bad)
+                }),
+            )
+            .child(segment(
+                "seg-history",
+                IconName::Clock,
+                "History",
+                open_tab == Some(PanelTab::History),
+                cx,
+            ));
 
         // The target cluster and namespace, explicit (avoids "applied to the wrong cluster").
         let cluster_color = self
@@ -182,95 +199,222 @@ impl YamlEditor {
             .when(caps.read_only, |this| {
                 this.child(Chip::new("read-only").icon(IconName::Lock))
             });
-
-        let changes = if self.is_new() {
-            let docs = parse::parse(&self.text(cx)).roots().count();
-            (docs > 1).then(|| Chip::new(format!("{docs} documents")))
-        } else {
-            let n = self.diff.change_count();
-            Some(if n == 0 {
-                Chip::new("no changes").text_color(colors.text_dim)
-            } else {
-                Chip::new(format!(
-                    "{n} change{} vs live",
-                    if n == 1 { "" } else { "s" }
-                ))
-                .text_color(colors.yellow)
-            })
+        let title = match (&self.object, &self.gvk) {
+            (None, Some(gvk)) => Some(format!("New {}", gvk.kind)),
+            (None, None) => Some("New resource".to_string()),
+            _ => None,
         };
 
-        let weak = self.weak();
-        let busy = self.busy.is_some();
-        let mut bar = h_flex()
+        h_flex()
             .h(u(sizes::TOOLBAR))
             .flex_none()
             .px(u(12.0))
-            .gap(u(8.0))
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(crumb)
-            .child(target)
-            .children(changes)
+            .gap(u(10.0))
+            .child(segmented)
+            .when_some(title, |this, title| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+            })
+            .child(div().flex_1())
             .when_some(self.busy, |this, label| {
                 this.child(
                     div()
+                        .flex_none()
                         .text_size(u(12.0))
-                        .text_color(colors.text_dim)
+                        .text_color(colors.text_faint)
                         .child(label),
                 )
             })
-            .child(div().flex_1());
+            .child(target)
+            .when(self.is_new(), |this| {
+                this.child(
+                    Button::new("templates")
+                        .ghost()
+                        .icon(IconName::FilePlus)
+                        .label("Templates")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.picker_open = true;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    // ----- Apply bar -----
+
+    /// The bar under the editor: what changed, the schema in use, Discard, Dry run and Apply.
+    fn render_apply_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let schema_found = self
+            .gvk
+            .clone()
+            .map(|gvk| self.schema_lookup(&gvk, cx).is_some());
+        let caps = self.caps(cx);
+        let busy = self.busy.is_some();
+        let (mut modified, mut added) = (0, 0);
+        for (_, marker) in &self.diff.markers {
+            match marker {
+                Marker::Modified => modified += 1,
+                Marker::Added => added += 1,
+                Marker::Removed => {}
+            }
+        }
+        let removed = self.diff.removed;
+        let problems = self.all_problems();
+        let errors = problems
+            .iter()
+            .filter(|p| p.severity == Severity::Error)
+            .count();
+        let warnings = problems.len() - errors;
+        let count = |color: Hsla, label: String| {
+            h_flex()
+                .flex_none()
+                .gap(u(6.0))
+                .child(div().size(u(8.0)).rounded(u(2.0)).bg(color))
+                .child(label)
+        };
+        let mut changes = h_flex()
+            .flex_none()
+            .gap(u(14.0))
+            .text_size(u(12.0))
+            .text_color(colors.text_muted);
         if self.is_new() {
-            bar = bar.child(
-                Button::new("templates")
-                    .ghost()
-                    .icon(IconName::FilePlus)
-                    .label("Templates")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picker_open = true;
-                        cx.notify();
-                    })),
-            );
+            let docs = parse::parse(&self.text(cx)).roots().count();
+            changes = changes.child(count(
+                colors.accent,
+                format!("{docs} document{}", if docs == 1 { "" } else { "s" }),
+            ));
+        } else if self.diff.is_empty() {
+            // The open Diff panel says it already.
+            let diff_shown = self.panel_open && self.panel_tab == PanelTab::Diff;
+            if !diff_shown {
+                changes = changes.child(
+                    div()
+                        .text_color(colors.text_faint)
+                        .child("No changes vs live"),
+                );
+            }
         } else {
-            let dirty = !self.diff.is_empty() || self.pending.is_some();
-            bar = bar
+            if modified > 0 {
+                changes = changes.child(count(colors.accent, format!("{modified} changed")));
+            }
+            if added > 0 {
+                changes = changes.child(count(colors.green, format!("{added} added")));
+            }
+            if removed > 0 {
+                changes = changes.child(count(colors.red, format!("{removed} removed")));
+            }
+        }
+        let problem_link = |id: &'static str, icon: IconName, color: Hsla, label: String| {
+            h_flex()
+                .id(id)
+                .flex_none()
+                .gap(u(5.0))
+                .cursor_pointer()
+                .hover(|s| s.text_color(colors.text))
+                .child(Icon::new(icon).size(12.0).color(color))
+                .child(label)
+        };
+        if errors > 0 {
+            changes = changes.child(
+                problem_link(
+                    "bar-errors",
+                    IconName::X,
+                    colors.red,
+                    format!("{errors} error{}", if errors == 1 { "" } else { "s" }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_tab(PanelTab::Problems, cx))),
+            );
+        }
+        if warnings > 0 {
+            changes = changes.child(
+                problem_link(
+                    "bar-warnings",
+                    IconName::TriangleAlert,
+                    colors.yellow,
+                    format!("{warnings} warning{}", if warnings == 1 { "" } else { "s" }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_tab(PanelTab::Problems, cx))),
+            );
+        }
+
+        let schema = self.gvk.as_ref().map(|gvk| {
+            let source = match schema_found {
+                Some(true) if crate::schema::is_builtin_group(&gvk.group) => "built-in",
+                Some(true) => "from CRD",
+                _ if self.cluster.is_some() => "loading",
+                _ => "none",
+            };
+            h_flex()
+                .flex_shrink(1.)
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .gap(u(4.0))
+                .text_size(u(12.0))
+                .text_color(colors.text_faint)
+                .child("Schema:")
                 .child(
+                    div()
+                        .font_family(fonts::MONO)
+                        .text_size(u(11.5))
+                        .child(format!("{}/{}", gvk.api_version(), gvk.kind)),
+                )
+                .child(source)
+        });
+
+        let weak = self.weak();
+        let weak_dry = weak.clone();
+        let dirty = !self.diff.is_empty() || self.pending.is_some();
+        // Nothing to apply until the buffer differs from live (a new or deleted object always
+        // has something to create).
+        let has_changes = self.is_new() || dirty || self.state == LoadState::Gone;
+        let apply_disabled = busy || caps.read_only || !has_changes;
+        h_flex()
+            .h(u(48.0))
+            .flex_none()
+            .pl(u(12.0))
+            .pr(u(14.0))
+            .gap(u(10.0))
+            .border_t_1()
+            .border_color(colors.border_variant)
+            .child(changes)
+            .child(div().flex_1())
+            .children(schema)
+            .when(!self.is_new(), |this| {
+                this.child(
                     Button::new("revert")
                         .ghost()
-                        .icon(IconName::RefreshCw)
-                        .label("Revert")
+                        .label("Discard")
                         .disabled(!dirty)
                         .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
                 )
-                .child(
-                    Button::new("diff")
-                        .icon(IconName::Diff)
-                        .label("Diff vs live")
-                        .on_click(cx.listener(|this, _, _, cx| this.show_tab(PanelTab::Diff, cx))),
-                );
-        }
-        let weak_dry = weak.clone();
-        bar.child(
-            Button::new("dry-run")
-                .icon(IconName::Eye)
-                .label("Dry run")
-                .disabled(busy)
-                .on_click(move |_, window, cx| {
-                    weak_dry
-                        .update(cx, |this, cx| this.run(true, window, cx))
-                        .ok();
-                }),
-        )
-        .child(
-            Button::new("apply")
-                .primary()
-                .icon(IconName::Upload)
-                .label("Apply")
-                .disabled(busy || caps.read_only)
-                .on_click(move |_, window, cx| {
-                    weak.update(cx, |this, cx| this.run(false, window, cx)).ok();
-                }),
-        )
+            })
+            .child(
+                Button::new("dry-run")
+                    .label("Dry run")
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        weak_dry
+                            .update(cx, |this, cx| this.run(true, window, cx))
+                            .ok();
+                    }),
+            )
+            .child(
+                // Default, not primary: the screen's one primary action isn't always Apply,
+                // and it's disabled until there's a diff.
+                Button::new("apply")
+                    .label("Apply")
+                    .kbd("secondary-s")
+                    .disabled(apply_disabled)
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.run(false, window, cx)).ok();
+                    }),
+            )
     }
 
     // ----- Banner -----
@@ -283,60 +427,80 @@ impl YamlEditor {
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let colors = cx.colors().clone();
-        let (icon, color, message, actions): (IconName, Hsla, SharedString, Vec<AnyElement>) =
-            if self.pending.is_some() {
-                (
-                    IconName::TriangleAlert,
-                    colors.yellow,
-                    "Object changed on server".into(),
-                    vec![
-                        Button::new("merge")
-                            .label("Merge")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.merge_pending(window, cx)),
-                            )
-                            .into_any_element(),
-                        Button::new("reload")
-                            .label("Reload")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reload_pending(window, cx)),
-                            )
-                            .into_any_element(),
-                        Button::new("keep")
-                            .ghost()
-                            .label("Keep mine")
-                            .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx)))
-                            .into_any_element(),
-                    ],
-                )
-            } else if self.state == LoadState::Gone {
-                (
-                    IconName::TriangleAlert,
-                    colors.red,
-                    "Deleted on the server. Apply creates it again.".into(),
-                    Vec::new(),
-                )
-            } else if let Some(note) = self.draft_note.clone().filter(|_| self.is_new()) {
-                // Where a draft's text came from (an operator's example…).
-                (IconName::Info, colors.accent, note, Vec::new())
-            } else {
-                // Another crate's note about the object (managed by Argo CD…).
-                let notice = self.edit_notice(cx)?;
-                (IconName::TriangleAlert, colors.yellow, notice, Vec::new())
-            };
+        let (icon, color, soft, message, actions): (
+            IconName,
+            Hsla,
+            Hsla,
+            SharedString,
+            Vec<AnyElement>,
+        ) = if self.pending.is_some() {
+            (
+                IconName::TriangleAlert,
+                colors.yellow,
+                colors.yellow_soft,
+                "Object changed on the server.".into(),
+                vec![
+                    Button::new("merge")
+                        .label("Merge")
+                        .on_click(cx.listener(|this, _, window, cx| this.merge_pending(window, cx)))
+                        .into_any_element(),
+                    Button::new("reload")
+                        .label("Reload")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reload_pending(window, cx)),
+                        )
+                        .into_any_element(),
+                    Button::new("keep")
+                        .ghost()
+                        .label("Keep mine")
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx)))
+                        .into_any_element(),
+                ],
+            )
+        } else if self.state == LoadState::Gone {
+            (
+                IconName::TriangleAlert,
+                colors.red,
+                colors.red_soft,
+                "Deleted on the server. Apply creates it again.".into(),
+                Vec::new(),
+            )
+        } else if let Some(note) = self.draft_note.clone().filter(|_| self.is_new()) {
+            // Where a draft's text came from (an operator's example…).
+            (
+                IconName::Info,
+                colors.accent,
+                colors.accent_soft,
+                note,
+                Vec::new(),
+            )
+        } else {
+            // Another crate's note about the object (managed by Argo CD…).
+            let notice = self.edit_notice(cx)?;
+            (
+                IconName::GitBranch,
+                colors.accent,
+                colors.accent_soft,
+                notice,
+                Vec::new(),
+            )
+        };
         Some(
             h_flex()
                 .flex_none()
-                .h(u(34.0))
-                .px(u(12.0))
+                .mx(u(10.0))
+                .mb(u(10.0))
+                .px(u(10.0))
+                .py(u(8.0))
                 .gap(u(8.0))
-                .bg(color.opacity(0.12))
-                .border_b_1()
-                .border_color(color.opacity(0.35))
-                .text_size(u(12.5))
+                .rounded(u(sizes::RADIUS_CARD))
+                .bg(soft)
+                .border_1()
+                .border_color(color.opacity(0.38))
+                .text_size(u(12.0))
+                .text_color(colors.text_muted)
                 .child(Icon::new(icon).size(14.0).color(color))
-                .child(message)
-                .child(div().flex_1())
+                .child(div().flex_1().min_w_0().child(message))
                 .children(actions)
                 .into_any_element(),
         )
@@ -356,13 +520,16 @@ impl YamlEditor {
             .h_full()
             .bordered(false)
             .font_family(fonts::MONO)
-            .text_size(u(13.0))
-            .bg(colors.background);
+            .text_size(u(12.5))
+            .bg(colors.panel);
         let mut area = div()
             .relative()
             .flex_1()
             .min_h_0()
-            .pt(u(6.0))
+            .pt(u(8.0))
+            .bg(colors.panel)
+            .border_t_1()
+            .border_color(colors.border_variant)
             .child(editor)
             .child(self.render_overlay(window, cx));
         if let Some(message) = placeholder {
@@ -373,8 +540,8 @@ impl YamlEditor {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(colors.background)
-                    .text_color(colors.text_dim)
+                    .bg(colors.panel)
+                    .text_color(colors.text_faint)
                     .child(message),
             );
         }
@@ -400,6 +567,19 @@ impl YamlEditor {
             .iter()
             .filter_map(|(line, m)| line_starts.get(*line).map(|o| (*o, *m)))
             .collect();
+        // Tinted lines: errors red, added lines green (`.yl.e`, `.yl.a`).
+        let mut tinted: Vec<(usize, Hsla)> = markers
+            .iter()
+            .filter(|(_, m)| *m == Marker::Added)
+            .map(|(offset, _)| (*offset, colors.green_soft))
+            .collect();
+        for problem in self.all_problems() {
+            if problem.severity == Severity::Error {
+                let start = parse::line_range(&text, problem.range.start.min(text.len())).start;
+                tinted.retain(|(o, _)| *o != start);
+                tinted.push((start, colors.red_soft));
+            }
+        }
         // One message per line: the most severe.
         let mut messages: Vec<(usize, Severity, String)> = Vec::new();
         for problem in self.all_problems() {
@@ -445,6 +625,18 @@ impl YamlEditor {
                     return;
                 };
                 let mut quads = Vec::new();
+                for (offset, color) in &tinted {
+                    let Some(at) = state.range_to_bounds(&(*offset..*offset)) else {
+                        continue;
+                    };
+                    quads.push(fill(
+                        Bounds::new(
+                            point(bounds.origin.x, at.origin.y),
+                            size(bounds.size.width, line_height),
+                        ),
+                        *color,
+                    ));
+                }
                 for (offset, marker) in &markers {
                     let Some(at) = state.range_to_bounds(&(*offset..*offset)) else {
                         continue;
@@ -494,7 +686,26 @@ impl YamlEditor {
                         continue;
                     };
                     let origin = point(at.origin.x + u(24.0).to_pixels(rem), at.origin.y);
-                    let label: SharedString = label.clone().into();
+                    // Ellipsized at the editor's right edge (never cut mid-glyph).
+                    let room =
+                        bounds.origin.x + bounds.size.width - origin.x - u(12.0).to_pixels(rem);
+                    let mut label: SharedString = label.clone().into();
+                    if shape(window, &label, colors.text_dim).width > room {
+                        let chars: Vec<char> = label.chars().collect();
+                        let mut keep = chars.len();
+                        while keep > 0 {
+                            keep -= 1;
+                            let cut: SharedString =
+                                format!("{}…", chars[..keep].iter().collect::<String>()).into();
+                            if shape(window, &cut, colors.text_dim).width <= room {
+                                label = cut;
+                                break;
+                            }
+                        }
+                        if keep == 0 {
+                            continue;
+                        }
+                    }
                     if *clickable {
                         let width = shape(window, &label, colors.text_dim).width;
                         lens_hits.push(Bounds::new(origin, size(width, line_height)));
@@ -506,9 +717,9 @@ impl YamlEditor {
                         continue;
                     };
                     let (bg, fg) = match severity {
-                        Severity::Error => (rgb(0x4a2f33).into(), rgb(0xf0b4b8).into()),
-                        Severity::Warning => (rgb(0x4a4230).into(), colors.yellow),
-                        Severity::Info => (colors.chip_background, colors.text_muted),
+                        Severity::Error => (colors.red_soft, colors.red),
+                        Severity::Warning => (colors.yellow_soft, colors.yellow),
+                        Severity::Info => (colors.grey_soft, colors.text_muted),
                     };
                     let message: String = message.chars().take(160).collect();
                     let origin = point(at.origin.x + u(18.0).to_pixels(rem), at.origin.y);
@@ -527,7 +738,7 @@ impl YamlEditor {
                                 point(origin.x, y),
                                 size(shaped.width + pad * 2., small * 1.5),
                             );
-                            window.paint_quad(fill(pill_bounds, bg).corner_radii(px(3.)));
+                            window.paint_quad(fill(pill_bounds, bg).corner_radii(px(5.)));
                         }
                         let x = if pill { origin.x + pad } else { origin.x };
                         shaped
@@ -575,13 +786,13 @@ impl YamlEditor {
         let mut templates = h_flex().flex_wrap().gap(u(6.0));
         for (ix, template) in TEMPLATES.iter().enumerate() {
             templates = templates.child(
-                div()
-                    .id(("template", ix))
-                    .cursor_pointer()
+                Button::new(("template", ix))
+                    .small()
+                    .icon(IconName::FilePlus)
+                    .label(template.title)
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.start_template(ix, window, cx)),
-                    )
-                    .child(Chip::new(template.title).icon(IconName::FilePlus)),
+                    ),
             );
         }
         let mut list = v_flex().gap(u(1.0));
@@ -592,7 +803,7 @@ impl YamlEditor {
                     .h(u(26.0))
                     .px(u(8.0))
                     .gap(u(8.0))
-                    .rounded(u(4.0))
+                    .rounded(u(6.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover))
                     .when(ix == 0, |this| this.bg(colors.selection))
@@ -636,7 +847,7 @@ impl YamlEditor {
                     .bg(colors.panel)
                     .border_1()
                     .border_color(colors.border)
-                    .rounded(u(8.0))
+                    .rounded(u(sizes::RADIUS_PANEL))
                     .shadow_lg()
                     .child(
                         h_flex()
@@ -670,7 +881,7 @@ impl YamlEditor {
                             .px(u(8.0))
                             .flex()
                             .items_center()
-                            .rounded(u(5.0))
+                            .rounded(u(sizes::RADIUS))
                             .bg(colors.input_background)
                             .border_1()
                             .border_color(colors.border)
@@ -685,158 +896,105 @@ impl YamlEditor {
 
     // ----- Bottom panel -----
 
+    /// The bottom panel: the view bar's Segmented picks what it shows, so its header is only the
+    /// title and the side-by-side and close buttons (no second tab row).
     fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let problems = self.all_problems().len();
-        let tab = |id: &'static str,
-                   icon: IconName,
-                   icon_color: Hsla,
-                   label: SharedString,
-                   which: PanelTab,
-                   badge: Option<usize>,
-                   cx: &mut Context<Self>| {
-            let active = self.panel_tab == which;
-            h_flex()
-                .id(id)
-                .h_full()
-                .px(u(12.0))
-                .gap(u(6.0))
-                .cursor_pointer()
-                .text_size(u(12.5))
-                .text_color(if active {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .when(active, |this| {
-                    this.bg(colors.background)
-                        .border_t_1()
-                        .border_color(colors.accent)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(which, cx)))
-                .child(Icon::new(icon).size(13.0).color(icon_color))
-                .child(label)
-                .when_some(badge.filter(|n| *n > 0), |this, n| {
-                    this.child(Chip::new(n.to_string()))
-                })
-        };
         let side_by_side = Settings::get::<YamlSettings>(cx).side_by_side_diff;
-        let mut tabs = h_flex()
-            .h(u(32.0))
-            .flex_none()
-            .bg(colors.panel)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(tab(
-                "tab-diff",
-                IconName::Diff,
-                colors.accent,
-                "Diff vs live".into(),
-                PanelTab::Diff,
-                None,
-                cx,
-            ))
-            .child(tab(
-                "tab-problems",
-                IconName::CircleX,
-                colors.red,
-                "Problems".into(),
-                PanelTab::Problems,
-                Some(problems),
-                cx,
-            ))
-            .child(tab(
-                "tab-history",
-                IconName::Clock,
-                colors.text_dim,
-                "Revision history".into(),
-                PanelTab::History,
-                None,
-                cx,
-            ));
-        if !self.results.is_empty() {
-            let label = if self.results_dry_run {
-                "Dry run"
-            } else {
-                "Apply"
-            };
-            tabs = tabs.child(tab(
-                "tab-results",
-                IconName::CircleCheck,
-                colors.green,
-                label.into(),
-                PanelTab::Results,
-                None,
-                cx,
-            ));
-        }
-        tabs = tabs
-            .child(div().flex_1())
-            .when(self.panel_tab == PanelTab::Diff, |this| {
-                this.child(
-                    IconButton::new("side-by-side", IconName::Columns)
-                        .toggled(side_by_side)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(ToggleSideBySide), cx)
-                        }),
-                )
-            })
-            .child(
-                IconButton::new("close-panel", IconName::X).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.panel_open = false;
-                        cx.notify();
-                    },
-                )),
+        // No changes: a one-line bar instead of an empty pane.
+        let collapsed = self.panel_tab == PanelTab::Diff && !self.is_new() && self.diff.is_empty();
+        let title: SharedString = match self.panel_tab {
+            PanelTab::Diff if collapsed => "Diff vs live · no changes".into(),
+            PanelTab::Diff => "Diff vs live".into(),
+            PanelTab::Problems => match self.all_problems().len() {
+                0 => "Problems".into(),
+                n => format!("Problems ({n})").into(),
+            },
+            PanelTab::History => "Revision history".into(),
+            PanelTab::Results if self.results_dry_run => "Dry run results".into(),
+            PanelTab::Results => "Apply results".into(),
+        };
+        let mut header = PanelHeader::new(title).bordered();
+        if self.panel_tab == PanelTab::Diff && !collapsed {
+            header = header.end_child(
+                IconButton::new("side-by-side", IconName::Columns)
+                    .toggled(side_by_side)
+                    .tooltip("Side by side")
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleSideBySide), cx)
+                    }),
             );
-        let body = match self.panel_tab {
+        }
+        header = header.end_child(
+            IconButton::new("close-panel", IconName::X)
+                .tooltip("Close")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.panel_open = false;
+                    cx.notify();
+                })),
+        );
+        if collapsed {
+            return v_flex()
+                .flex_none()
+                .border_t_1()
+                .border_color(colors.border_variant)
+                .child(header);
+        }
+        let (body, filled) = match self.panel_tab {
             PanelTab::Diff => self.render_diff(side_by_side, cx),
             PanelTab::Problems => self.render_problems(cx),
             PanelTab::History => self.render_history(cx),
-            PanelTab::Results => self.render_results(cx),
+            PanelTab::Results => (self.render_results(cx), true),
         };
         v_flex()
             .h(u(PANEL_HEIGHT))
             .flex_none()
             .border_t_1()
-            .border_color(colors.border)
-            .child(tabs)
-            .child(
+            .border_color(colors.border_variant)
+            .child(header)
+            .child(if filled {
                 div()
                     .id("panel-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .py(u(6.0))
-                    .child(body),
-            )
+                    .child(body)
+                    .into_any_element()
+            } else {
+                // A full-panel empty state, centred in the space under the header.
+                v_flex().flex_1().min_h_0().child(body).into_any_element()
+            })
     }
 
-    fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-        div()
-            .px(u(14.0))
-            .py(u(8.0))
-            .text_size(u(12.5))
-            .text_color(colors.text_dim)
-            .child(message.into())
-            .into_any_element()
+    fn empty(message: impl Into<SharedString>) -> AnyElement {
+        EmptyState::new(message).into_any_element()
     }
 
-    fn render_diff(&self, side_by_side: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A bottom-panel body that is only an empty state (`false`: not a scrolling list).
+    fn panel_empty(message: impl Into<SharedString>) -> (AnyElement, bool) {
+        (Self::empty(message), false)
+    }
+
+    fn render_diff(&self, side_by_side: bool, cx: &mut Context<Self>) -> (AnyElement, bool) {
         let colors = cx.colors().clone();
         if self.is_new() {
-            return Self::empty(
+            return Self::panel_empty(
                 "A new resource: nothing to compare yet. Dry run validates it against the server.",
-                &colors,
             );
         }
         if self.diff.is_empty() {
-            return Self::empty("No changes vs live.", &colors);
+            return (
+                EmptyState::new("No changes vs live")
+                    .icon(IconName::Diff)
+                    .into_any_element(),
+                false,
+            );
         }
-        diff_view(&self.diff, side_by_side, &colors)
+        (diff_view(&self.diff, side_by_side, &colors), true)
     }
 
-    fn render_problems(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_problems(&self, cx: &mut Context<Self>) -> (AnyElement, bool) {
         let colors = cx.colors().clone();
         let problems = self.all_problems();
         if problems.is_empty() {
@@ -845,7 +1003,7 @@ impl YamlEditor {
             } else {
                 "No problems. Schema validation is off."
             };
-            return Self::empty(message, &colors);
+            return Self::panel_empty(message);
         }
         let text = self.text(cx);
         let mut list = v_flex();
@@ -899,13 +1057,13 @@ impl YamlEditor {
                     ),
             );
         }
-        list.into_any_element()
+        (list.into_any_element(), true)
     }
 
-    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&self, cx: &mut Context<Self>) -> (AnyElement, bool) {
         let colors = cx.colors().clone();
         if self.is_new() {
-            return Self::empty("Revisions appear once the object exists.", &colors);
+            return Self::panel_empty("Revisions appear once the object exists.");
         }
         let now = jiff::Timestamp::now();
         let age = |ts: Option<&str>| {
@@ -920,10 +1078,10 @@ impl YamlEditor {
         let mut list = v_flex();
         if self.has_workload_history() {
             match &self.revisions {
-                None => return Self::empty("Loading revisions…", &colors),
-                Some(Err(err)) => return Self::empty(err.clone(), &colors),
+                None => return Self::panel_empty("Loading revisions…"),
+                Some(Err(err)) => return Self::panel_empty(err.clone()),
                 Some(Ok(revisions)) if revisions.is_empty() => {
-                    return Self::empty("No revisions.", &colors);
+                    return Self::panel_empty("No revisions.");
                 }
                 Some(Ok(revisions)) => {
                     for (ix, revision) in revisions.iter().enumerate() {
@@ -943,9 +1101,7 @@ impl YamlEditor {
                                         .child(format!("#{number}")),
                                 )
                                 .child(if revision.current {
-                                    Chip::new("current")
-                                        .text_color(colors.green)
-                                        .into_any_element()
+                                    Pill::new("current", Tone::Good).into_any_element()
                                 } else {
                                     div().w(u(58.0)).into_any_element()
                                 })
@@ -988,12 +1144,11 @@ impl YamlEditor {
                     }
                 }
             }
-            return list.into_any_element();
+            return (list.into_any_element(), true);
         }
         if self.local_history.is_empty() {
-            return Self::empty(
+            return Self::panel_empty(
                 "No applies from Kubyl yet. Kubyl keeps the last versions it applied (never Secrets).",
-                &colors,
             );
         }
         let buffer = self.text(cx);
@@ -1030,7 +1185,7 @@ impl YamlEditor {
                     ),
             );
         }
-        list.into_any_element()
+        (list.into_any_element(), true)
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1116,124 +1271,73 @@ impl YamlEditor {
                     }
                 }
                 None => {
-                    outline = outline.child(Self::empty("No schema for this kind.", &colors));
+                    outline = outline.child(Self::empty("No schema for this kind."));
                 }
             },
             (None, _) => {
-                outline = outline.child(Self::empty("Pick a kind to see its schema.", &colors));
+                outline = outline.child(Self::empty("Pick a kind to see its schema."));
             }
             _ => {}
         }
 
         let settings = Settings::get::<YamlSettings>(cx).clone();
-        let pill = |id: &'static str, icon: IconName, color: Hsla, label: String| {
-            h_flex()
-                .id(id)
-                .gap(u(6.0))
-                .px(u(8.0))
-                .h(u(22.0))
-                .rounded(u(11.0))
-                .bg(colors.chip_background)
-                .cursor_pointer()
-                .hover(|s| s.bg(colors.hover))
-                .text_size(u(12.0))
-                .text_color(colors.text_muted)
-                .child(Icon::new(icon).size(12.0).color(color))
-                .child(label)
+        // Settings rows in a card, like the Clusters view's Loading section.
+        let setting = |row: gpui::Div, first: bool| {
+            row.px(u(11.0)).py(u(6.0)).when(!first, |this| {
+                this.border_t_1().border_color(colors.border_variant)
+            })
         };
-        let mut editor_section = v_flex().items_start().gap(u(6.0)).child(
-            pill(
-                "pill-validate",
-                if settings.validate {
-                    IconName::CircleCheck
-                } else {
-                    IconName::CircleX
-                },
-                if settings.validate {
-                    colors.green
-                } else {
-                    colors.text_dim
-                },
-                format!(
-                    "Schema validation {}",
-                    if settings.validate { "on" } else { "off" }
-                ),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                Settings::update::<YamlSettings>(cx, |s| s.validate = !s.validate);
-                this.schedule_analysis(cx);
-            })),
-        );
-        if !self.is_new() {
-            editor_section = editor_section.child(
-                pill(
-                    "pill-managed",
-                    IconName::Eye,
-                    colors.text_dim,
-                    if self.options.hide_managed_fields {
-                        "Hide managedFields".into()
-                    } else {
-                        "Show managedFields".into()
+        let mut editor_section = kubyl_ui::card(&colors).flex_none().child(setting(
+            switch_row(
+                "Schema validation",
+                None,
+                Toggle::new("toggle-validate", settings.validate).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        Settings::update::<YamlSettings>(cx, |s| s.validate = !s.validate);
+                        this.schedule_analysis(cx);
                     },
-                )
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_managed_fields(window, cx)),
+                )),
+                &colors,
+            ),
+            true,
+        ));
+        if !self.is_new() {
+            editor_section = editor_section.child(setting(
+                switch_row(
+                    "Hide managedFields",
+                    None,
+                    Toggle::new("toggle-managed", self.options.hide_managed_fields).on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_managed_fields(window, cx)),
+                    ),
+                    &colors,
                 ),
-            );
+                false,
+            ));
         }
         if let Some(values) = &self.secret {
-            let route_key = values.route_key.is_some();
-            editor_section = editor_section.child(
-                pill(
-                    "pill-secrets",
-                    IconName::Key,
-                    colors.yellow,
-                    match (self.options.reveal_secrets, route_key) {
-                        (true, false) => "Mask secret values".into(),
-                        (false, false) => "Reveal secret values".into(),
-                        (true, true) => "Mask the TLS key".into(),
-                        (false, true) => "Reveal the TLS key".into(),
-                    },
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_secrets(window, cx))),
-            );
-        }
-        editor_section = editor_section.child(
-            pill(
-                "pill-prod",
-                IconName::Shield,
-                if settings.confirm_apply_on_prod {
-                    colors.yellow
-                } else {
-                    colors.text_dim
-                },
-                format!(
-                    "Confirm apply on PROD{}",
-                    if settings.confirm_apply_on_prod {
-                        ""
-                    } else {
-                        " (off)"
-                    }
+            let label = if values.route_key.is_some() {
+                "Reveal the TLS key"
+            } else {
+                "Reveal secret values"
+            };
+            editor_section = editor_section.child(setting(
+                switch_row(
+                    label,
+                    None,
+                    Toggle::new("toggle-secrets", self.options.reveal_secrets).on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_secrets(window, cx)),
+                    ),
+                    &colors,
                 ),
-            )
-            .on_click(cx.listener(|_, _, _, cx| {
-                Settings::update::<YamlSettings>(cx, |s| {
-                    s.confirm_apply_on_prod = !s.confirm_apply_on_prod
-                });
-                cx.notify();
-            })),
-        );
+                false,
+            ));
+        }
 
-        let section_title = |title: &'static str| {
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .mb(u(6.0))
-                .child(title.to_uppercase())
-        };
-        let mut related = v_flex().gap(u(2.0));
-        for (ix, item) in self.related.iter().enumerate() {
+        let card = || kubyl_ui::card(&colors).flex_none().text_size(u(12.0));
+        let mut related = card();
+        let related_count = self.related.len().min(MAX_RELATED_ROWS);
+        let related_more = self.related.len() - related_count;
+        for (ix, item) in self.related.iter().take(related_count).enumerate() {
             let icon = match item.relation {
                 "Secret" | "Pull secret" | "TLS secret" => IconName::Key,
                 "Issuer" => IconName::Shield,
@@ -1243,10 +1347,15 @@ impl YamlEditor {
             related = related.child(
                 h_flex()
                     .id(("related", ix))
+                    .h(u(30.0))
+                    .px(u(12.0))
                     .gap(u(8.0))
-                    .py(u(3.0))
-                    .text_size(u(12.0))
-                    .when(target.is_some(), |this| this.cursor_pointer())
+                    .when(ix + 1 < related_count || related_more > 0, |this| {
+                        this.border_b_1().border_color(colors.border_variant)
+                    })
+                    .when(target.is_some(), |this| {
+                        this.cursor_pointer().hover(|s| s.bg(colors.hover))
+                    })
                     .on_click(move |_, window, cx| {
                         if let Some(target) = target.clone() {
                             window.dispatch_action(
@@ -1258,16 +1367,78 @@ impl YamlEditor {
                             );
                         }
                     })
-                    .child(Icon::new(icon).size(13.0).color(colors.text_dim))
+                    .child(Icon::new(icon).size(13.0).color(colors.text_faint))
                     .child(
                         div()
+                            .w(u(96.0))
+                            .flex_none()
+                            .truncate()
+                            .text_color(colors.text_faint)
+                            .child(item.relation),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .font_family(fonts::MONO)
                             .text_size(u(11.5))
                             .text_color(colors.accent)
                             .truncate()
                             .child(item.title.to_lowercase().replacen(' ', "/", 1)),
-                    )
-                    .child(div().text_color(colors.text_dim).child(item.relation)),
+                    ),
+            );
+        }
+
+        if related_more > 0 {
+            related = related.child(
+                div()
+                    .px(u(12.0))
+                    .py(u(6.0))
+                    .text_color(colors.text_faint)
+                    .child(format!("{related_more} more")),
+            );
+        }
+
+        let checks = self.render_checks(schema_doc.is_some(), cx);
+        let summary: Vec<String> = self.diff.summary.iter().take(8).cloned().collect();
+        let more = self.diff.summary.len().saturating_sub(summary.len());
+        let impact_count = summary.len();
+        let mut impact = card();
+        for (ix, line) in summary.into_iter().enumerate() {
+            let (sign, rest) = line.split_at(line.find(' ').unwrap_or(0));
+            let color = match sign {
+                "+" => colors.green,
+                "-" => colors.red,
+                _ => colors.accent,
+            };
+            impact = impact.child(
+                h_flex()
+                    .h(u(28.0))
+                    .px(u(12.0))
+                    .gap(u(8.0))
+                    .when(ix + 1 < impact_count || more > 0, |this| {
+                        this.border_b_1().border_color(colors.border_variant)
+                    })
+                    .font_family(fonts::MONO)
+                    .text_size(u(11.5))
+                    .child(div().w(u(10.0)).text_color(color).child(sign.to_string()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors.text)
+                            .child(rest.trim().to_string()),
+                    ),
+            );
+        }
+        if more > 0 {
+            impact = impact.child(
+                div()
+                    .px(u(12.0))
+                    .py(u(6.0))
+                    .text_color(colors.text_faint)
+                    .child(format!("{more} more in the diff")),
             );
         }
 
@@ -1277,57 +1448,299 @@ impl YamlEditor {
             .h_full()
             .bg(colors.panel)
             .border_l_1()
-            .border_color(colors.border)
-            .child(
-                h_flex()
-                    .h(u(sizes::PANEL_HEADER))
-                    .flex_none()
-                    .px(u(12.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Schema"),
-                    )
-                    .child(
-                        div()
-                            .text_size(u(11.5))
-                            .text_color(colors.text_dim)
-                            .child(source),
-                    ),
-            )
-            .child(
-                div()
-                    .id("outline")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(outline),
-            )
-            .when(!self.related.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .flex_none()
-                        .px(u(12.0))
-                        .py(u(10.0))
-                        .border_t_1()
-                        .border_color(colors.border_variant)
-                        .child(section_title("Related objects"))
-                        .child(related),
-                )
-            })
+            .border_color(colors.border_variant)
             .child(
                 v_flex()
                     .flex_none()
-                    .px(u(12.0))
-                    .py(u(10.0))
+                    .px(u(10.0))
+                    .pb(u(4.0))
+                    .child(
+                        h_flex()
+                            .h(u(36.0))
+                            .px(u(4.0))
+                            .gap(u(6.0))
+                            .text_size(u(11.5))
+                            .text_color(colors.text_faint)
+                            .child(
+                                Icon::new(IconName::Shield)
+                                    .size(12.0)
+                                    .color(colors.text_faint),
+                            )
+                            .child("Pre-apply checks"),
+                    )
+                    .child(checks)
+                    .when(impact_count > 0, |this| {
+                        this.child(
+                            div()
+                                .pt(u(12.0))
+                                .child(Section::new("impact", "Impact").child(impact)),
+                        )
+                    })
+                    .when(related_count > 0, |this| {
+                        this.child(
+                            div()
+                                .pt(u(12.0))
+                                .child(Section::new("related", "Related objects").child(related)),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px(u(14.0))
+                    .pt(u(12.0))
+                    .pb(u(4.0))
+                    .gap(u(6.0))
+                    .text_size(u(11.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text_faint)
+                            .child("Schema"),
+                    )
+                    .child(div().text_color(colors.text_faint).child(source)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("outline")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(outline),
+                    )
+                    // Rows fade out above the Editor section instead of being cut mid-row.
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(u(16.0))
+                            .bg(gpui::linear_gradient(
+                                0.,
+                                gpui::linear_color_stop(colors.panel, 0.),
+                                gpui::linear_color_stop(colors.panel.opacity(0.), 1.),
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px(u(14.0))
+                    .pb(u(12.0))
                     .border_t_1()
                     .border_color(colors.border_variant)
-                    .child(section_title("Editor"))
-                    .child(editor_section),
+                    .pt(u(12.0))
+                    .child(Section::new("editor", "Editor").child(editor_section)),
             )
+    }
+
+    /// The pre-apply check list (`.chk`): syntax, schema, server dry run, edit notices.
+    fn render_checks(&self, has_schema: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let text = self.text(cx);
+        let validate = Settings::get::<YamlSettings>(cx).validate;
+        #[derive(Clone, Copy)]
+        enum Tone {
+            Ok,
+            Err,
+            Warn,
+            Idle,
+        }
+        let problems = self.all_problems();
+        let first_line = |source: Source| {
+            problems
+                .iter()
+                .filter(|p| p.source == source && p.severity == Severity::Error)
+                .map(|p| parse::line_of(&text, p.range.start) + 1)
+                .min()
+        };
+        let count = |source: Source, severity: Severity| {
+            problems
+                .iter()
+                .filter(|p| p.source == source && p.severity == severity)
+                .count()
+        };
+        let errors = |n: usize, line: Option<usize>| {
+            let mut s = format!("{n} error{}", if n == 1 { "" } else { "s" });
+            if let Some(line) = line {
+                s.push_str(&format!(" · line {line}"));
+            }
+            s
+        };
+        let mut rows: Vec<(Tone, SharedString, String, Option<PanelTab>)> = Vec::new();
+
+        let syntax = count(Source::Syntax, Severity::Error);
+        rows.push(if syntax == 0 {
+            (Tone::Ok, "YAML syntax".into(), "valid".into(), None)
+        } else {
+            (
+                Tone::Err,
+                "YAML syntax".into(),
+                errors(syntax, first_line(Source::Syntax)),
+                Some(PanelTab::Problems),
+            )
+        });
+
+        let schema_errors = count(Source::Schema, Severity::Error);
+        let schema_warnings = count(Source::Schema, Severity::Warning);
+        rows.push(if !validate {
+            (
+                Tone::Idle,
+                "OpenAPI schema".into(),
+                "validation off".into(),
+                None,
+            )
+        } else if self.gvk.is_none() {
+            (
+                Tone::Idle,
+                "OpenAPI schema".into(),
+                "no kind yet".into(),
+                None,
+            )
+        } else if !has_schema {
+            let note = if self.cluster.is_some() {
+                "loading the schema…"
+            } else {
+                "no schema"
+            };
+            (Tone::Idle, "OpenAPI schema".into(), note.into(), None)
+        } else if schema_errors > 0 {
+            (
+                Tone::Err,
+                "OpenAPI schema".into(),
+                errors(schema_errors, first_line(Source::Schema)),
+                Some(PanelTab::Problems),
+            )
+        } else if schema_warnings > 0 {
+            (
+                Tone::Warn,
+                "OpenAPI schema".into(),
+                format!(
+                    "{schema_warnings} warning{}",
+                    if schema_warnings == 1 { "" } else { "s" }
+                ),
+                Some(PanelTab::Problems),
+            )
+        } else {
+            (Tone::Ok, "OpenAPI schema".into(), "valid".into(), None)
+        });
+
+        let title: SharedString = if !self.results.is_empty() && !self.results_dry_run {
+            "Last apply".into()
+        } else {
+            "Server dry run".into()
+        };
+        let failed = self
+            .results
+            .iter()
+            .filter(|r| matches!(r.outcome, Outcome::Failed { .. }))
+            .count();
+        let conflicts = self
+            .results
+            .iter()
+            .filter(|r| matches!(r.outcome, Outcome::Conflicts(_)))
+            .count();
+        rows.push(if self.busy.is_some() {
+            (Tone::Idle, title, "running…".into(), None)
+        } else if self.results.is_empty() {
+            let note = if syntax + schema_errors > 0 {
+                "waiting for a valid schema"
+            } else {
+                "not run yet"
+            };
+            (Tone::Idle, title, note.into(), None)
+        } else if failed > 0 {
+            (
+                Tone::Err,
+                title,
+                format!("{failed} rejected by the server"),
+                Some(PanelTab::Results),
+            )
+        } else if conflicts > 0 {
+            (
+                Tone::Warn,
+                title,
+                format!("{conflicts} with field conflicts"),
+                Some(PanelTab::Results),
+            )
+        } else {
+            let note = if self.results_dry_run {
+                "accepted by the server"
+            } else {
+                "applied"
+            };
+            (Tone::Ok, title, note.into(), Some(PanelTab::Results))
+        });
+
+        if let Some(notice) = self.edit_notice(cx) {
+            let (head, rest) = match notice.split_once(": ") {
+                Some((head, rest)) => (head.to_string(), rest.to_string()),
+                None => ("Managed elsewhere".to_string(), notice.to_string()),
+            };
+            rows.push((Tone::Warn, head.into(), rest, None));
+        }
+
+        let total = rows.len();
+        let weak = self.weak();
+        v_flex().children(rows.into_iter().enumerate().map(
+            move |(ix, (tone, title, note, tab))| {
+                let (bg, fg, glyph) = match tone {
+                    Tone::Ok => (colors.green_soft, colors.green, IconName::Check),
+                    Tone::Err => (colors.red_soft, colors.red, IconName::X),
+                    Tone::Warn => (colors.yellow_soft, colors.yellow, IconName::TriangleAlert),
+                    Tone::Idle => (colors.grey_soft, colors.grey, IconName::Minus),
+                };
+                let weak = weak.clone();
+                h_flex()
+                    .id(("check", ix))
+                    .px(u(6.0))
+                    .py(u(9.0))
+                    .gap(u(10.0))
+                    .when(ix + 1 < total, |this| {
+                        this.border_b_1().border_color(colors.border_variant)
+                    })
+                    .when(tab.is_some(), |this| {
+                        this.cursor_pointer().hover(|s| s.bg(colors.hover))
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(tab) = tab {
+                            weak.update(cx, |this, cx| this.show_tab(tab, cx)).ok();
+                        }
+                    })
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .size(u(22.0))
+                            .justify_center()
+                            .rounded_full()
+                            .bg(bg)
+                            .child(Icon::new(glyph).size(11.0).color(fg)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(u(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(u(11.5))
+                                    .text_color(colors.text_faint)
+                                    .child(note),
+                            ),
+                    )
+            },
+        ))
     }
 
     fn outline_rows<'a>(
@@ -1473,10 +1886,10 @@ struct OutlineRow {
 /// A diff's hunks as the editor's Diff panel shows them (unified or side by side), for other
 /// views that compare two renderings of an object (Argo CD's desired vs live).
 pub fn diff_view(line_diff: &LineDiff, side_by_side: bool, colors: &Colors) -> AnyElement {
-    let removed_bg: Hsla = rgb(0x3a2e31).into();
-    let removed_fg: Hsla = rgb(0xe7a9ad).into();
-    let added_bg: Hsla = rgb(0x2d3a2c).into();
-    let added_fg: Hsla = rgb(0xbfd9a6).into();
+    let removed_bg = colors.red_soft;
+    let removed_fg = colors.red;
+    let added_bg = colors.green_soft;
+    let added_fg = colors.green;
     let mut out = v_flex()
         .font_family(fonts::MONO)
         .text_size(u(12.5))

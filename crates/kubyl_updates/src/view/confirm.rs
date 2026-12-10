@@ -15,7 +15,8 @@ use kubyl_ui::{ActiveColors, Button, Colors, Icon, IconName, ProdBadge, fonts, h
 use crate::check::{Check, CheckStatus, Counts};
 use crate::model::{Plan, ProviderKind, Scope};
 use crate::service::Updates;
-use crate::view::widgets::{kv, kv_mono, status_icon};
+use crate::view::widgets::status_icon;
+use kubyl_ui::{KvList, kv_mono, sizes};
 
 /// Opens the confirmation of `plan`. `checks`: the pre-flight results of its target, if run.
 pub fn open(
@@ -282,13 +283,13 @@ fn checkbox(id: impl Into<gpui::ElementId>, on: bool, colors: &Colors) -> impl I
         .flex_none()
         .mt(u(2.0))
         .size(u(14.0))
-        .rounded(u(3.0))
+        .rounded(u(4.0))
         .flex()
         .items_center()
         .justify_center()
         .map(|this| {
             if on {
-                this.bg(colors.accent).child(
+                this.bg(colors.accent_strong).child(
                     Icon::new(IconName::Check)
                         .size(10.0)
                         .color(colors.on_accent),
@@ -329,77 +330,62 @@ impl Render for ConfirmDialog {
         let channel = matches!(plan.scope, Scope::Channel(_));
         let busy = Updates::global(cx).is_some_and(|u| u.read(cx).busy(&self.cluster).is_some());
         let label_width = 104.0;
-        let mut body = v_flex()
-            .p(u(16.0))
-            .gap(u(10.0))
-            .child(kv(
-                "Cluster",
-                h_flex()
-                    .gap(u(6.0))
-                    .child(kv_mono(name.clone()))
-                    // Dialog text can't be selected.
-                    .child({
-                        let copy = name.to_string();
-                        kubyl_ui::IconButton::new("cluster-copy", IconName::Copy)
-                            .icon_size(11.0)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
-                            })
-                    }),
-                label_width,
-                &colors,
-            ))
-            .child(kv(
-                "Provider",
-                div().child(self.provider.label()),
-                label_width,
-                &colors,
-            ))
-            .child(kv(
-                "From → To",
-                h_flex()
-                    .gap(u(6.0))
-                    .flex_wrap()
-                    .child(
+        let mut body = v_flex().p(u(16.0)).gap(u(10.0)).child(
+            KvList::new()
+                .label_width(label_width)
+                .row(
+                    "Cluster",
+                    h_flex()
+                        .gap(u(6.0))
+                        .child(kv_mono("cluster-name", name.clone()))
+                        // Dialog text can't be selected.
+                        .child({
+                            let copy = name.to_string();
+                            kubyl_ui::IconButton::new("cluster-copy", IconName::Copy)
+                                .icon_size(11.0)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy.clone(),
+                                    ))
+                                })
+                        }),
+                )
+                .row("Provider", div().child(self.provider.label()))
+                .row(
+                    "From → To",
+                    h_flex()
+                        .gap(u(6.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.0))
+                                .child(format!("{} →", plan.from)),
+                        )
+                        .child(
+                            div()
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.0))
+                                .text_color(colors.accent)
+                                .child(plan.to.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors.text_dim)
+                                .child(format!("({})", plan.kind_label)),
+                        ),
+                )
+                .row(
+                    "What changes",
+                    v_flex().gap(u(3.0)).children(plan.changes.iter().map(|c| {
                         div()
                             .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .child(format!("{} →", plan.from)),
-                    )
-                    .child(
-                        div()
-                            .font_family(fonts::MONO)
-                            .text_size(u(12.0))
-                            .text_color(colors.accent)
-                            .child(plan.to.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_color(colors.text_dim)
-                            .child(format!("({})", plan.kind_label)),
-                    ),
-                label_width,
-                &colors,
-            ))
-            .child(kv(
-                "What changes",
-                v_flex().gap(u(3.0)).children(plan.changes.iter().map(|c| {
-                    div()
-                        .font_family(fonts::MONO)
-                        .text_size(u(11.5))
-                        .child(c.clone())
-                })),
-                label_width,
-                &colors,
-            ));
-        if !channel {
-            body = body.child(kv(
-                "Checks",
-                self.checks_block(&colors),
-                label_width,
-                &colors,
-            ));
-        }
+                            .text_size(u(11.5))
+                            .child(c.clone())
+                    })),
+                )
+                .row_opt("Checks", (!channel).then(|| self.checks_block(&colors))),
+        );
         for note in &plan.notes {
             body = body.child(
                 h_flex()
@@ -545,11 +531,11 @@ impl Render for ConfirmDialog {
                     .child(
                         div()
                             .key_context("UpdatesConfirm")
-                            .h(u(30.0))
+                            .h(u(sizes::CONTROL))
                             .px(u(8.0))
                             .flex()
                             .items_center()
-                            .rounded(u(5.0))
+                            .rounded(u(sizes::RADIUS))
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.input_background)

@@ -4,7 +4,10 @@
 use gpui::{AnyElement, Context, FontWeight, IntoElement, SharedString, div, prelude::*};
 use jiff::Timestamp;
 use kubyl_metrics::prometheus::PromError;
-use kubyl_ui::{ActiveColors, Colors, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Colors, EmptyState, IconName, KvList, Section, fonts, h_flex, padded_card, sizes,
+    u, v_flex,
+};
 
 use super::{PrometheusView, widgets};
 use crate::model::{Health, Stat, Tsdb};
@@ -21,10 +24,11 @@ impl PrometheusView {
         let colors = cx.colors().clone();
         let Some(overview) = self.overview.data.clone() else {
             return match &self.overview.error {
-                Some(error) => {
-                    widgets::empty(format!("Couldn't read the status: {error}"), &colors)
-                }
-                None => widgets::empty("Loading status…", &colors),
+                Some(error) => EmptyState::new("Couldn't read the status")
+                    .icon(IconName::TriangleAlert)
+                    .hint(error.to_string())
+                    .into_any_element(),
+                None => EmptyState::new("Loading status…").into_any_element(),
             };
         };
         let now = Timestamp::now();
@@ -155,15 +159,24 @@ impl PrometheusView {
                 }
             }
         }
-        let server_section =
-            widgets::section("Server", &colors).child(widgets::kv(server, &colors));
+        let server_section = Section::new("server", "Server").child(
+            server
+                .into_iter()
+                .fold(KvList::new().label_width(116.0), |list, (k, v)| {
+                    list.row(k, v)
+                }),
+        );
 
         // TSDB.
         let tsdb_sections: Vec<AnyElement> = match &overview.tsdb {
             Some(Ok(tsdb)) => tsdb_sections(tsdb, &colors),
             Some(Err(err)) => vec![
-                widgets::section("TSDB status", &colors)
-                    .child(unavailable(err, &colors))
+                Section::new("tsdb", "TSDB status")
+                    .child(
+                        padded_card(&colors)
+                            .text_size(u(12.0))
+                            .child(unavailable(err, &colors)),
+                    )
                     .into_any_element(),
             ],
             None => Vec::new(),
@@ -195,6 +208,8 @@ impl PrometheusView {
                 h_flex()
                     .flex_wrap()
                     .items_start()
+                    .p(u(12.0))
+                    .gap(u(14.0))
                     .child(div().flex_1().min_w(u(380.0)).child(server_section))
                     .children(
                         tsdb_sections
@@ -231,15 +246,15 @@ fn tile(
         .px(u(12.0))
         .py(u(8.0))
         .gap(u(2.0))
-        .rounded(u(6.0))
+        .rounded(u(sizes::RADIUS_CARD))
         .border_1()
         .border_color(colors.border_variant)
-        .bg(colors.chip_background)
+        .bg(colors.surface)
         .child(
             div()
                 .text_size(u(11.0))
                 .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
+                .child(title.to_string()),
         )
         .child(
             div()
@@ -273,17 +288,16 @@ fn tsdb_sections(tsdb: &Tsdb, colors: &Colors) -> Vec<AnyElement> {
             .into_any_element()
     };
     let mut sections = vec![
-        widgets::section("Head block", colors)
-            .child(widgets::kv(
-                vec![
-                    ("Series", number(tsdb.series)),
-                    ("Chunks", number(tsdb.chunks)),
-                    ("Label pairs", number(tsdb.label_pairs)),
-                    ("Oldest sample", time(tsdb.min_time)),
-                    ("Newest sample", time(tsdb.max_time)),
-                ],
-                colors,
-            ))
+        Section::new("head-block", "Head block")
+            .child(
+                KvList::new()
+                    .label_width(116.0)
+                    .row("Series", number(tsdb.series))
+                    .row("Chunks", number(tsdb.chunks))
+                    .row("Label pairs", number(tsdb.label_pairs))
+                    .row("Oldest sample", time(tsdb.min_time))
+                    .row("Newest sample", time(tsdb.max_time)),
+            )
             .into_any_element(),
     ];
     for (title, stats, format) in [
@@ -325,45 +339,49 @@ fn top(
     let mut stats: Vec<&Stat> = stats.iter().collect();
     stats.sort_by(|a, b| b.value.cmp(&a.value).then_with(|| a.name.cmp(&b.name)));
     let max = stats.first().map_or(1, |s| s.value.max(1)) as f32;
-    widgets::section(format!("{title} (top {TOP})"), colors)
-        .children(stats.into_iter().take(TOP).map(|stat| {
-            let share = (stat.value as f32 / max).clamp(0.0, 1.0);
-            v_flex()
-                .gap(u(3.0))
-                .child(
-                    h_flex()
-                        .gap(u(8.0))
-                        .text_size(u(12.0))
+    Section::new(title, format!("{title} (top {TOP})"))
+        .child(
+            padded_card(colors)
+                .text_size(u(12.0))
+                .children(stats.into_iter().take(TOP).map(|stat| {
+                    let share = (stat.value as f32 / max).clamp(0.0, 1.0);
+                    v_flex()
+                        .gap(u(3.0))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(fonts::MONO)
-                                .child(SharedString::from(stat.name.clone())),
+                            h_flex()
+                                .gap(u(8.0))
+                                .text_size(u(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(fonts::MONO)
+                                        .child(SharedString::from(stat.name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(fonts::MONO)
+                                        .text_color(colors.text_muted)
+                                        .child(format(stat.value)),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_none()
-                                .font_family(fonts::MONO)
-                                .text_color(colors.text_muted)
-                                .child(format(stat.value)),
-                        ),
-                )
-                .child(
-                    div()
-                        .h(u(3.0))
-                        .w_full()
-                        .rounded(u(2.0))
-                        .bg(colors.border_variant)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(share))
+                                .h(u(3.0))
+                                .w_full()
                                 .rounded(u(2.0))
-                                .bg(colors.accent.opacity(0.7)),
-                        ),
-                )
-        }))
+                                .bg(colors.border_variant)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(share))
+                                        .rounded(u(2.0))
+                                        .bg(colors.accent.opacity(0.7)),
+                                ),
+                        )
+                })),
+        )
         .into_any_element()
 }

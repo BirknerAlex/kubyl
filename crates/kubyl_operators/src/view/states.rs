@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, prelude::*};
-use kubyl_ui::{ActiveColors, Button, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, Button, EmptyState, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
 
 use super::{OperatorsView, SubTab};
 use crate::service::{Availability, Snapshot};
@@ -37,12 +37,12 @@ impl OperatorsView {
     pub(crate) fn render_state(&mut self, state: Blocking, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         match state {
-            Blocking::NotConnected => centered(
-                IconName::Blocks,
-                "Connecting to the cluster…".into(),
-                cx,
-            ),
-            Blocking::Loading => centered(IconName::Blocks, "Loading operators…".into(), cx),
+            Blocking::NotConnected => EmptyState::new("Connecting to the cluster…")
+                .icon(IconName::Blocks)
+                .into_any_element(),
+            Blocking::Loading => EmptyState::new("Loading operators…")
+                .icon(IconName::Blocks)
+                .into_any_element(),
             Blocking::Problems(problems) => v_flex()
                 .size_full()
                 .p(u(30.0))
@@ -53,7 +53,7 @@ impl OperatorsView {
                         .child(Icon::new(IconName::Lock).size(20.0).color(colors.yellow))
                         .child(
                             div()
-                                .text_size(u(16.0))
+                                .text_size(u(15.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Kubyl can't read OLM on this cluster"),
                         ),
@@ -78,7 +78,7 @@ impl OperatorsView {
                                 v_flex()
                                     .child(
                                         div()
-                                            .text_size(u(16.0))
+                                            .text_size(u(15.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("OLM isn't installed on this cluster"),
                                     )
@@ -95,7 +95,7 @@ impl OperatorsView {
                             .max_w(u(620.0))
                             .gap(u(6.0))
                             .p(u(12.0))
-                            .rounded(u(8.0))
+                            .rounded(u(sizes::RADIUS_CARD))
                             .bg(colors.panel)
                             .border_1()
                             .border_color(colors.border)
@@ -106,7 +106,7 @@ impl OperatorsView {
                                 div()
                                     .px(u(8.0))
                                     .py(u(6.0))
-                                    .rounded(u(5.0))
+                                    .rounded(u(6.0))
                                     .bg(colors.background)
                                     .font_family(fonts::MONO)
                                     .text_size(u(11.5))
@@ -145,17 +145,4 @@ impl OperatorsView {
             }
         }
     }
-}
-
-pub fn centered(icon: IconName, text: String, cx: &mut Context<OperatorsView>) -> AnyElement {
-    let colors = cx.colors().clone();
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap(u(10.0))
-        .text_color(colors.text_dim)
-        .child(Icon::new(icon).size(26.0).color(colors.text_faint))
-        .child(text)
-        .into_any_element()
 }

@@ -24,6 +24,7 @@ kube.workspace = true
 kubyl_charts.workspace = true
 kubyl_core.workspace = true
 kubyl_kube.workspace = true
+kubyl_logs_core.workspace = true
 kubyl_resources.workspace = true
 kubyl_settings.workspace = true
 kubyl_ui.workspace = true

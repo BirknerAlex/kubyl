@@ -249,9 +249,10 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBy {
-    #[default]
     Name,
     Namespace,
+    /// Critical, Warning, Info as groups (mockup 06).
+    #[default]
     Severity,
     Receiver,
     Target,

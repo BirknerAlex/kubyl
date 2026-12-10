@@ -312,7 +312,7 @@ struct Slot(Arc<AtomicUsize>);
 impl Slot {
     fn take(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
         in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_SINGLE).then_some(n + 1)
             })
             .ok()

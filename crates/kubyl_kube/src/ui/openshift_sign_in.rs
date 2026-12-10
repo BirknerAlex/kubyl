@@ -13,7 +13,9 @@ use gpui_component::WindowExt as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::spinner::Spinner;
 use kubyl_core::{ClusterId, Notification, NotificationCenter, spawn_kube};
-use kubyl_ui::{ActiveColors, Button, Icon, IconButton, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Icon, IconButton, IconName, Segment, Segmented, fonts, h_flex, u, v_flex,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use super::sign_in::status_box;
@@ -450,39 +452,26 @@ impl Render for OpenShiftSignIn {
             )),
         };
 
-        let tabs = h_flex()
-            .border_1()
-            .border_color(colors.border)
-            .rounded(u(5.0))
-            .overflow_hidden()
-            .text_size(u(12.0))
-            .children(Method::ALL.into_iter().map(|method| {
-                let selected = method == self.method;
-                let unavailable = method == Method::Browser && browser_unsupported;
-                h_flex()
-                    .id(SharedString::from(format!("openshift-{method:?}")))
-                    .flex_1()
-                    .justify_center()
-                    .py(u(4.0))
-                    .map(|this| {
-                        if selected {
-                            this.bg(colors.chip_selected_background)
-                                .text_color(colors.chip_selected_text)
-                        } else if unavailable {
-                            this.text_color(colors.text_faint)
-                        } else {
-                            this.text_color(colors.text_dim)
-                                .hover(|this| this.bg(colors.hover))
-                                .cursor_pointer()
-                        }
-                    })
-                    .when(!selected && !unavailable, |this| {
-                        this.on_click(
-                            cx.listener(move |this, _, window, cx| this.select(method, window, cx)),
-                        )
-                    })
-                    .child(method.label())
-            }));
+        let tabs = Segmented::new().children(Method::ALL.into_iter().map(|method| {
+            let selected = method == self.method;
+            let unavailable = method == Method::Browser && browser_unsupported;
+            Segment::new(
+                SharedString::from(format!("openshift-{method:?}")),
+                method.label(),
+            )
+            .selected(selected)
+            .map(|this| {
+                if unavailable {
+                    this.tooltip("Not available for this cluster")
+                } else if selected {
+                    this
+                } else {
+                    this.on_click(
+                        cx.listener(move |this, _, window, cx| this.select(method, window, cx)),
+                    )
+                }
+            })
+        }));
 
         let note = |text: String| {
             div()

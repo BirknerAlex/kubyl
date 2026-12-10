@@ -169,7 +169,12 @@ pub fn init(cx: &mut App) {
         Some("secondary-0"),
     );
     register_in_view(cx, "Web View: Stop and Close Tabs", StopForward, None);
-    cx.bind_keys([KeyBinding::new("secondary-+", ZoomPageIn, Some(CONTEXT))]);
+    cx.bind_keys([kubyl_core::keys::binding(
+        "secondary-+",
+        ZoomPageIn,
+        Some(CONTEXT),
+        cx,
+    )]);
     // WKWebView only gets editing commands through the responder chain (an Edit menu),
     // which Kubyl doesn't have. WebView2 and WebKitGTK handle these keys themselves.
     if cfg!(target_os = "macos") {

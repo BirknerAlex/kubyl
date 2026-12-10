@@ -13,7 +13,9 @@ use kubyl_core::{
     StatusBarItem, StatusBarPosition, Tone, ViewKind,
 };
 use kubyl_explorer::catalog::{self, RootMarker, RowBadge, ViewRow};
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, StatusDot, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Colors, Icon, IconName, Pill, StatusDot, card, fonts, h_flex, kv_link, u, v_flex,
+};
 
 use crate::merge::Heartbeat;
 use crate::model::{Alert, AlertState, Severity};
@@ -494,28 +496,14 @@ impl Render for AlertsCard {
             .collect();
         let open = self.cluster.clone();
         let open_ns = self.namespace.clone();
-        let pill = |label: String, color, count: usize| {
-            h_flex()
-                .gap(u(6.0))
-                .text_size(u(12.5))
-                .child(StatusDot::new(color))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(count.to_string()),
-                )
-                .child(div().text_color(colors.text_muted).child(label))
-        };
+        let pill =
+            |label: &str, tone: Tone, count: usize| Pill::new(format!("{count} {label}"), tone);
         let heartbeat_line = heartbeat
             .filter(|h| *h != Heartbeat::Unknown)
             .map(|h| crate::view::heartbeat(&h, now, &colors, true));
-        v_flex()
+        card(&colors)
             .p(u(14.0))
             .gap(u(10.0))
-            .rounded(u(8.0))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.panel)
             .child(
                 h_flex()
                     .gap(u(8.0))
@@ -530,13 +518,11 @@ impl Render for AlertsCard {
                     )
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .id("overview-alerts-open")
-                            .cursor_pointer()
-                            .text_size(u(12.0))
-                            .text_color(colors.accent)
-                            .child("Open Alerts")
-                            .on_click(move |_, window, cx| {
+                        kv_link(
+                            "overview-alerts-open",
+                            "Open Alerts",
+                            &colors,
+                            move |_, window, cx| {
                                 let object = open_ns.as_deref().and_then(|ns| {
                                     ObjectFilter::for_resource("namespaces", None, ns)
                                 });
@@ -550,7 +536,10 @@ impl Render for AlertsCard {
                                     window,
                                     cx,
                                 )
-                            }),
+                            },
+                        )
+                        .flex_none()
+                        .text_size(u(12.0)),
                     ),
             )
             .child(if counts.firing() == 0 {
@@ -573,22 +562,19 @@ impl Render for AlertsCard {
                     .into_any_element()
             } else {
                 h_flex()
-                    .gap(u(18.0))
+                    .gap(u(6.0))
+                    .flex_wrap()
                     .when(counts.critical > 0, |this| {
-                        this.child(pill("critical".into(), colors.red, counts.critical))
+                        this.child(pill("critical", Tone::Bad, counts.critical))
                     })
                     .when(counts.warning > 0, |this| {
-                        this.child(pill("warning".into(), colors.yellow, counts.warning))
+                        this.child(pill("warning", Tone::Warning, counts.warning))
                     })
                     .when(counts.info + counts.other > 0, |this| {
-                        this.child(pill(
-                            "info".into(),
-                            colors.accent,
-                            counts.info + counts.other,
-                        ))
+                        this.child(pill("info", Tone::Info, counts.info + counts.other))
                     })
                     .when(counts.pending > 0, |this| {
-                        this.child(pill("pending".into(), colors.text_dim, counts.pending))
+                        this.child(pill("pending", Tone::Muted, counts.pending).no_dot())
                     })
                     .into_any_element()
             })

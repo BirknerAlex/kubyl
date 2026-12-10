@@ -12,13 +12,11 @@ use kubyl_resources::StoreKey;
 use kubyl_resources::columns::{endpoint_counts, endpoint_ports};
 use kubyl_resources::format::{array_at, name, namespace, str_at};
 use kubyl_resources::gateway::{self, Gateway, Route};
-use kubyl_ui::{Chip, Colors, Icon, IconName, StatusDot, h_flex, tone_color, u, v_flex};
+use kubyl_ui::{Chip, Colors, Icon, IconName, KvList, StatusDot, h_flex, tone_color, u, v_flex};
 use serde_json::Value;
 
-use super::parts::{
-    Wrapped, card, empty, kv_row, list, mono_at, mono_link, state, subtitle, text, text_at,
-};
-use super::{DetailsContent, Target, section};
+use super::parts::{Wrapped, card, empty, list, mono_at, mono_link, subtitle, text, text_at};
+use super::{DetailsContent, Target, bare_section, section};
 
 const LIMIT: usize = 24;
 
@@ -236,7 +234,7 @@ impl DetailsContent {
     ) -> Vec<AnyElement> {
         let gw = Gateway::parse(object);
         let ns = target.namespace.clone().unwrap_or_default();
-        let mut facts = v_flex().gap(u(4.0));
+        let mut facts = KvList::new().label_width(80.0);
         let class = self.reference(
             target,
             gateway::GROUP,
@@ -245,15 +243,12 @@ impl DetailsContent {
             gw.class.clone(),
             cx,
         );
-        facts = facts.child(kv_row(
+        facts = facts.row(
             "Class",
-            80.0,
             mono_link("gateway-class", gw.class.clone(), class, colors),
-            colors,
-        ));
-        facts = facts.child(kv_row(
+        );
+        facts = facts.row(
             "Addresses",
-            80.0,
             text(
                 if gw.addresses.is_empty() {
                     "none yet".into()
@@ -266,9 +261,8 @@ impl DetailsContent {
                     colors.text
                 },
             ),
-            colors,
-        ));
-        let mut out = vec![section("Gateway", colors).child(facts).into_any_element()];
+        );
+        let mut out = vec![bare_section("Gateway").child(facts).into_any_element()];
 
         let mut listeners = list();
         for (ix, listener) in gw.listeners.iter().enumerate() {
@@ -431,34 +425,27 @@ impl DetailsContent {
         cx: &App,
     ) -> Vec<AnyElement> {
         let (controller, _) = gateway::gateway_class(object);
-        let mut facts = v_flex().gap(u(4.0)).child(kv_row(
-            "Controller",
-            80.0,
-            mono_at(0, controller, colors.text),
-            colors,
-        ));
+        let mut facts = KvList::new()
+            .label_width(80.0)
+            .row("Controller", mono_at(0, controller, colors.text));
         let description = str_at(object, "/spec/description");
         if !description.is_empty() {
-            facts = facts.child(kv_row(
+            facts = facts.row(
                 "Description",
-                80.0,
                 text(description.to_string(), colors.text).wrapped(),
-                colors,
-            ));
+            );
         }
         if let Some(params) = object.pointer("/spec/parametersRef") {
-            facts = facts.child(kv_row(
+            facts = facts.row(
                 "Parameters",
-                80.0,
                 text(
                     format!("{} {}", str_at(params, "/kind"), str_at(params, "/name")),
                     colors.text,
                 ),
-                colors,
-            ));
+            );
         }
         let mut out = vec![
-            section("Gateway class", colors)
+            bare_section("Gateway class")
                 .child(facts)
                 .into_any_element(),
         ];
@@ -550,12 +537,10 @@ impl DetailsContent {
                     )
                     .child(link)
                     .child(div().flex_1())
-                    .child(state(
-                        SharedString::from(format!("parent-{ix}-state")),
-                        label,
-                        tone,
-                        colors,
-                    )),
+                    .child(
+                        kubyl_ui::StatusPill::new(label, tone)
+                            .selectable_as(SharedString::from(format!("parent-{ix}-state"))),
+                    ),
             );
             if let Some(status) = status {
                 if !status.controller.is_empty() {
@@ -865,7 +850,7 @@ impl DetailsContent {
 /// An EndpointSlice: its Service, address type and ports, and each endpoint.
 fn render_endpoint_slice(object: &Value, target: &Target, colors: &Colors) -> Vec<AnyElement> {
     let service = str_at(object, "/metadata/labels/kubernetes.io~1service-name");
-    let mut facts = v_flex().gap(u(4.0));
+    let mut facts = KvList::new().label_width(80.0);
     if !service.is_empty() {
         let reference = ResourceRef::object(
             target.cluster.clone(),
@@ -873,39 +858,28 @@ fn render_endpoint_slice(object: &Value, target: &Target, colors: &Colors) -> Ve
             target.namespace.clone(),
             service.to_string(),
         );
-        facts = facts.child(kv_row(
+        facts = facts.row(
             "Service",
-            80.0,
             mono_link("slice-service", service.to_string(), reference, colors),
-            colors,
-        ));
+        );
     }
-    facts = facts.child(kv_row(
+    facts = facts.row(
         "Address type",
-        80.0,
         text(str_at(object, "/addressType").to_string(), colors.text),
-        colors,
-    ));
-    facts = facts.child(kv_row(
+    );
+    facts = facts.row(
         "Ports",
-        80.0,
         text(endpoint_ports(object).join(", "), colors.text),
-        colors,
-    ));
+    );
     let managed = str_at(
         object,
         "/metadata/labels/endpointslice.kubernetes.io~1managed-by",
     );
     if !managed.is_empty() {
-        facts = facts.child(kv_row(
-            "Managed by",
-            80.0,
-            text(managed.to_string(), colors.text_muted),
-            colors,
-        ));
+        facts = facts.row("Managed by", text(managed.to_string(), colors.text_muted));
     }
     let mut out = vec![
-        section("Endpoint slice", colors)
+        bare_section("Endpoint slice")
             .child(facts)
             .into_any_element(),
     ];

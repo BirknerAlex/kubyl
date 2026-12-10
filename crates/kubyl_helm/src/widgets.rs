@@ -1,14 +1,11 @@
 //! Small pieces shared by the Helm views and dialogs (from phase 12's operators widgets).
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString, Window,
-    div, prelude::*,
+    AnyElement, App, ElementId, FontWeight, Hsla, IntoElement, SharedString, div, prelude::*,
 };
 use jiff::Timestamp;
 use kubyl_core::{ColumnDef, ColumnWidth, Notification, NotificationCenter, Tone};
-use kubyl_ui::{
-    Colors, Icon, IconName, Selectable, StatusDot, fonts, h_flex, sizes, tone_color, u, v_flex,
-};
+use kubyl_ui::{Colors, Icon, IconName, fonts, h_flex, sizes, u, v_flex};
 
 use crate::present::{self, Line};
 
@@ -26,18 +23,18 @@ pub fn header(columns: &[ColumnDef], colors: &Colors) -> impl IntoElement {
     h_flex()
         .flex_none()
         .h(u(sizes::TABLE_HEADER))
-        .px(u(12.0))
-        .bg(colors.subheader_background)
+        .px(u(16.0))
         .border_b_1()
         .border_color(colors.border_variant)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.text_faint)
         .whitespace_nowrap()
         .overflow_hidden()
         .children(
             columns
                 .iter()
-                .map(|def| column_cell(def).child(def.title.to_uppercase())),
+                .map(|def| column_cell(def).child(def.title.clone())),
         )
 }
 
@@ -56,7 +53,7 @@ pub fn row(
         // A fixed-height row in a scrolling list must not shrink to fit: with more rows than
         // the viewport holds, flexbox would squeeze them and `overflow_hidden` clip their text.
         .flex_none()
-        .px(u(12.0))
+        .px(u(16.0))
         .border_b_1()
         .border_color(colors.row_border)
         .whitespace_nowrap()
@@ -65,12 +62,15 @@ pub fn row(
         .text_color(colors.text)
         .map(|this| {
             if selected {
-                this.bg(colors.selection).child(
+                // Selected rows (`tr.sel`): accent-soft background and a 2 px accent bar.
+                this.bg(colors.accent_soft).child(
                     div()
                         .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(colors.accent),
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(u(2.0))
+                        .bg(colors.accent),
                 )
             } else {
                 this.hover(move |s| s.bg(hover))
@@ -83,150 +83,30 @@ pub fn group_row(id: impl Into<ElementId>, label: String, colors: &Colors) -> An
     h_flex()
         .id(id.into())
         .w_full()
-        .h(u(26.0))
-        .px(u(12.0))
-        .bg(colors.subheader_background)
+        .h(u(sizes::TABLE_HEADER))
+        .px(u(16.0))
+        .bg(colors.surface)
         .border_b_1()
         .border_color(colors.row_border)
-        .text_size(u(11.5))
-        .text_color(colors.text_dim)
+        .text_size(u(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.text_muted)
         .child(label)
         .into_any_element()
 }
 
-/// A details section: `TITLE` and its content.
-pub fn section(title: impl Into<SharedString>, colors: &Colors) -> gpui::Stateful<gpui::Div> {
-    let title: SharedString = title.into();
-    // The id scopes the selectable text inside to this section.
-    let id = SharedString::from(format!(
-        "section-{}",
-        title.split(" · ").next().unwrap_or_default()
-    ));
-    v_flex()
-        .id(id)
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .child(
-            div()
-                .text_size(u(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_dim)
-                .child(title.to_uppercase()),
-        )
+/// The padded block of a details pane that holds [`kubyl_ui::Section`]s and other content.
+pub fn plain_section() -> gpui::Div {
+    v_flex().px(u(12.0)).pt(u(10.0)).pb(u(4.0)).gap(u(6.0))
 }
 
-/// A details section without a title.
-pub fn plain_section(colors: &Colors) -> gpui::Div {
-    v_flex()
-        .px(u(14.0))
-        .py(u(12.0))
-        .gap(u(8.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
-}
-
-/// Key/value rows.
-pub fn kv(rows: Vec<(&'static str, AnyElement)>, colors: &Colors) -> impl IntoElement {
-    v_flex()
-        .gap(u(5.0))
-        .text_size(u(12.0))
-        .children(rows.into_iter().map(|(key, value)| {
-            h_flex()
-                .gap(u(8.0))
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(u(104.0))
-                        .text_color(colors.text_dim)
-                        .child(Selectable::new(
-                            SharedString::from(format!("{key}-key")),
-                            key,
-                        )),
-                )
-                .child(div().id(key).flex_1().min_w_0().child(value))
-        }))
-}
-
-/// Text for a kv value.
-pub fn text(value: impl Into<SharedString>) -> AnyElement {
-    div().truncate().child(value.into()).into_any_element()
-}
-
-/// Monospace text for a kv value.
+/// Monospace text for a table cell.
 pub fn mono(value: impl Into<SharedString>) -> AnyElement {
     div()
         .truncate()
         .font_family(fonts::MONO)
         .text_size(u(11.5))
         .child(value.into())
-        .into_any_element()
-}
-
-/// Text for a kv value that can be selected and copied.
-pub fn kv_text(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-/// Monospace text for a kv value that can be selected and copied.
-pub fn kv_mono(value: impl Into<SharedString>) -> AnyElement {
-    let value = value.into();
-    div()
-        .truncate()
-        .font_family(fonts::MONO)
-        .text_size(u(11.5))
-        .child(Selectable::new(value.clone(), value))
-        .into_any_element()
-}
-
-pub fn link(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    colors: &Colors,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .truncate()
-        .text_color(colors.accent)
-        .cursor_pointer()
-        .hover(|s| s.underline())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_click(event, window, cx)
-        })
-        .child(label.into())
-}
-
-pub fn empty(message: impl Into<SharedString>, colors: &Colors) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(u(24.0))
-        .text_color(colors.text_dim)
-        .text_size(u(12.5))
-        .child(message.into())
-        .into_any_element()
-}
-
-/// `● Succeeded` in a tone's color.
-pub fn pill(label: impl Into<SharedString>, tone: Tone, colors: &Colors) -> AnyElement {
-    let color = tone_color(tone, colors);
-    h_flex()
-        .gap(u(6.0))
-        .min_w_0()
-        .text_color(color)
-        .child(StatusDot::new(color))
-        .child(div().truncate().child(label.into()))
         .into_any_element()
 }
 
@@ -285,54 +165,6 @@ pub fn open_url(url: &str, cx: &mut App) {
     }
 }
 
-/// A sub-tab of a view header.
-pub fn sub_tab(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    badge: Option<(String, Option<Hsla>)>,
-    active: bool,
-    colors: &Colors,
-) -> gpui::Stateful<gpui::Div> {
-    h_flex()
-        .id(id.into())
-        .h_full()
-        .px(u(10.0))
-        .gap(u(7.0))
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(u(13.0))
-        .text_color(if active {
-            colors.text
-        } else {
-            colors.text_muted
-        })
-        .border_b_2()
-        .border_color(if active {
-            colors.accent
-        } else {
-            gpui::transparent_black()
-        })
-        .child(Icon::new(icon).size(13.0).color(if active {
-            colors.accent
-        } else {
-            colors.text_dim
-        }))
-        .child(label.into())
-        .when_some(badge, |this, (text, color)| {
-            this.child(
-                div()
-                    .px(u(6.0))
-                    .rounded(u(4.0))
-                    .bg(colors.chip_background)
-                    .font_family(fonts::MONO)
-                    .text_size(u(11.0))
-                    .text_color(color.unwrap_or(colors.text_muted))
-                    .child(text),
-            )
-        })
-}
-
 /// Highlighted YAML lines (values, manifests), for `uniform_list` rows.
 pub fn yaml_line(number: usize, line: &Line, colors: &Colors) -> AnyElement {
     use present::Tone as T;
@@ -369,20 +201,6 @@ pub fn yaml_line(number: usize, line: &Line, colors: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-/// A chip that acts as a toggle.
-pub fn toggle_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .cursor_pointer()
-        .child(kubyl_ui::Chip::new(label).selected(on))
-        .on_click(on_click)
-}
-
 /// Dim small text.
 pub fn muted(text: impl Into<SharedString>, colors: &Colors) -> AnyElement {
     div()
@@ -392,13 +210,13 @@ pub fn muted(text: impl Into<SharedString>, colors: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-/// A section title inside a dialog (`OPTIONS`).
+/// A section title inside a dialog (`Options`).
 pub fn dialog_title(text: impl Into<SharedString>, colors: &Colors) -> AnyElement {
     div()
         .text_size(u(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text_dim)
-        .child(text.into().to_uppercase())
+        .text_color(colors.text_faint)
+        .child(text.into())
         .into_any_element()
 }
 
@@ -409,4 +227,123 @@ pub fn elapsed(seconds: u64) -> String {
     } else {
         format!("{}m {}s", seconds / 60, seconds % 60)
     }
+}
+
+/// One revision in a history timeline (`.rv`): a status dot on a vertical line, `Rev 7 failed`
+/// with its age, and a note under it. `current` boxes the entry; `last` ends the line.
+/// The facts of one [`timeline_item`].
+pub struct TimelineEntry {
+    pub revision: u32,
+    pub status: String,
+    pub tone: Tone,
+    pub when: String,
+    pub note: Option<String>,
+    /// The newest revision: boxed.
+    pub current: bool,
+    /// The oldest one shown: no line below it.
+    pub last: bool,
+}
+
+pub fn timeline_item(
+    id: impl Into<ElementId>,
+    entry: TimelineEntry,
+    colors: &Colors,
+) -> gpui::Stateful<gpui::Div> {
+    let TimelineEntry {
+        revision,
+        status,
+        tone,
+        when,
+        note,
+        current,
+        last,
+    } = entry;
+    let color = match tone {
+        Tone::Good => colors.green,
+        Tone::Bad => colors.red,
+        Tone::Warning => colors.yellow,
+        _ => colors.grey,
+    };
+    // Only problems colour the text (failed, pending); deployed and superseded stay quiet.
+    let status_color = match tone {
+        Tone::Bad | Tone::Warning => color,
+        _ => colors.text_muted,
+    };
+    h_flex()
+        .id(id.into())
+        .relative()
+        .items_start()
+        .gap(u(10.0))
+        .pt(u(6.0))
+        .pb(u(10.0))
+        .when(!last, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(u(5.0))
+                    .top(u(20.0))
+                    .bottom(u(-6.0))
+                    .w(u(1.5))
+                    .bg(colors.border),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .mt(u(3.0))
+                .size(u(12.0))
+                .rounded_full()
+                .border_2()
+                .border_color(colors.panel)
+                .bg(color),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .text_size(u(12.5))
+                .when(current, |this| {
+                    this.mt(u(-6.0))
+                        .px(u(9.0))
+                        .py(u(6.0))
+                        .rounded(u(8.0))
+                        .bg(colors.surface)
+                        .border_1()
+                        .border_color(colors.border_variant)
+                })
+                .child(
+                    h_flex()
+                        .gap(u(5.0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Rev {revision}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(u(11.5))
+                                .text_color(status_color)
+                                .child(status),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(11.5))
+                                .text_color(colors.text_faint)
+                                .child(when),
+                        ),
+                )
+                .when_some(note, |this, note| {
+                    this.child(
+                        div()
+                            .text_size(u(12.0))
+                            .text_color(colors.text_faint)
+                            .child(note),
+                    )
+                }),
+        )
 }

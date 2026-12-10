@@ -7,20 +7,22 @@
 //! "Show flows" filters the table to the node or edge.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, FontWeight, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, ScrollWheelEvent,
-    SharedString, Task, Window, canvas, div, point, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, ScrollEvent, SharedString,
+    Task, Window, canvas, div, point, prelude::*, px,
 };
 use kubyl_charts::graph::{self, GraphEdge, GraphNode, Positions, Viewport};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{ViewKind, ViewRequest};
-use kubyl_ui::{ActiveColors, Colors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{
+    ActiveColors, Button, Colors, Icon, IconName, KvList, Section, Segment, Segmented, Selectable,
+    card, fonts, h_flex, kv_mono, u, v_flex,
+};
 
 use super::{NetworkFlowsView, Tab, widgets};
 use crate::aggregate::{self, NodeKind, TopoEdge, Topology, Zoom};
@@ -122,7 +124,7 @@ impl TopologyState {
         let base = match self.base.get() {
             Some((base, fitted)) if fitted == size && contains(&base, points, radii, size) => base,
             _ => {
-                let base = graph::fit(points, radii, size, 40.0, 1.6);
+                let base = graph::fit(points, radii, size, 40.0, 1.0);
                 self.base.set(Some((base, size)));
                 base
             }
@@ -141,27 +143,67 @@ impl TopologyState {
     }
 }
 
-/// Whether every circle (and the label under it) is inside the view `base` maps to.
+/// Whether every card (as wide as its radius) is inside the view `base` maps to.
 fn contains(base: &Viewport, points: &[[f32; 2]], radii: &[f32], size: [f32; 2]) -> bool {
     points.iter().zip(radii).all(|(&p, &r)| {
         let [x, y] = base.apply(p);
         let r = r * base.scale;
-        let label = 22.0 * base.scale;
+        let label = CARD_HALF_HEIGHT * base.scale;
         x - r >= 0.0 && y - r >= 0.0 && x + r <= size[0] && y + r + label <= size[1]
     })
 }
 
-/// A node's radius (layout units) by volume.
-fn radius(volume: u64, max: u64, zoom: Zoom) -> f32 {
-    let share = if max == 0 {
-        0.0
+/// How much a node card scales with the view: with it, but never below a size whose text is
+/// readable (a big graph's cards may then overlap until zoomed in).
+fn card_scale(scale: f32) -> f32 {
+    scale.max(0.8)
+}
+
+/// How much of a card's half width the layout keeps free around it.
+const LAYOUT_SHARE: f32 = 0.8;
+
+/// Half the height of a node card (layout units).
+const CARD_HALF_HEIGHT: f32 = 22.0;
+
+/// Half the width of a node card (layout units), by its label and second line: also the radius
+/// the layout keeps free around the node.
+fn half_width(node: &aggregate::TopoNode, bytes_only: bool, zoom: Zoom) -> f32 {
+    let label = node.label.chars().count().min(30) as f32 * 7.4;
+    let sub = card_sub(node, bytes_only, zoom).chars().count().min(40) as f32 * 6.2;
+    (label.max(sub) + 50.0).clamp(130.0, 280.0) / 2.0
+}
+
+/// A node card's second line: `1,883 flows · 12 blocked`.
+fn card_sub(node: &aggregate::TopoNode, bytes_only: bool, zoom: Zoom) -> String {
+    let mut sub = if bytes_only {
+        widgets::bytes(node.bytes)
     } else {
-        (volume as f32 / max as f32).sqrt()
+        widgets::plural(node.flows as usize, "flow", "flows")
     };
-    match zoom {
-        Zoom::Namespaces => 16.0 + 26.0 * share,
-        Zoom::Workloads => 11.0 + 18.0 * share,
+    if node.blocked > 0 {
+        sub.push_str(&format!(" · {} blocked", compact(node.blocked)));
     }
+    if let (NodeKind::Workload, Some(ns)) = (node.kind, &node.namespace)
+        && zoom == Zoom::Namespaces
+    {
+        sub = format!("{ns} · {sub}");
+    }
+    sub
+}
+
+/// Distance from a card's center to its border along the unit vector `dir`.
+fn extent(half: [f32; 2], dir: [f32; 2]) -> f32 {
+    let x = if dir[0].abs() > 1e-4 {
+        half[0] / dir[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let y = if dir[1].abs() > 1e-4 {
+        half[1] / dir[1].abs()
+    } else {
+        f32::INFINITY
+    };
+    x.min(y)
 }
 
 fn volume(topology: &Topology, flows: u64, bytes: u64) -> u64 {
@@ -169,21 +211,11 @@ fn volume(topology: &Topology, flows: u64, bytes: u64) -> u64 {
 }
 
 /// Aggregates and lays out off the UI thread.
-fn compute(
-    topology: Topology,
-    zoom: Zoom,
-    previous: Positions,
-) -> (Topology, Vec<[f32; 2]>, Vec<f32>) {
-    let max = topology
-        .nodes
-        .iter()
-        .map(|n| volume(&topology, n.flows, n.bytes))
-        .max()
-        .unwrap_or(0);
+fn compute(topology: Topology, zoom: Zoom, previous: Positions) -> Layout {
     let radii: Vec<f32> = topology
         .nodes
         .iter()
-        .map(|n| radius(volume(&topology, n.flows, n.bytes), max, zoom))
+        .map(|n| half_width(n, topology.bytes_only, zoom))
         .collect();
     let max_edge = topology
         .edges
@@ -198,7 +230,9 @@ fn compute(
         .zip(&radii)
         .map(|(n, r)| GraphNode {
             id: n.id.clone(),
-            radius: *r,
+            // Cards are wide and flat: spacing them by their full half width spreads the graph
+            // (and shrinks it when fitted) more than they need.
+            radius: *r * LAYOUT_SHARE,
         })
         .collect();
     let edges: Vec<GraphEdge> = topology
@@ -212,7 +246,7 @@ fn compute(
         })
         .collect();
     // At workload zoom, each namespace's workloads are laid out together (their box).
-    let positions = match zoom {
+    let mut positions: Vec<[f32; 2]> = match zoom {
         Zoom::Namespaces => graph::layout(&nodes, &edges, &previous),
         Zoom::Workloads => {
             let groups: Vec<Option<String>> =
@@ -220,7 +254,71 @@ fn compute(
             graph::layout_grouped(&nodes, &edges, &groups, &previous)
         }
     };
-    (topology, positions, radii)
+    // The force layout spaces circles as wide as the cards: pulled together (around the
+    // middle) and then pushed apart only where cards overlap, the graph gets compact. The
+    // layout's own positions are kept for the next run, so the pull never compounds.
+    let raw = positions.clone();
+    let center = middle(&positions);
+    for p in &mut positions {
+        *p = [
+            center[0] + (p[0] - center[0]) * PULL,
+            center[1] + (p[1] - center[1]) * PULL,
+        ];
+    }
+    separate(&mut positions, &radii);
+    (topology, positions, radii, raw)
+}
+
+/// A finished layout: the graph, card positions, card half widths, and the force layout's own
+/// positions (kept for the next run).
+type Layout = (Topology, Vec<[f32; 2]>, Vec<f32>, Vec<[f32; 2]>);
+
+/// How much closer the cards get than the force layout put them.
+const PULL: f32 = 0.55;
+
+/// Pushes overlapping cards apart: the layout spaces circles, and cards are wide and flat.
+/// Moves along the axis that overlaps less, half each.
+fn separate(positions: &mut [[f32; 2]], half_widths: &[f32]) {
+    const GAP_X: f32 = 16.0;
+    const GAP_Y: f32 = 14.0;
+    for _ in 0..60 {
+        let mut moved = false;
+        for i in 0..positions.len() {
+            for j in i + 1..positions.len() {
+                let (a, b) = (positions[i], positions[j]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let need_x = half_widths[i] + half_widths[j] + GAP_X;
+                let need_y = 2.0 * CARD_HALF_HEIGHT + GAP_Y;
+                let (over_x, over_y) = (need_x - dx.abs(), need_y - dy.abs());
+                if over_x <= 0.0 || over_y <= 0.0 {
+                    continue;
+                }
+                moved = true;
+                // Same spot: split them vertically.
+                let sign = |d: f32, k: usize| {
+                    if d.abs() > 1e-3 {
+                        d.signum()
+                    } else if k.is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                };
+                if over_y <= over_x {
+                    let push = over_y / 2.0 * sign(dy, i);
+                    positions[i][1] -= push;
+                    positions[j][1] += push;
+                } else {
+                    let push = over_x / 2.0 * sign(dx, i);
+                    positions[i][0] -= push;
+                    positions[j][0] += push;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
 }
 
 impl NetworkFlowsView {
@@ -344,7 +442,7 @@ impl NetworkFlowsView {
         &mut self,
         generation: u64,
         key: String,
-        (topology, positions, radii): (Topology, Vec<[f32; 2]>, Vec<f32>),
+        (topology, positions, radii, raw): Layout,
         cx: &mut Context<Self>,
     ) {
         if self.topology.generation != generation {
@@ -361,7 +459,7 @@ impl NetworkFlowsView {
             topology
                 .nodes
                 .iter()
-                .zip(&positions)
+                .zip(&raw)
                 .map(|(n, p)| (n.id.clone(), *p)),
         );
         // Loops and their labels need room when fitting: their tops join the nodes.
@@ -620,21 +718,25 @@ fn geometry(
 ) -> Option<([f32; 2], [f32; 2], [f32; 2])> {
     let a = viewport.apply(*state.positions.get(edge.source)?);
     let b = viewport.apply(*state.positions.get(edge.target)?);
-    let ra = state.radii.get(edge.source).copied().unwrap_or(10.0) * viewport.scale;
-    let r = state.radii.get(edge.target).copied().unwrap_or(10.0) * viewport.scale;
+    let half = |i: usize| {
+        [
+            state.radii.get(i).copied().unwrap_or(65.0) * card_scale(viewport.scale),
+            CARD_HALF_HEIGHT * card_scale(viewport.scale),
+        ]
+    };
+    let (ha, hb) = (half(edge.source), half(edge.target));
     if edge.source == edge.target {
         let middle = viewport.apply(middle(&state.positions));
         let out = loop_angle(a, middle);
         let rim = |angle: f32, extra: f32| {
-            [
-                a[0] + (r + extra) * angle.cos(),
-                a[1] + (r + extra) * angle.sin(),
-            ]
+            let dir = [angle.cos(), angle.sin()];
+            let r = extent(hb, dir) + extra;
+            [a[0] + r * dir[0], a[1] + r * dir[1]]
         };
-        let from = rim(out - 0.63, 0.0);
+        let from = rim(out - 0.35, 0.0);
         // Arrow heads sit a little off the rim, as on other edges.
-        let to = rim(out + 0.63, 3.0);
-        let reach = r * LOOP_REACH + LOOP_EXTRA + bend.abs();
+        let to = rim(out + 0.35, 3.0);
+        let reach = extent(hb, [out.cos(), out.sin()]) + LOOP_EXTRA * 2.0 + bend.abs();
         let ctrl = [a[0] + reach * out.cos(), a[1] + reach * out.sin()];
         return Some((from, ctrl, to));
     }
@@ -644,27 +746,13 @@ fn geometry(
     let ctrl = [mid[0] - dy / length * bend, mid[1] + dx / length * bend];
     let (sx, sy) = (ctrl[0] - a[0], ctrl[1] - a[1]);
     let sl = (sx * sx + sy * sy).sqrt().max(1.0);
+    let ra = extent(ha, [sx / sl, sy / sl]);
     let start = [a[0] + sx / sl * ra, a[1] + sy / sl * ra];
     let (tx, ty) = (b[0] - ctrl[0], b[1] - ctrl[1]);
     let tl = (tx * tx + ty * ty).sqrt().max(1.0);
+    let r = extent(hb, [tx / tl, ty / tl]);
     let end = [b[0] - tx / tl * (r + 3.0), b[1] - ty / tl * (r + 3.0)];
     Some((start, ctrl, end))
-}
-
-fn node_color(
-    node: &aggregate::TopoNode,
-    colors: &Colors,
-    palette: &HashMap<String, Hsla>,
-) -> Hsla {
-    match node.kind {
-        NodeKind::Namespace | NodeKind::Workload | NodeKind::Folded => node
-            .namespace
-            .as_ref()
-            .and_then(|ns| palette.get(ns).copied())
-            .unwrap_or(colors.accent),
-        NodeKind::World => colors.text_dim,
-        _ => colors.text_faint,
-    }
 }
 
 /// `1.2k`.
@@ -692,13 +780,11 @@ pub(super) fn render(
         }
         _ => None,
     };
-    let toolbar = toolbar(view, &colors, cx);
     let canvas = graph_canvas(view, &colors, cx);
     let panel = side_panel(view, &colors, cx);
     v_flex()
         .size_full()
         .children(notice)
-        .child(toolbar)
         .child(
             div()
                 .key_context(super::GRAPH_CONTEXT)
@@ -706,35 +792,25 @@ pub(super) fn render(
                 .flex()
                 .flex_1()
                 .min_h_0()
+                .gap(u(12.0))
+                .px(u(14.0))
+                .pb(u(14.0))
                 .child(canvas)
                 .children(panel),
         )
         .into_any_element()
 }
 
-fn toolbar(
+/// What sits on the canvas: the zoom switch and summary (top left), fit and zoom buttons (top
+/// right), the legend (bottom left).
+fn controls(
     view: &NetworkFlowsView,
     colors: &Colors,
     cx: &mut Context<NetworkFlowsView>,
-) -> AnyElement {
+) -> Vec<AnyElement> {
     let segment = |zoom: Zoom, label: &'static str, cx: &mut Context<NetworkFlowsView>| {
-        let on = view.topology.zoom == zoom;
-        div()
-            .id(label)
-            .px(u(10.0))
-            .py(u(3.0))
-            .map(|this| {
-                if on {
-                    this.bg(colors.chip_selected_background)
-                        .text_color(colors.chip_selected_text)
-                } else {
-                    let hover = colors.hover;
-                    this.text_color(colors.text_dim)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                }
-            })
-            .child(label)
+        Segment::new(label, label)
+            .selected(view.topology.zoom == zoom)
             .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(zoom, cx)))
     };
     let summary = match &view.topology.graph {
@@ -764,76 +840,98 @@ fn toolbar(
         None if view.topology.computing => "Laying out…".into(),
         None => String::new(),
     };
-    let legend = |color: Hsla, dashed: bool, label: &'static str| {
-        h_flex()
-            .gap(u(5.0))
-            .text_size(u(11.5))
-            .text_color(colors.text_muted)
-            .child(if dashed {
-                div()
-                    .w(u(14.0))
-                    .h(u(0.0))
-                    .border_t_2()
-                    .border_color(color)
-                    .border_dashed()
-            } else {
-                div().w(u(14.0)).h(u(3.0)).bg(color)
-            })
-            .child(label)
-    };
-    let fit = cx.listener(|this, _: &ClickEvent, _, cx| this.fit_graph(cx));
-    h_flex()
-        .flex_none()
-        .h(u(38.0))
-        .px(u(12.0))
+    let top_left = h_flex()
+        .absolute()
+        .left(u(12.0))
+        .top(u(12.0))
         .gap(u(10.0))
-        .border_b_1()
-        .border_color(colors.border_variant)
+        .text_size(u(12.0))
         .whitespace_nowrap()
-        .overflow_hidden()
         .child(
-            h_flex()
-                .flex_none()
-                .border_1()
-                .border_color(colors.border)
-                .rounded(u(5.0))
-                .overflow_hidden()
-                .text_size(u(12.0))
+            Segmented::new()
                 .child(segment(Zoom::Namespaces, "Namespaces", cx))
                 .child(segment(Zoom::Workloads, "Workloads", cx)),
         )
         .child(
             div()
-                .text_size(u(12.0))
-                .text_color(colors.text_dim)
+                .text_size(u(11.5))
+                .text_color(colors.text_faint)
                 .child(summary),
+        );
+    let zoom_by = |factor: f32| {
+        cx.listener(move |this: &mut NetworkFlowsView, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.topology.scale = (this.topology.scale * factor).clamp(0.2, 5.0);
+            cx.notify();
+        })
+    };
+    let top_right = h_flex()
+        .absolute()
+        .right(u(12.0))
+        .top(u(12.0))
+        .gap(u(4.0))
+        .child(
+            Button::new("graph-fit")
+                .small()
+                .icon(IconName::Maximize)
+                .label("Fit")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.fit_graph(cx)
+                })),
         )
-        .child(div().flex_1())
-        .child(legend(colors.green.opacity(0.7), false, "forwarded"))
+        .child(
+            Button::new("graph-zoom-out")
+                .small()
+                .icon(IconName::Minus)
+                .tooltip("Zoom out")
+                .on_click(zoom_by(0.8)),
+        )
+        .child(
+            Button::new("graph-zoom-in")
+                .small()
+                .icon(IconName::Plus)
+                .tooltip("Zoom in")
+                .on_click(zoom_by(1.25)),
+        );
+    let legend = |color: Hsla, dashed: bool, label: &'static str| {
+        h_flex()
+            .gap(u(6.0))
+            .child(if dashed {
+                div()
+                    .w(u(18.0))
+                    .h(u(0.0))
+                    .border_t_2()
+                    .border_color(color)
+                    .border_dashed()
+            } else {
+                div().w(u(18.0)).h(u(2.0)).bg(color)
+            })
+            .child(label)
+    };
+    let bottom_left = h_flex()
+        .absolute()
+        .left(u(14.0))
+        .bottom(u(12.0))
+        .gap(u(14.0))
+        .text_size(u(11.5))
+        .text_color(colors.text_faint)
+        .whitespace_nowrap()
+        .child(legend(colors.text_faint, false, "forwarded"))
         .child(legend(colors.red, true, "dropped"))
         .child(legend(colors.yellow, false, "no reply"))
-        .child(
-            div()
-                .text_size(u(11.5))
-                .text_color(colors.text_dim)
-                .child("width: volume"),
-        )
-        .child(
-            h_flex()
-                .id("graph-fit")
-                .gap(u(4.0))
-                .px(u(6.0))
-                .h(u(24.0))
-                .rounded(u(5.0))
-                .cursor_pointer()
-                .text_size(u(12.0))
-                .text_color(colors.text_muted)
-                .hover(|s| s.bg(colors.hover))
-                .child(Icon::new(IconName::Maximize).size(12.0))
-                .child("Fit")
-                .on_click(fit),
-        )
-        .into_any_element()
+        .child(div().child(
+            if view.topology.graph.as_ref().is_some_and(|g| g.bytes_only) {
+                "line width = bytes"
+            } else {
+                "line width = flows"
+            },
+        ));
+    vec![
+        top_left.into_any_element(),
+        top_right.into_any_element(),
+        bottom_left.into_any_element(),
+    ]
 }
 
 fn graph_canvas(
@@ -844,26 +942,6 @@ fn graph_canvas(
     let bounds_cell = view.topology.bounds.clone();
     let graph = view.topology.graph.clone();
     let viewport = view.topology.viewport();
-    let names: Vec<SharedString> = graph
-        .as_ref()
-        .map(|g| {
-            let mut ns: Vec<SharedString> = g
-                .nodes
-                .iter()
-                .filter_map(|n| n.namespace.clone().map(SharedString::from))
-                .collect();
-            ns.sort();
-            ns.dedup();
-            ns
-        })
-        .unwrap_or_default();
-    let slots =
-        kubyl_charts::ColorRegistry::assign(cx, &format!("{}/namespace", view.cluster), &names);
-    let palette: HashMap<String, Hsla> = names
-        .iter()
-        .zip(slots)
-        .map(|(n, slot)| (n.to_string(), kubyl_charts::series_color(slot, colors)))
-        .collect();
     let empty = graph.as_ref().is_none_or(|g| g.nodes.is_empty());
     let mut layer = div()
         .relative()
@@ -871,9 +949,12 @@ fn graph_canvas(
         .min_w_0()
         .h_full()
         .overflow_hidden()
-        .bg(colors.background);
+        .rounded(u(kubyl_ui::sizes::RADIUS_PANEL))
+        .border_1()
+        .border_color(colors.border_variant)
+        .bg(colors.panel);
 
-    // Workloads sit in a box per namespace, behind the edges.
+    // Workloads sit in a frame per namespace, behind the edges.
     if let (Some(graph), Some((viewport, _))) = (graph.as_ref(), viewport)
         && view.topology.zoom == Zoom::Workloads
     {
@@ -885,11 +966,12 @@ fn graph_canvas(
                 continue;
             };
             let [x, y] = viewport.apply(*position);
-            let r = view.topology.radii.get(i).copied().unwrap_or(12.0) * viewport.scale;
-            // Room for the label under the circle and the namespace's name above (as wide as
-            // the name needs).
-            let half = (r + 36.0).max(ns.len() as f32 * 3.6 + 14.0);
-            let area = [x - half, y - r - 30.0, x + half, y + r + 30.0];
+            let hw =
+                view.topology.radii.get(i).copied().unwrap_or(65.0) * card_scale(viewport.scale);
+            let hh = CARD_HALF_HEIGHT * card_scale(viewport.scale);
+            // Room around the card, and for the namespace's name on the frame.
+            let half = (hw + 20.0).max(ns.len() as f32 * 3.6 + 24.0);
+            let area = [x - half, y - hh - 26.0, x + half, y + hh + 20.0];
             match boxes.iter_mut().find(|(name, _)| name == ns) {
                 Some((_, b)) => {
                     *b = [
@@ -903,7 +985,6 @@ fn graph_canvas(
             }
         }
         for (ns, [x0, y0, x1, y1]) in boxes {
-            let color = palette.get(&ns).copied().unwrap_or(colors.accent);
             layer = layer.child(
                 div()
                     .absolute()
@@ -911,26 +992,28 @@ fn graph_canvas(
                     .top(px(y0))
                     .w(px(x1 - x0))
                     .h(px(y1 - y0))
-                    .rounded(u(10.0))
+                    .rounded(u(14.0))
                     .border_1()
                     .border_dashed()
-                    .border_color(colors.text_faint.opacity(0.45))
-                    .bg(color.opacity(0.04))
+                    .border_color(colors.border)
+                    .bg(colors.accent.opacity(0.035))
                     .child(
                         div()
                             .absolute()
-                            .left(u(10.0))
-                            .top(u(6.0))
+                            .left(u(12.0))
+                            .top(u(-9.0))
+                            .px(u(6.0))
+                            .bg(colors.panel)
                             .whitespace_nowrap()
-                            .text_size(u(11.5))
-                            .text_color(color)
+                            .text_size(u(11.0))
+                            .text_color(colors.text_faint)
                             .child(ns),
                     ),
             );
         }
     }
 
-    // Edges.
+    // The dot grid and the edges.
     let edge_state = {
         let graph = graph.clone();
         let positions = view.topology.positions.clone();
@@ -953,6 +1036,24 @@ fn graph_canvas(
                     window.refresh();
                 }
                 let (graph, positions, radii, fit, selected, colors) = &edge_state;
+                // `.netc`: a faint dot every 18 px.
+                let dot = colors.border_variant;
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let mut y = 9.0;
+                while y < height {
+                    let mut x = 9.0;
+                    while x < width {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                                gpui::size(px(1.5), px(1.5)),
+                            ),
+                            dot,
+                        ));
+                        x += 18.0;
+                    }
+                    y += 18.0;
+                }
                 let Some(graph) = graph else {
                     return;
                 };
@@ -985,23 +1086,17 @@ fn graph_canvas(
                             continue;
                         };
                         let share = ((1 + curve.volume) as f32).ln() / ((1 + max) as f32).ln();
-                        let width = 1.25 + 4.5 * share;
+                        let width = 1.25 + 3.5 * share;
+                        // The selected connection in the accent, drops dashed red.
                         let color = match curve.kind {
-                            CurveKind::Forwarded => colors.green.opacity(0.55),
+                            _ if is_selected => colors.accent,
+                            CurveKind::Forwarded => colors.text_faint.opacity(0.7),
                             CurveKind::Dropped => colors.red,
                             CurveKind::NoReply => colors.yellow,
                         };
-                        if is_selected {
-                            let mut glow = PathBuilder::stroke(px(width + 7.0));
-                            glow.move_to(at(from));
-                            glow.curve_to(at(to), at(ctrl));
-                            if let Ok(path) = glow.build() {
-                                window.paint_path(path, colors.accent.opacity(0.35));
-                            }
-                        }
                         let mut path = PathBuilder::stroke(px(width));
                         if curve.kind == CurveKind::Dropped {
-                            path = path.dash_array(&[px(6.0), px(4.0)]);
+                            path = path.dash_array(&[px(5.0), px(4.0)]);
                         }
                         path.move_to(at(from));
                         path.curve_to(at(to), at(ctrl));
@@ -1021,7 +1116,6 @@ fn graph_canvas(
                         }
                     }
                 }
-                let _ = radii;
             },
         )
         .absolute()
@@ -1030,15 +1124,16 @@ fn graph_canvas(
         .size_full(),
     );
 
-    // Nodes and labels (elements: clicks and hovers for free).
+    // Nodes as cards (elements: clicks and hovers for free).
     if let (Some(graph), Some((viewport, _))) = (graph.as_ref(), viewport) {
+        let scale = card_scale(viewport.scale);
         for (i, node) in graph.nodes.iter().enumerate() {
             let Some(position) = view.topology.positions.get(i) else {
                 continue;
             };
             let [x, y] = viewport.apply(*position);
-            let r = view.topology.radii.get(i).copied().unwrap_or(12.0) * viewport.scale;
-            let color = node_color(node, colors, &palette);
+            let hw = view.topology.radii.get(i).copied().unwrap_or(65.0) * scale;
+            let hh = CARD_HALF_HEIGHT * scale;
             let selected = view.topology.selected == Some(Selection::Node(node.id.clone()));
             let id = node.id.clone();
             let icon = match node.kind {
@@ -1046,62 +1141,88 @@ fn graph_canvas(
                 NodeKind::Host | NodeKind::RemoteNode | NodeKind::KubeApiServer => {
                     Some(IconName::Server)
                 }
+                NodeKind::Namespace => Some(IconName::Folder),
+                NodeKind::Folded => Some(IconName::Layers),
                 _ => None,
             };
-            let inner = if graph.bytes_only {
-                widgets::bytes(node.bytes)
-            } else {
-                compact(node.flows)
-            };
             let blocked = node.blocked > 0;
-            let tooltip: SharedString = format!(
-                "{}\n{}{}",
-                node.label,
-                if graph.bytes_only {
-                    widgets::bytes(node.bytes)
-                } else {
-                    widgets::plural(node.flows as usize, "flow", "flows")
-                },
-                if blocked {
-                    format!(" · {} blocked", widgets::count(node.blocked as usize))
-                } else {
-                    String::new()
-                }
-            )
-            .into();
+            let sub = card_sub(node, graph.bytes_only, view.topology.zoom);
+            let status = if blocked { colors.red } else { colors.green };
             let click_id = id.clone();
+            let text = (12.0 * scale).clamp(8.0, 12.0);
             layer = layer.child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("graph-node-{id}")))
                     .absolute()
-                    .left(px(x - r))
-                    .top(px(y - r))
-                    .size(px(r * 2.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if selected { colors.accent } else { color })
-                    .bg(color.opacity(if icon.is_some() { 0.35 } else { 0.2 }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .left(px(x - hw))
+                    .top(px(y - hh))
+                    .w(px(hw * 2.0))
+                    .h(px(hh * 2.0))
+                    .px(px((12.0 * scale).max(6.0)))
+                    .gap(px((9.0 * scale).max(5.0)))
+                    .rounded(px((11.0 * scale).max(6.0)))
+                    .bg(colors.elevated)
+                    .border_1()
+                    .overflow_hidden()
                     .cursor_pointer()
-                    .when(selected, |this| this.shadow_lg())
-                    .when_some(icon, |this, icon| {
-                        this.child(
-                            Icon::new(icon)
-                                .size((r * 0.9).clamp(10.0, 18.0))
-                                .color(colors.text),
-                        )
+                    .map(|this| {
+                        if selected {
+                            this.border_color(colors.accent)
+                                .shadow(vec![gpui::BoxShadow {
+                                    color: colors.accent_soft,
+                                    offset: point(px(0.), px(0.)),
+                                    blur_radius: px(0.),
+                                    spread_radius: px(3.),
+                                    inset: false,
+                                }])
+                        } else {
+                            this.border_color(if blocked {
+                                colors.red.opacity(0.6)
+                            } else {
+                                colors.border
+                            })
+                            .shadow_sm()
+                        }
                     })
-                    .when(icon.is_none() && r > 16.0, |this| {
-                        this.child(
-                            div()
-                                .font_family(fonts::MONO)
-                                .text_size(px(10.5))
-                                .text_color(colors.text)
-                                .child(inner),
-                        )
+                    .child(match icon {
+                        Some(icon) => Icon::new(icon)
+                            .size((12.0 * scale).clamp(9.0, 13.0))
+                            .color(if blocked {
+                                colors.red
+                            } else {
+                                colors.text_faint
+                            })
+                            .into_any_element(),
+                        None => div()
+                            .flex_none()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(status)
+                            .into_any_element(),
                     })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(fonts::MONO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(text))
+                                    .text_color(colors.text)
+                                    .child(node.label.clone()),
+                            )
+                            .when(scale >= 0.6, |this| {
+                                this.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(text - 1.0))
+                                        .text_color(colors.text_faint)
+                                        .child(sub),
+                                )
+                            }),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.graph_focus.focus(window, cx);
@@ -1109,33 +1230,14 @@ fn graph_canvas(
                         if event.click_count() == 2 {
                             this.show_selection_flows(window, cx);
                         }
-                    }))
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                    }),
-            );
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(px(x - 90.0))
-                    .top(px(y + r + 3.0))
-                    .w(px(180.0))
-                    .flex()
-                    .justify_center()
-                    .text_size(u(11.5))
-                    .text_color(if selected {
-                        colors.text
-                    } else {
-                        colors.text_muted
-                    })
-                    .when(selected, |this| this.font_weight(FontWeight::SEMIBOLD))
-                    .child(div().max_w_full().truncate().child(node.label.clone())),
+                    })),
             );
         }
-        // Blocked edges say what blocked them.
+        // Blocked and selected connections say what goes over them.
         let pairs = edge_pairs(graph);
         for edge in &graph.edges {
-            if edge.blocked() == 0 {
+            let is_selected = matches!(&view.topology.selected, Some(Selection::Edge(a, b)) if graph.nodes[edge.source].id == *a && graph.nodes[edge.target].id == *b);
+            if edge.blocked() == 0 && !is_selected {
                 continue;
             }
             let Some((from, ctrl, to)) = geometry(
@@ -1168,25 +1270,39 @@ fn graph_canvas(
                     mid[1] + dy / length * 16.0 + 8.0,
                 ];
             }
-            let label = if edge.dropped > 0 {
-                format!("{} dropped", compact(edge.dropped))
+            let (label, color) = if is_selected {
+                let volume = if graph.bytes_only {
+                    widgets::bytes(edge.bytes)
+                } else {
+                    format!("{} flows", compact(edge.flows))
+                };
+                let share = if edge.flows > 0 && edge.blocked() > 0 {
+                    format!(
+                        " · {:.0} % blocked",
+                        edge.blocked() as f64 * 100.0 / edge.flows as f64
+                    )
+                } else {
+                    String::new()
+                };
+                (format!("{volume}{share}"), colors.accent)
+            } else if edge.dropped > 0 {
+                (format!("{} dropped", compact(edge.dropped)), colors.red)
             } else {
-                format!("{} no reply", compact(edge.no_reply))
+                (
+                    format!("{} no reply", compact(edge.no_reply)),
+                    colors.yellow,
+                )
             };
             layer = layer.child(
                 div()
                     .absolute()
-                    .left(px(mid[0] - 60.0))
+                    .left(px(mid[0] - 80.0))
                     .top(px(mid[1] - 16.0))
-                    .w(px(120.0))
+                    .w(px(160.0))
                     .flex()
                     .justify_center()
                     .text_size(u(11.0))
-                    .text_color(if edge.dropped > 0 {
-                        colors.red
-                    } else {
-                        colors.yellow
-                    })
+                    .text_color(color)
                     .child(label),
             );
         }
@@ -1209,36 +1325,7 @@ fn graph_canvas(
                 .child(message),
         );
     }
-    // Zoom buttons.
-    let zoom_button =
-        |id: &'static str, icon: IconName, factor: f32, cx: &mut Context<NetworkFlowsView>| {
-            div()
-                .id(id)
-                .size(u(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(u(5.0))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.panel)
-                .cursor_pointer()
-                .child(Icon::new(icon).size(13.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.topology.scale = (this.topology.scale * factor).clamp(0.2, 5.0);
-                    cx.notify();
-                }))
-        };
-    layer = layer.child(
-        v_flex()
-            .absolute()
-            .right(u(12.0))
-            .bottom(u(10.0))
-            .gap(u(2.0))
-            .child(zoom_button("graph-zoom-in", IconName::Plus, 1.25, cx))
-            .child(zoom_button("graph-zoom-out", IconName::Minus, 0.8, cx)),
-    );
+    layer = layer.children(controls(view, colors, cx));
     layer
         .id("graph-layer")
         .on_mouse_down(
@@ -1296,7 +1383,7 @@ fn graph_canvas(
                 }
             }),
         )
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
             let Some(bounds) = this.topology.bounds.get() else {
                 return;
             };
@@ -1330,17 +1417,16 @@ fn side_panel(
     let weak = cx.entity().downgrade();
     let show = {
         let weak = weak.clone();
-        widgets::button(
-            "graph-show-flows",
-            Some(IconName::List),
-            "Show flows",
-            true,
-            colors,
-            move |_, window, cx| {
+        Button::new("graph-show-flows")
+            .small()
+            .primary()
+            .icon(IconName::List)
+            .label("Show flows")
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 weak.update(cx, |this, cx| this.show_selection_flows(window, cx))
                     .ok();
-            },
-        )
+            })
     };
     let volume = |flows: u64, bytes: u64| {
         if graph.bytes_only {
@@ -1372,9 +1458,10 @@ fn side_panel(
             };
             let (in_flows, in_bytes) = sum(&incoming);
             let (out_flows, out_bytes) = sum(&outgoing);
-            let mut rows: Vec<(SharedString, AnyElement)> = vec![
-                (
-                    "In".into(),
+            let mut rows = KvList::new()
+                .label_width(84.0)
+                .row(
+                    "In",
                     div()
                         .child(format!(
                             "{} · {}",
@@ -1382,9 +1469,9 @@ fn side_panel(
                             widgets::plural(incoming.len(), "peer", "peers")
                         ))
                         .into_any_element(),
-                ),
-                (
-                    "Out".into(),
+                )
+                .row(
+                    "Out",
                     div()
                         .child(format!(
                             "{} · {}",
@@ -1392,15 +1479,14 @@ fn side_panel(
                             widgets::plural(outgoing.len(), "peer", "peers")
                         ))
                         .into_any_element(),
-                ),
-            ];
+                );
             if let Some(edge) = inside {
-                rows.push((
-                    "Inside".into(),
+                rows = rows.row(
+                    "Inside",
                     div()
                         .child(volume(edge.flows, edge.bytes))
                         .into_any_element(),
-                ));
+                );
             }
             if node.blocked > 0 {
                 // The most common reason among the edges that touch it.
@@ -1412,15 +1498,15 @@ fn side_panel(
                     .max_by_key(|p| p.flows)
                     .map(|p| format!(" · {}", p.text))
                     .unwrap_or_default();
-                rows.push((
-                    "Blocked".into(),
+                rows = rows.row(
+                    "Blocked",
                     div()
                         .min_w_0()
                         .truncate()
                         .text_color(colors.red)
                         .child(format!("{}{reason}", widgets::count(node.blocked as usize)))
                         .into_any_element(),
-                ));
+                );
             }
             let mut peers: Vec<(String, u64, u64)> = incoming
                 .iter()
@@ -1449,21 +1535,19 @@ fn side_panel(
             let zoom_in = (node.kind == NodeKind::Namespace).then(|| {
                 let weak = weak.clone();
                 let filter = node.filter.clone();
-                widgets::button(
-                    "graph-workloads",
-                    Some(IconName::Waypoints),
-                    "Workloads",
-                    false,
-                    colors,
-                    move |_, _, cx| {
+                Button::new("graph-workloads")
+                    .small()
+                    .icon(IconName::Waypoints)
+                    .label("Workloads")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         let filter = filter.clone();
                         weak.update(cx, |this, cx| {
                             this.add_term(&filter, cx);
                             this.set_zoom(Zoom::Workloads, cx);
                         })
                         .ok();
-                    },
-                )
+                    })
             });
             let heading = v_flex()
                 .gap(u(8.0))
@@ -1481,14 +1565,23 @@ fn side_panel(
                             .size(14.0)
                             .color(colors.accent),
                         )
-                        .child(widgets::mono(node.label.clone(), colors).text_size(u(12.5))),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.5))
+                                .child(Selectable::new("heading", node.label.clone())),
+                        ),
                 )
                 .child(h_flex().gap(u(6.0)).child(show).children(zoom_in))
                 .into_any_element();
-            let traffic =
-                widgets::section(format!("Traffic · last {}", view.window.label()), colors)
-                    .child(widgets::kv(rows, 84.0, colors))
-                    .into_any_element();
+            let traffic = Section::new(
+                "section-traffic",
+                format!("Traffic · last {}", view.window.label()),
+            )
+            .child(rows)
+            .into_any_element();
             let counts = |label: String, flows: u64, blocked: u64| {
                 h_flex()
                     .gap(u(8.0))
@@ -1527,10 +1620,9 @@ fn side_panel(
                     )
             };
             let members = graph.members.get(&node.id).filter(|m| !m.is_empty());
-            let peer_list = widgets::section("Peers", colors)
-                .when(members.is_none(), |this| this.border_b_0())
+            let peer_list = Section::new("section-peers", "Peers")
                 .child(
-                    v_flex().gap(u(3.0)).children(
+                    card(colors).px(u(11.0)).py(u(9.0)).gap(u(3.0)).children(
                         peers
                             .into_iter()
                             .take(12)
@@ -1541,10 +1633,9 @@ fn side_panel(
             let mut sections = vec![traffic, peer_list];
             if let Some(members) = members {
                 sections.push(
-                    widgets::section("Workloads", colors)
-                        .border_b_0()
+                    Section::new("section-workloads", "Workloads")
                         .child(
-                            v_flex().gap(u(3.0)).children(
+                            card(colors).px(u(11.0)).py(u(9.0)).gap(u(3.0)).children(
                                 members
                                     .iter()
                                     .take(12)
@@ -1562,8 +1653,8 @@ fn side_panel(
                 .edges
                 .iter()
                 .find(|e| e.source == ia && e.target == ib)?;
-            let mut rows: Vec<(SharedString, AnyElement)> = vec![(
-                "Volume".into(),
+            let mut rows = KvList::new().label_width(84.0).row(
+                "Volume",
                 div()
                     .child(format!(
                         "{} · last {}",
@@ -1571,10 +1662,10 @@ fn side_panel(
                         view.window.label()
                     ))
                     .into_any_element(),
-            )];
+            );
             if !graph.bytes_only {
-                rows.push((
-                    "Verdicts".into(),
+                rows = rows.row(
+                    "Verdicts",
                     h_flex()
                         .gap(u(8.0))
                         .when(edge.forwarded > 0, |this| {
@@ -1599,21 +1690,21 @@ fn side_panel(
                             )
                         })
                         .into_any_element(),
-                ));
+                );
             }
             if !edge.ports.is_empty() {
-                rows.push((
-                    "Ports".into(),
-                    widgets::mono(
+                rows = rows.row(
+                    "Ports",
+                    kv_mono(
+                        "value",
                         edge.ports
                             .iter()
                             .map(|(p, _)| p.to_string())
                             .collect::<Vec<_>>()
                             .join(", "),
-                        colors,
                     )
                     .into_any_element(),
-                ));
+                );
             }
             let heading = v_flex()
                 .gap(u(8.0))
@@ -1628,11 +1719,18 @@ fn side_panel(
                             },
                         ))
                         .child(
-                            widgets::mono(
-                                format!("{} → {}", graph.nodes[ia].label, graph.nodes[ib].label),
-                                colors,
-                            )
-                            .text_size(u(12.5)),
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.5))
+                                .child(Selectable::new(
+                                    "heading",
+                                    format!(
+                                        "{} → {}",
+                                        graph.nodes[ia].label, graph.nodes[ib].label
+                                    ),
+                                )),
                         ),
                 )
                 .child(
@@ -1647,13 +1745,12 @@ fn side_panel(
                                 ))
                             })
                             .map(|(name, target)| {
-                                widgets::button(
-                                    "graph-open-policy",
-                                    Some(IconName::Shield),
-                                    format!("Open {name}"),
-                                    false,
-                                    colors,
-                                    move |_, window, cx| {
+                                Button::new("graph-open-policy")
+                                    .small()
+                                    .icon(IconName::Shield)
+                                    .label(format!("Open {name}"))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
                                         window.dispatch_action(
                                             Box::new(OpenView(ViewRequest::for_resource(
                                                 ViewKind::Details,
@@ -1661,24 +1758,74 @@ fn side_panel(
                                             ))),
                                             cx,
                                         );
-                                    },
-                                )
+                                    })
                             }),
                     ),
                 )
                 .into_any_element();
+            // `.stats`: volume, blocked, share.
+            let tile = |value: String, label: &'static str, alarm: bool| {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px(u(10.0))
+                    .py(u(9.0))
+                    .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(u(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if alarm { colors.red } else { colors.text })
+                            .child(value),
+                    )
+                    .child(
+                        div()
+                            .text_size(u(11.0))
+                            .text_color(colors.text_faint)
+                            .child(label),
+                    )
+            };
+            let blocked = edge.blocked();
+            let stats = h_flex()
+                .gap(u(8.0))
+                .child(if graph.bytes_only {
+                    tile(widgets::bytes(edge.bytes), "bytes", false)
+                } else {
+                    tile(compact(edge.flows), "flows", false)
+                })
+                .child(tile(compact(blocked), "blocked", blocked > 0))
+                .child(tile(
+                    if edge.flows > 0 {
+                        format!("{:.0} %", blocked as f64 * 100.0 / edge.flows as f64)
+                    } else {
+                        "—".into()
+                    },
+                    "blocked share",
+                    blocked > 0,
+                ))
+                .into_any_element();
             let mut sections = vec![
-                widgets::section("Connection", colors)
-                    .child(widgets::kv(rows, 84.0, colors))
+                stats,
+                Section::new("section-connection", "Connection")
+                    .child(rows)
                     .into_any_element(),
             ];
             if !edge.policies.is_empty() {
                 sections.push(
-                    widgets::section("Policy", colors)
-                        .border_b_0()
+                    Section::new("section-blocked", "Blocked by policy")
                         .child(
                             v_flex()
                                 .gap(u(6.0))
+                                .px(u(12.0))
+                                .py(u(11.0))
+                                .rounded(u(kubyl_ui::sizes::RADIUS_CARD))
+                                .bg(colors.red_soft)
+                                .border_1()
+                                .border_color(colors.red.opacity(0.22))
                                 .children(edge.policies.iter().take(5).map(|policy| {
                                     h_flex()
                                         .items_start()
@@ -1715,17 +1862,21 @@ fn side_panel(
             .flex_none()
             .w(u(320.0))
             .h_full()
+            .rounded(u(kubyl_ui::sizes::RADIUS_PANEL))
             .bg(colors.panel)
-            .border_l_1()
-            .border_color(colors.border)
+            .border_1()
+            .border_color(colors.border_variant)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .flex_none()
-                    .h(u(34.0))
-                    .px(u(12.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
+                    .px(u(16.0))
+                    .pt(u(12.0))
+                    .gap(u(6.0))
+                    .text_size(u(11.0))
+                    .text_color(colors.text_faint)
+                    .child(Icon::new(IconName::Waypoints).size(12.0))
+                    .child(div().flex_1().child(title))
                     .child(close),
             )
             .child(kubyl_ui::SelectionScope::new(
@@ -1735,15 +1886,23 @@ fn side_panel(
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .pb(u(12.0))
                     .child(
                         div()
-                            .px(u(14.0))
-                            .py(u(12.0))
+                            .px(u(16.0))
+                            .pt(u(6.0))
+                            .pb(u(12.0))
                             .border_b_1()
                             .border_color(colors.border_variant)
                             .child(heading),
                     )
-                    .children(sections),
+                    .child(
+                        v_flex()
+                            .px(u(12.0))
+                            .pt(u(12.0))
+                            .gap(u(14.0))
+                            .children(sections),
+                    ),
             ))
             .into_any_element(),
     )

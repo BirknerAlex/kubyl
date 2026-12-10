@@ -19,6 +19,7 @@ pub struct Tab {
     dot: Option<Hsla>,
     active: bool,
     dirty: bool,
+    icon_only: bool,
     on_click: Option<ClickHandler>,
     on_close: Option<CloseHandler>,
     decorate: Option<Decorate<Stateful<Div>>>,
@@ -35,6 +36,7 @@ impl Tab {
             dot: None,
             active: false,
             dirty: false,
+            icon_only: false,
             on_click: None,
             on_close: None,
             decorate: None,
@@ -50,6 +52,12 @@ impl Tab {
     /// A colored dot before the icon (e.g. the cluster color).
     pub fn dot(mut self, color: Option<Hsla>) -> Self {
         self.dot = color;
+        self
+    }
+
+    /// Only the icon, the label in a tooltip (inactive dock panels, so narrow docks don't clip).
+    pub fn icon_only(mut self, icon_only: bool) -> Self {
+        self.icon_only = icon_only;
         self
     }
 
@@ -93,6 +101,7 @@ impl RenderOnce for Tab {
             colors.text_dim
         };
         let on_close = self.on_close.map(std::rc::Rc::new);
+        let has_icon = self.icon.is_some();
         let close_button = {
             let on_close = on_close.clone();
             div()
@@ -146,25 +155,29 @@ impl RenderOnce for Tab {
             Some(close_button.into_any_element())
         };
 
+        // A full strip shrinks its tabs (titles truncate, the × stays) before it scrolls.
         h_flex()
             .id(self.id)
             .group(group)
-            .flex_none()
-            .h_full()
-            .pl(u(14.0))
-            .pr(u(10.0))
+            // The active tab keeps its title; the others give way first.
+            .flex_shrink(if self.active { 0.0 } else { 1.0 })
+            .min_w(u(if self.icon_only { 0.0 } else { 84.0 }))
+            .overflow_hidden()
+            .my(u(4.0))
+            .pl(u(10.0))
+            .pr(u(6.0))
             .gap(u(7.0))
-            .border_r_1()
-            .border_color(colors.border)
+            .rounded(u(sizes::RADIUS))
             .whitespace_nowrap()
             .cursor_pointer()
             .map(|this| {
-                // The active tab merges into the content below: no bottom border.
                 if self.active {
-                    this.bg(colors.background).text_color(colors.text)
+                    this.bg(colors.elevated)
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .text_color(colors.text)
                 } else {
-                    this.border_b_1()
-                        .text_color(colors.text_dim)
+                    this.text_color(colors.text_muted)
                         .hover(|style| style.bg(colors.hover))
                 }
             })
@@ -172,9 +185,24 @@ impl RenderOnce for Tab {
             .when_some(self.icon, |this, path| {
                 this.child(Icon::from_path(path).size(13.0).color(icon_color))
             })
-            .child(self.label)
+            .map(|this| {
+                if self.icon_only && has_icon {
+                    let label = self.label.clone();
+                    this.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                } else {
+                    this.child(
+                        div()
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .truncate()
+                            .child(self.label),
+                    )
+                }
+            })
             .children(trailing)
-            .when(!closable, |this| this.pr(u(14.0)))
+            .when(!closable, |this| this.pr(u(10.0)))
             .when_some(self.on_click, |this, f| this.on_click(f))
             .when_some(on_close, |this, f| {
                 this.on_mouse_up(MouseButton::Middle, move |_, window, cx| f(window, cx))
@@ -239,7 +267,11 @@ impl RenderOnce for TabBar {
             .flex_none()
             .h(u(sizes::TAB_BAR))
             .items_stretch()
-            .bg(colors.panel)
+            .px(u(8.0))
+            .gap(u(2.0))
+            .bg(colors.background)
+            .border_b_1()
+            .border_color(colors.border_variant)
             .child(
                 h_flex()
                     .id(self.id)
@@ -247,27 +279,18 @@ impl RenderOnce for TabBar {
                     .min_w_0()
                     .h_full()
                     .items_stretch()
+                    .gap(u(2.0))
                     .overflow_x_scroll()
                     .children(self.tabs)
                     .child(
                         div()
                             .flex_1()
                             .min_w(u(16.0))
-                            .border_b_1()
-                            .border_color(colors.border)
                             .when_some(self.decorate_end, |this, f| f(this)),
                     ),
             )
             .when(!self.tools.is_empty(), |this| {
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .px(u(8.0))
-                        .gap(u(2.0))
-                        .border_b_1()
-                        .border_color(colors.border)
-                        .children(self.tools),
-                )
+                this.child(h_flex().flex_none().gap(u(2.0)).children(self.tools))
             })
     }
 }

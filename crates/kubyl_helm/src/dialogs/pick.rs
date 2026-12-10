@@ -10,12 +10,11 @@ use gpui::{
 use gpui_component::WindowExt as _;
 use gpui_component::input::{InputEvent, InputState};
 use kubyl_core::ClusterId;
-use kubyl_ui::{ActiveColors, Icon, IconName, fonts, h_flex, u, v_flex};
+use kubyl_ui::{ActiveColors, EmptyState, Icon, IconName, StatusPill, fonts, h_flex, u, v_flex};
 
 use super::{footer, header, input_box, open};
 use crate::releases::status_tone;
 use crate::service::{Helm, HelmLease, ReleaseRow};
-use crate::widgets;
 
 type OnPick = Rc<dyn Fn(ReleaseRow, &mut Window, &mut App)>;
 
@@ -125,7 +124,7 @@ impl Render for ReleasePicker {
             .gap(u(1.0))
             .overflow_y_scroll()
             .when(rows.is_empty(), |this| {
-                this.child(widgets::empty("No Helm releases.", &colors))
+                this.child(EmptyState::new("No Helm releases.").into_any_element())
             })
             .children(rows.into_iter().enumerate().map(|(i, row)| {
                 let status = row.latest().status.clone();
@@ -134,7 +133,7 @@ impl Render for ReleasePicker {
                     .gap(u(8.0))
                     .px(u(10.0))
                     .py(u(6.0))
-                    .rounded(u(5.0))
+                    .rounded(u(kubyl_ui::sizes::RADIUS))
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.hover))
                     .child(Icon::new(IconName::Anchor).size(13.0).color(colors.accent))
@@ -153,7 +152,7 @@ impl Render for ReleasePicker {
                             .text_color(colors.text_dim)
                             .child(row.namespace.clone()),
                     )
-                    .child(widgets::pill(status.clone(), status_tone(&status), &colors))
+                    .child(StatusPill::new(status.clone(), status_tone(&status)))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.pick(row.clone(), window, cx)),
                     )

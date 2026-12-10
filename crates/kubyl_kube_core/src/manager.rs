@@ -27,9 +27,7 @@ use crate::discovery::{self, Discovery};
 use crate::groups::{self, GroupOptions};
 use crate::kubeconfig::{self, ContextInfo, Loaded, Source, SourceSpec};
 use crate::openapi;
-use crate::settings::{
-    ColorTag, ContextSettings, KubeSettings, context_color_tag, display_path, expand_home,
-};
+use crate::settings::{ColorTag, ContextSettings, KubeSettings, display_path, expand_home};
 use crate::watches::{self, NamespaceUpdate};
 
 /// Delay before re-running discovery after CRDs change (installs come in bursts).
@@ -221,7 +219,22 @@ pub struct KubeState {
     /// file's current context isn't one of its members).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaces: BTreeMap<String, String>,
+    /// Scopes used last, newest first (the sidebar's Recent rows).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<RecentScope>,
 }
+
+/// A cluster and namespace the user worked in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentScope {
+    pub cluster: ClusterId,
+    /// `None` = all namespaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// How many scopes [`KubeState::recent`] keeps.
+const RECENT_SCOPES: usize = 6;
 
 impl StateSection for KubeState {
     const KEY: &'static str = "kube";
@@ -462,7 +475,24 @@ impl ManagerCore {
     /// The color tag of an entry: its own, or a stable default.
     pub fn color_tag(&self, id: &ClusterId) -> ColorTag {
         let id = self.resolve(id);
-        context_color_tag(id.as_str(), &self.context_settings(&id))
+        let settings = self.context_settings(&id);
+        if let Some(color) = settings.color {
+            return color;
+        }
+        // Spread over the other contexts without a color, so two clusters rarely look alike.
+        let others: Vec<ClusterId> = self
+            .contexts()
+            .filter(|c| {
+                let s = self.context_settings(&c.id);
+                s.color.is_none() && !s.production
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        ColorTag::default_among(
+            id.as_str(),
+            settings.production,
+            others.iter().map(|c| c.as_str()),
+        )
     }
 
     /// True until the first load finished.
@@ -1827,7 +1857,7 @@ impl ManagerCore {
     /// starts in the file's current context's namespace when that context is a member (after
     /// `oc project foo` Kubyl opens `foo` next time), else in the last namespace used in Kubyl,
     /// else in its first member's.
-    fn initial_namespace(&self, id: &ClusterId) -> Option<String> {
+    pub fn initial_namespace(&self, id: &ClusterId) -> Option<String> {
         if let Some(namespace) = self.context_settings(id).default_namespace {
             return Some(namespace);
         }
@@ -1875,6 +1905,28 @@ impl ManagerCore {
             .namespaces
             .insert(id.to_string(), namespace.to_string());
         host.effect(KubeEffect::SaveState(self.state.clone()));
+    }
+
+    /// Puts `scope` first in the recent scopes (state.json). Call when the title bar's cluster
+    /// or namespace changes.
+    pub fn remember_scope(&mut self, scope: RecentScope, host: &mut dyn Host<Self>) {
+        if self.state.recent.first() == Some(&scope) || self.context(&scope.cluster).is_none() {
+            return;
+        }
+        self.state.recent.retain(|r| r != &scope);
+        self.state.recent.insert(0, scope);
+        self.state.recent.truncate(RECENT_SCOPES);
+        host.effect(KubeEffect::SaveState(self.state.clone()));
+    }
+
+    /// Scopes used last, newest first, of contexts that still exist.
+    pub fn recent_scopes(&self) -> Vec<RecentScope> {
+        self.state
+            .recent
+            .iter()
+            .filter(|r| self.context(&r.cluster).is_some())
+            .cloned()
+            .collect()
     }
 
     /// How the chrome shows a cluster (the GPUI side adds theme colors).
@@ -2200,6 +2252,33 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, KubeEffect::ClusterIdsChanged))
         );
+    }
+
+    #[test]
+    fn recent_scopes_are_newest_first_without_duplicates() {
+        let (_dir, mut host, mut core) = setup();
+        let ids: Vec<ClusterId> = core.all_contexts().iter().map(|c| c.id.clone()).collect();
+        let scope = |cluster: &ClusterId, namespace: Option<&str>| RecentScope {
+            cluster: cluster.clone(),
+            namespace: namespace.map(str::to_string),
+        };
+        core.remember_scope(scope(&ids[0], Some("payments")), &mut host);
+        core.remember_scope(scope(&ids[1], None), &mut host);
+        core.remember_scope(scope(&ids[0], Some("payments")), &mut host);
+        assert_eq!(
+            core.recent_scopes(),
+            [scope(&ids[0], Some("payments")), scope(&ids[1], None)]
+        );
+        // The same scope again changes nothing; unknown contexts aren't kept.
+        let saves = host.effects.len();
+        core.remember_scope(scope(&ids[0], Some("payments")), &mut host);
+        core.remember_scope(scope(&ClusterId::new("gone"), None), &mut host);
+        assert_eq!(host.effects.len(), saves);
+        for ix in 0..10 {
+            core.remember_scope(scope(&ids[1], Some(&format!("ns-{ix}"))), &mut host);
+        }
+        assert_eq!(core.recent_scopes().len(), RECENT_SCOPES);
+        assert_eq!(core.recent_scopes()[0], scope(&ids[1], Some("ns-9")));
     }
 
     #[test]
