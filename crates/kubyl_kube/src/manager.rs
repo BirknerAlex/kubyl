@@ -380,7 +380,8 @@ impl ConnectionManager {
         self.core.recent_scopes()
     }
 
-    /// Keeps the last namespace used in each group, and the recent scopes (state.json).
+    /// Keeps the last namespace used in each context and group, and the recent scopes
+    /// (state.json).
     fn remember_namespace(&mut self, cx: &mut Context<Self>) {
         let active = ActiveContext::global(cx);
         if let Some(cluster) = &active.cluster {
@@ -391,13 +392,13 @@ impl ConnectionManager {
             hosted(self, cx, |core, host| core.remember_scope(scope, host));
         }
         let active = ActiveContext::global(cx);
-        let (Some(cluster), Some(namespace)) = (&active.cluster, &active.namespace) else {
+        let Some(cluster) = &active.cluster else {
             return;
         };
         let id = cluster.id.clone();
-        let namespace = namespace.to_string();
+        let namespace = active.namespace.as_ref().map(|n| n.to_string());
         hosted(self, cx, |core, host| {
-            core.remember_namespace(&id, &namespace, host)
+            core.remember_namespace(&id, namespace.as_deref(), host)
         });
     }
 
@@ -846,6 +847,40 @@ mod tests {
         manager.read_with(cx, |m, _| {
             let namespaces = fallback_namespaces(m.context(&group), &Default::default(), None);
             assert_eq!(namespaces.kubeconfig, ["ops", "payments", "shop"]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_context_starts_again_in_the_last_namespace_used(cx: &mut TestAppContext) {
+        let (_dir, _file, manager) = oc_setup(cx, "");
+        let id = manager.read_with(cx, |m, _| m.contexts().next().unwrap().id.clone());
+        // First time: the kubeconfig namespace.
+        manager.update(cx, |m, cx| m.activate(&id, cx));
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(ActiveContext::global(cx).namespace.as_deref(), Some("shop")));
+        // The user moves to another namespace (the one they may list in).
+        let badge = manager.read_with(cx, |m, cx| m.badge(&id, cx));
+        cx.update(|cx| {
+            ActiveContext::set(
+                cx,
+                ActiveContext {
+                    cluster: Some(badge),
+                    namespace: Some("payments".into()),
+                },
+            )
+        });
+        cx.run_until_parked();
+        // Activating the context again (sidebar, restart) keeps it there.
+        manager.update(cx, |m, cx| m.activate(&id, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                ActiveContext::global(cx).namespace.as_deref(),
+                Some("payments")
+            )
+        });
+        manager.read_with(cx, |m, _| {
+            assert_eq!(m.initial_namespace(&id).as_deref(), Some("payments"))
         });
     }
 
