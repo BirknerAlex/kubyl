@@ -2,6 +2,12 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.12.0] - 2026-12-11
+
+### Features
+
+- Official GPUI 0.3, redesign and per-tab cluster scope ([951d2b7](https://github.com/BirknerAlex/kubyl/commit/951d2b79778956ab0bc11953aa51b701cba1fa67))
+
 ## [0.11.0] - 2026-11-03
 
 ### Bug Fixes
