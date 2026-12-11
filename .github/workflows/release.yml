@@ -122,7 +122,8 @@ jobs:
     name: Build macOS (universal, notarized)
     needs: version
     if: needs.version.outputs.proceed == 'true'
-    runs-on: macos-14
+    # macos-14 is no longer a supported runner configuration; macos-15 is arm64 as well.
+    runs-on: macos-15
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -319,7 +320,10 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            # Pinned (not ubuntu-latest): binaries linked on a newer glibc than the Flatpak
+            # runtime and older distros ship fail to start (GLIBC_2.43 not found). arm64 uses
+            # the 24.04 image too.
+            runner: ubuntu-24.04
             arch: amd64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
