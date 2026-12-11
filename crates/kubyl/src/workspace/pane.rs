@@ -202,7 +202,9 @@ impl Pane {
     }
 
     /// Adds `item` after the active tab and activates it. If a tab for the same request is
-    /// already open, activates that one instead and drops `item`.
+    /// already open, activates that one instead and drops `item`; that tab takes the
+    /// namespaces `item` was opened in (a list's request doesn't carry its namespaces, so
+    /// opening "Pods in the shown namespace" would otherwise land on a tab in another one).
     pub fn add_item(
         &mut self,
         item: Box<dyn TabHandle>,
@@ -216,6 +218,15 @@ impl Pane {
                 .iter()
                 .position(|i| i.view_request(cx).as_ref() == Some(&request))
         {
+            if let Some(wanted) = item.scope_namespaces(cx) {
+                let tab = &self.items[existing];
+                if tab
+                    .scope_namespaces(cx)
+                    .is_some_and(|current| current != wanted)
+                {
+                    tab.set_scope_namespaces(wanted, window, cx);
+                }
+            }
             self.activate(existing, focus, window, cx);
             return;
         }

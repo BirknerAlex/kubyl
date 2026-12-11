@@ -348,11 +348,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens `request` in the active pane (or activates the tab that already shows it).
+    /// Opens `request` in the active pane (or activates the tab that already shows it, in the
+    /// requested scope).
     pub fn open(&mut self, request: &ViewRequest, window: &mut Window, cx: &mut Context<Self>) {
         let item = build_view(request, window, cx);
         self.active_pane
             .update(cx, |pane, cx| pane.add_item(item, true, window, cx));
+        // The tab may have been active already and re-scoped: the title bar shows its scope.
+        self.followed_tab = None;
+        self.follow_active_tab(cx);
     }
 
     /// The scope card, the pickers and recent scopes change the active tab's scope only: a list
@@ -1338,6 +1342,83 @@ mod tests {
                 assert_eq!(workspace.active_pane.read(cx).items().len(), 2);
             })
             .unwrap();
+    }
+
+    /// A list-like tab: its request doesn't carry the namespaces it shows.
+    struct Scoped {
+        focus: gpui::FocusHandle,
+        namespaces: Vec<String>,
+    }
+
+    impl Render for Scoped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl gpui::Focusable for Scoped {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl kubyl_core::TabView for Scoped {
+        fn tab_title(&self, _: &App) -> SharedString {
+            "scoped".into()
+        }
+
+        fn scope_namespaces(&self, _: &App) -> Option<Vec<String>> {
+            Some(self.namespaces.clone())
+        }
+
+        fn set_scope_namespaces(
+            &mut self,
+            namespaces: Vec<String>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+            self.namespaces = namespaces;
+        }
+
+        fn view_request(&self, _: &App) -> Option<ViewRequest> {
+            Some(ViewRequest::new(kubyl_core::ViewKind::Table))
+        }
+    }
+
+    /// Opening a list that is already open in another namespace (a namespace favorite, the
+    /// sidebar's row while the title bar shows another namespace) re-scopes the open tab
+    /// instead of leaving it in the old one.
+    #[gpui::test]
+    fn reopening_a_list_moves_its_tab_to_the_requested_namespace(cx: &mut TestAppContext) {
+        let _dir = init(cx);
+        let window = open(cx, WorkspaceLayout::default());
+        let scoped = |namespace: &str, cx: &mut Context<Workspace>| {
+            let namespaces = vec![namespace.to_string()];
+            cx.new(|cx| Scoped {
+                focus: cx.focus_handle(),
+                namespaces,
+            })
+        };
+        let (first, second) = window
+            .update(cx, |workspace, window, cx| {
+                let first = scoped("team-a", cx);
+                let second = scoped("team-b", cx);
+                workspace.active_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(first.clone()), true, window, cx);
+                    pane.add_item(Box::new(second.clone()), true, window, cx);
+                });
+                (first, second)
+            })
+            .unwrap();
+        window
+            .update(cx, |workspace, _, cx| {
+                let pane = workspace.active_pane.read(cx);
+                assert_eq!(pane.items().len(), 2, "Welcome and the reused tab");
+                assert_eq!(pane.active_item().unwrap().entity_id(), first.entity_id());
+                assert_eq!(first.read(cx).namespaces, ["team-b"]);
+            })
+            .unwrap();
+        drop(second);
     }
 
     #[gpui::test]
