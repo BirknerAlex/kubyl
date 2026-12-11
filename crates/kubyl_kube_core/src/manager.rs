@@ -215,10 +215,10 @@ pub enum ConnectionEvent {
 #[serde(default)]
 pub struct KubeState {
     pub active: Option<ClusterId>,
-    /// The namespace last used in each group (where a group starts after a restart when the
-    /// file's current context isn't one of its members).
+    /// The namespace last used in each context or group (where it starts again, e.g. after a
+    /// restart; a group follows the file's current context first). `None` = all namespaces.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub namespaces: BTreeMap<String, String>,
+    pub namespaces: BTreeMap<String, Option<String>>,
     /// Scopes used last, newest first (the sidebar's Recent rows).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<RecentScope>,
@@ -1853,17 +1853,21 @@ impl ManagerCore {
         host.notify();
     }
 
-    /// Where an entry starts: its default namespace, else its kubeconfig namespace. A group
-    /// starts in the file's current context's namespace when that context is a member (after
-    /// `oc project foo` Kubyl opens `foo` next time), else in the last namespace used in Kubyl,
-    /// else in its first member's.
+    /// Where an entry starts: its default namespace, else the last namespace used in Kubyl,
+    /// else its kubeconfig namespace (which the user may not even be allowed to list in). A
+    /// group starts in the file's current context's namespace when that context is a member
+    /// (after `oc project foo` Kubyl opens `foo` next time), else in the last namespace used in
+    /// Kubyl, else in its first member's.
     pub fn initial_namespace(&self, id: &ClusterId) -> Option<String> {
         if let Some(namespace) = self.context_settings(id).default_namespace {
             return Some(namespace);
         }
         let entry = self.context(id)?;
         if !entry.is_group() {
-            return entry.namespace.clone();
+            return match self.state.namespaces.get(entry.id.as_str()) {
+                Some(remembered) => remembered.clone(),
+                None => entry.namespace.clone(),
+            };
         }
         let current = self
             .loaded
@@ -1878,7 +1882,7 @@ impl ManagerCore {
             return member.namespace.clone();
         }
         if let Some(namespace) = self.state.namespaces.get(entry.id.as_str()) {
-            return Some(namespace.clone());
+            return namespace.clone();
         }
         entry
             .members
@@ -1887,23 +1891,23 @@ impl ManagerCore {
             .and_then(|m| m.namespace.clone())
     }
 
-    /// Keeps the last namespace used in each group (state.json). Call when the title bar's
-    /// cluster or namespace changes.
+    /// Keeps the last namespace used in each context and group (`None` = all namespaces) in
+    /// state.json. Call when the title bar's cluster or namespace changes.
     pub fn remember_namespace(
         &mut self,
         id: &ClusterId,
-        namespace: &str,
+        namespace: Option<&str>,
         host: &mut dyn Host<Self>,
     ) {
-        if !self.context(id).is_some_and(ContextInfo::is_group) {
+        if self.context(id).is_none() {
             return;
         }
-        if self.state.namespaces.get(id.as_str()).map(String::as_str) == Some(namespace) {
+        if self.state.namespaces.get(id.as_str()).map(Option::as_deref) == Some(namespace) {
             return;
         }
         self.state
             .namespaces
-            .insert(id.to_string(), namespace.to_string());
+            .insert(id.to_string(), namespace.map(str::to_string));
         host.effect(KubeEffect::SaveState(self.state.clone()));
     }
 
