@@ -2,6 +2,12 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.12.3] - 2026-12-11
+
+### Bug Fixes
+
+- App menus move into the sidebar header on Windows and Linux ([aa9e77f](https://github.com/BirknerAlex/kubyl/commit/aa9e77f5bf863a18b9059954ab9ff38907013980))
+
 ## [0.12.2] - 2026-12-11
 
 ### Bug Fixes
