@@ -77,6 +77,7 @@ icons! {
     Lock => "lock",
     Maximize => "maximize-2",
     Minimize => "minimize-2",
+    Menu => "menu",
     Minus => "minus",
     Moon => "moon",
     Network => "network",

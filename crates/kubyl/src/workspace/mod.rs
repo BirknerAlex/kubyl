@@ -129,7 +129,6 @@ pub struct Workspace {
     followed_tab: Option<EntityId>,
     focus: FocusHandle,
     /// The title bar's application menus; macOS has the system menu bar instead.
-    menu_bar: Option<Entity<gpui_component::menu::AppMenuBar>>,
     _subscriptions: Vec<Subscription>,
     /// The last selection that switched the right dock to Details.
     last_selection: Option<String>,
@@ -239,8 +238,6 @@ impl Workspace {
             overlay: None,
             followed_tab,
             focus: cx.focus_handle(),
-            menu_bar: (!cfg!(target_os = "macos"))
-                .then(|| gpui_component::menu::AppMenuBar::new(cx)),
             _subscriptions: subscriptions,
             last_selection: None,
             selection_tab: None,
@@ -706,7 +703,10 @@ impl Workspace {
         WindowToolbar::new(title)
             .subtitle(subtitle)
             .unread(unread)
-            .menu_bar(self.menu_bar.clone())
+            .menu_button(
+                (!cfg!(target_os = "macos") && !self.docks.sidebar.visible)
+                    .then(|| kubyl_ui::app_menu_button(cx.colors()).into_any_element()),
+            )
             .inset_traffic_lights(!self.docks.sidebar.visible)
             .end_child(
                 IconButton::new("toggle-sidebar", IconName::Columns)
@@ -745,6 +745,9 @@ impl Workspace {
         }
         let scale = Self::rem_scale(window);
         let size = |dock: &DockLayout| -> Pixels { px(dock.size * scale) };
+        let sidebar_width = self.docks.sidebar.size * scale;
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_width(sidebar_width, cx));
         let this = cx.entity().downgrade();
         let on_resize = move |_: &Entity<ResizableState>, window: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| this.sync_dock_sizes(window, cx))
