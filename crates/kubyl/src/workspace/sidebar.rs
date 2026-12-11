@@ -2,17 +2,17 @@
 //! active tab, its recent scopes and the registered sidebar sections.
 
 use gpui::{
-    AnyView, App, Context, FocusHandle, Focusable, IntoElement, Render, SharedString, Window, div,
-    prelude::*,
+    AnyView, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, SharedString,
+    Window, div, prelude::*,
 };
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{AppMenuBar, DropdownMenu as _, PopupMenuItem};
 use kubyl_core::actions::{AddKubeconfig, FilterSidebar, NewKubeconfig, ScopeActiveTab};
 use kubyl_core::{ActiveContext, ChromeRegistry, TabNamespaces};
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::ui::{OpenClusters, PasteKubeconfig};
 use kubyl_ui::{
-    ActiveColors, IconButton, IconName, ScopeCard, SidebarDragStrip, TreeRow, cluster_avatar,
-    sizes, u, v_flex,
+    ActiveColors, INLINE_MENUS_MIN_WIDTH, IconButton, IconName, ScopeCard, SidebarDragStrip,
+    TreeRow, app_menu_button, cluster_avatar, sizes, u, v_flex,
 };
 
 /// How many recent scopes the sidebar lists (the current one isn't among them).
@@ -22,6 +22,11 @@ pub struct Sidebar {
     /// The sections and whether each fills the remaining height.
     sections: Vec<(AnyView, bool)>,
     focus: FocusHandle,
+    /// The application menus, listed in the header when the sidebar is wide enough (Windows and
+    /// Linux; macOS has the system menu bar).
+    menu_bar: Option<Entity<AppMenuBar>>,
+    /// Current width in logical px, set by the workspace.
+    width: f32,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -41,6 +46,8 @@ impl Sidebar {
         Self {
             sections,
             focus: cx.focus_handle(),
+            menu_bar: (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx)),
+            width: sizes::SIDEBAR_WIDTH,
             _subscriptions: [
                 Some(cx.observe_global::<ActiveContext>(|_, cx| cx.notify())),
                 Some(cx.observe_global::<TabNamespaces>(|_, cx| cx.notify())),
@@ -180,9 +187,25 @@ fn recent_scopes(
 }
 
 impl Sidebar {
+    /// Tells the sidebar how wide it is, which decides between inline menus and the burger.
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if (self.width - width).abs() >= 0.5 {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
     /// The drag strip with the traffic lights, and the kubeconfig and filter buttons.
     fn header(&self, colors: &kubyl_ui::Colors) -> SidebarDragStrip {
-        SidebarDragStrip::new()
+        let mut strip = SidebarDragStrip::new();
+        match &self.menu_bar {
+            Some(bar) if self.width >= INLINE_MENUS_MIN_WIDTH => {
+                strip = strip.start_child(bar.clone())
+            }
+            Some(_) => strip = strip.start_child(app_menu_button(colors)),
+            None => {}
+        }
+        strip
             .end_child(
                 IconButton::new("filter-kinds", IconName::Search)
                     .icon_size(13.0)

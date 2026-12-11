@@ -2,16 +2,71 @@
 //! draggable strip at the top of the sidebar that holds the traffic lights, and the scope card.
 
 use gpui::{
-    Action, AnyElement, App, Entity, FontWeight, IntoElement, MouseButton, RenderOnce,
-    SharedString, Window, div, prelude::*,
+    Action, AnyElement, App, Context, FontWeight, IntoElement, MouseButton, OwnedMenuItem,
+    RenderOnce, SharedString, Window, div, prelude::*,
 };
-use gpui_component::{h_flex, menu::AppMenuBar, v_flex};
+use gpui_component::{
+    GlobalState, h_flex,
+    menu::{DropdownMenu as _, PopupMenu},
+    v_flex,
+};
 use kubyl_core::ClusterBadge;
 use kubyl_core::actions::{
     ShowNotifications, SwitchCluster, SwitchNamespace, ToggleCommandPalette,
 };
 
-use crate::{ActiveColors, Icon, IconName, Kbd, StatusDot, sizes, u};
+use crate::{ActiveColors, Icon, IconName, Kbd, StatusDot, dropdown_icon_button, sizes, u};
+
+/// Width the sidebar needs to list every application menu inline in its header (Windows and
+/// Linux); narrower, the menus collapse into [`app_menu_button`].
+pub const INLINE_MENUS_MIN_WIDTH: f32 = 440.0;
+
+/// The burger button: all application menus as submenus of one popup (Windows and Linux, which
+/// have no system menu bar).
+pub fn app_menu_button(colors: &crate::Colors) -> impl IntoElement + use<> {
+    dropdown_icon_button("app-menu", IconName::Menu, colors).dropdown_menu(|menu, window, cx| {
+        let menus = GlobalState::global(cx).app_menus().to_vec();
+        menus.into_iter().fold(menu, |menu, submenu| {
+            menu.submenu(submenu.name.clone(), window, cx, move |menu, window, cx| {
+                add_menu_items(menu, &submenu.items, window, cx)
+            })
+        })
+    })
+}
+
+fn add_menu_items(
+    mut menu: PopupMenu,
+    items: &[OwnedMenuItem],
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    use gpui_component::menu::PopupMenuItem;
+    for item in items {
+        menu = match item {
+            OwnedMenuItem::Action {
+                name,
+                action,
+                checked,
+                disabled,
+                ..
+            } => menu.item(
+                PopupMenuItem::new(name.clone())
+                    .action(action.boxed_clone())
+                    .checked(*checked)
+                    .disabled(*disabled),
+            ),
+            OwnedMenuItem::Separator => menu.separator(),
+            OwnedMenuItem::Submenu(sub) => {
+                let items = sub.items.clone();
+                menu.submenu(sub.name.clone(), window, cx, move |menu, window, cx| {
+                    add_menu_items(menu, &items, window, cx)
+                })
+            }
+            OwnedMenuItem::SystemMenu(_) => menu,
+        };
+    }
+    menu
+}
 
 /// Room the macOS traffic lights need at the left edge of the window.
 pub const TRAFFIC_LIGHTS_WIDTH: f32 = 84.0;
@@ -35,7 +90,7 @@ pub struct WindowToolbar {
     title: SharedString,
     subtitle: Option<SharedString>,
     unread: usize,
-    menu_bar: Option<Entity<AppMenuBar>>,
+    menu_button: Option<AnyElement>,
     /// Leaves room for the traffic lights (macOS, sidebar hidden).
     inset_traffic_lights: bool,
     end: Vec<AnyElement>,
@@ -47,7 +102,7 @@ impl WindowToolbar {
             title: title.into(),
             subtitle: None,
             unread: 0,
-            menu_bar: None,
+            menu_button: None,
             inset_traffic_lights: false,
             end: Vec::new(),
         }
@@ -64,9 +119,10 @@ impl WindowToolbar {
         self
     }
 
-    /// The application menus (Windows and Linux, which have no system menu bar).
-    pub fn menu_bar(mut self, menu_bar: Option<Entity<AppMenuBar>>) -> Self {
-        self.menu_bar = menu_bar;
+    /// The burger menu at the start, for when the sidebar (which holds the application menus on
+    /// Windows and Linux) is hidden.
+    pub fn menu_button(mut self, button: Option<AnyElement>) -> Self {
+        self.menu_button = button;
         self
     }
 
@@ -162,7 +218,7 @@ impl RenderOnce for WindowToolbar {
                     .gap(u(10.0))
                     .pr(u(10.0))
                     .text_size(u(sizes::UI_FONT))
-                    .children(self.menu_bar.map(|bar| div().flex_none().child(bar)))
+                    .children(self.menu_button)
                     .child(title)
                     .child(div().flex_1())
                     .child(search)
@@ -172,16 +228,26 @@ impl RenderOnce for WindowToolbar {
     }
 }
 
-/// The top of the floating sidebar: an empty strip that moves the window and holds the macOS
-/// traffic lights, with optional buttons at its end.
+/// The top of the floating sidebar: a strip that moves the window and holds the macOS traffic
+/// lights (on Windows and Linux the application menus), with optional buttons at its end.
 #[derive(IntoElement)]
 pub struct SidebarDragStrip {
+    start: Vec<AnyElement>,
     end: Vec<AnyElement>,
 }
 
 impl SidebarDragStrip {
     pub fn new() -> Self {
-        Self { end: Vec::new() }
+        Self {
+            start: Vec::new(),
+            end: Vec::new(),
+        }
+    }
+
+    /// Fills the space before the end buttons (the menu bar or burger on Windows and Linux).
+    pub fn start_child(mut self, child: impl IntoElement) -> Self {
+        self.start.push(child.into_any_element());
+        self
     }
 
     pub fn end_child(mut self, child: impl IntoElement) -> Self {
@@ -211,9 +277,16 @@ impl RenderOnce for SidebarDragStrip {
             .child(
                 h_flex()
                     .size_full()
-                    .justify_end()
                     .gap(u(2.0))
                     .pr(u(6.0))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .children(self.start),
+                    )
                     .children(self.end),
             )
     }

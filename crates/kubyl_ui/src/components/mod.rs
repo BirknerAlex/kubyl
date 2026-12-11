@@ -42,8 +42,9 @@ pub use status::{ProgressBar, StatusDot, StatusPill, tone_color};
 pub use status_bar::{StatusBar, StatusBarText};
 pub use tab_bar::{Tab, TabBar};
 pub use title_bar::{
-    PickerAnchor, ProdBadge, ScopeCard, SidebarDragStrip, TRAFFIC_LIGHTS_WIDTH, WindowToolbar,
-    cluster_avatar, initials, place_picker, take_picker_anchor,
+    INLINE_MENUS_MIN_WIDTH, PickerAnchor, ProdBadge, ScopeCard, SidebarDragStrip,
+    TRAFFIC_LIGHTS_WIDTH, WindowToolbar, app_menu_button, cluster_avatar, initials, place_picker,
+    take_picker_anchor,
 };
 pub use toast::show_notification;
 
