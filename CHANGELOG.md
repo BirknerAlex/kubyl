@@ -2,6 +2,12 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.12.1] - 2026-12-11
+
+### Bug Fixes
+
+- Pin Linux amd64 to ubuntu-24.04 and macOS to macos-15 ([5c13b2c](https://github.com/BirknerAlex/kubyl/commit/5c13b2c902ae5a46c9fd55d8da5d409b9731f1c1))
+
 ## [0.12.0] - 2026-12-11
 
 ### Features
