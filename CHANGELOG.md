@@ -2,6 +2,17 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.12.2] - 2026-12-11
+
+### Bug Fixes
+
+- Reopening a list re-scopes its open tab ([a8d63bc](https://github.com/BirknerAlex/kubyl/commit/a8d63bcf6d36cb73c52fdc785db2480f48ad2520))
+- Contexts start again in the last namespace used ([912fb99](https://github.com/BirknerAlex/kubyl/commit/912fb992e7abff60a394217f0b8e1ee6ff73dff7))
+
+### Testing
+
+- Keep the namespace restore test off the network (review) ([8df1841](https://github.com/BirknerAlex/kubyl/commit/8df1841671bae4a43afe3d29c6895773ffea34d5))
+
 ## [0.12.1] - 2026-12-11
 
 ### Bug Fixes
