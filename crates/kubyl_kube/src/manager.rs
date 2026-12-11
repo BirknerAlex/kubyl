@@ -854,6 +854,8 @@ mod tests {
     fn a_context_starts_again_in_the_last_namespace_used(cx: &mut TestAppContext) {
         let (_dir, _file, manager) = oc_setup(cx, "");
         let id = manager.read_with(cx, |m, _| m.contexts().next().unwrap().id.clone());
+        // Connected already: activating must not reach the network in a GPUI test.
+        manager.update(cx, |m, _| m.core.fake_connected(&id));
         // First time: the kubeconfig namespace.
         manager.update(cx, |m, cx| m.activate(&id, cx));
         cx.run_until_parked();
