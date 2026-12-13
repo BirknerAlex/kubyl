@@ -146,9 +146,18 @@ impl RangeResult {
 
     /// The sum over all series, aligned (e.g. a single-series query).
     pub fn total(&self) -> Vec<Option<f64>> {
-        let mut out: Vec<Option<f64>> = vec![None; self.times().len()];
+        self.total_on(self.start, self.end, self.step)
+    }
+
+    /// [`Self::total`] on another result's grid, so a line fetched a little earlier or later
+    /// (the end is rounded to 15 s) lines up with the series it's drawn over.
+    pub fn total_on(&self, start: f64, end: f64, step: f64) -> Vec<Option<f64>> {
+        let mut out: Vec<Option<f64>> = kubyl_charts_core::data::grid(start, end, step)
+            .iter()
+            .map(|_| None)
+            .collect();
         for series in &self.series {
-            for (slot, value) in out.iter_mut().zip(self.aligned(series)) {
+            for (slot, value) in out.iter_mut().zip(align(&series.values, start, end, step)) {
                 if let Some(value) = value {
                     *slot = Some(slot.unwrap_or(0.0) + value);
                 }
@@ -1525,6 +1534,11 @@ mod tests {
         };
         assert_eq!(result.times(), vec![0.0, 10.0, 20.0]);
         assert_eq!(result.total(), vec![Some(1.0), Some(5.0), Some(1.0)]);
+        // On a grid ending 10 s later (a chart fetched one refresh after the limit line).
+        assert_eq!(
+            result.total_on(10.0, 30.0, 10.0),
+            vec![Some(5.0), Some(1.0), None]
+        );
     }
 
     #[test]

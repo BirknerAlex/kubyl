@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::{App, BorrowAppContext as _, Global};
 use kubyl_core::{CellValue, ClusterId};
-pub use kubyl_resources_core::usage::{SourceStatus, Usage, UsageHistory, pod_resource};
+pub use kubyl_resources_core::usage::{SourceStatus, Usage, UsageHistory, pod_limit, pod_resource};
 use serde_json::Value;
 
 use crate::format::{format_bytes, format_cpu, parse_quantity, str_at};
@@ -89,8 +89,8 @@ pub fn usage_cell(
         "Pod" => {
             let namespace = str_at(object, "/metadata/namespace");
             let usage = provider.pod_usage(cluster, namespace, name, cx);
-            let capacity = pod_resource(object, "limits", column)
-                .or_else(|| pod_resource(object, "requests", column));
+            let capacity =
+                pod_limit(object, column).or_else(|| pod_resource(object, "requests", column));
             (usage, capacity)
         }
         "Node" => (

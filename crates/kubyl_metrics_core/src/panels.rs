@@ -78,10 +78,24 @@ pub struct SeriesDef {
     /// Prefix of the value in the panel header (`↓`, `r`…).
     pub short: &'static str,
     pub query: &'static str,
+    /// The [`crate::queries`] id of the limit this series is a share of, if any: whether that
+    /// resource has a limit at all is decided from it, not from the share's own samples (which
+    /// are missing as well while usage is).
+    pub limit: Option<&'static str>,
+}
+
+/// A limit drawn over a panel (a dashed red line once usage comes near it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Limit {
+    /// A [`crate::queries`] id rendered with the object's filters; needs
+    /// [`LIMITS_METRIC`](crate::queries::LIMITS_METRIC).
+    Query(&'static str),
+    /// The same value over the whole range (`1.0` = 100 % on a share-of-limit panel).
+    Constant(f64),
 }
 
 /// One small chart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelDef {
     pub id: &'static str,
     pub title: &'static str,
@@ -91,15 +105,39 @@ pub struct PanelDef {
     pub series: &'static [SeriesDef],
     /// Shown instead of an empty chart.
     pub empty: &'static str,
+    pub limit: Option<Limit>,
 }
 
 const fn s(name: &'static str, short: &'static str, query: &'static str) -> SeriesDef {
-    SeriesDef { name, short, query }
+    SeriesDef {
+        name,
+        short,
+        query,
+        limit: None,
+    }
+}
+
+/// A share of the limit queried by `limit`.
+const fn share(
+    name: &'static str,
+    short: &'static str,
+    query: &'static str,
+    limit: &'static str,
+) -> SeriesDef {
+    SeriesDef {
+        name,
+        short,
+        query,
+        limit: Some(limit),
+    }
 }
 
 macro_rules! panel {
     ($id:literal, $title:literal, $unit:ident, $needs:literal, [$($series:expr),* $(,)?], $empty:expr) => {
-        PanelDef { id: $id, title: $title, unit: Unit::$unit, needs: $needs, series: &[$($series),*], empty: $empty }
+        PanelDef { id: $id, title: $title, unit: Unit::$unit, needs: $needs, series: &[$($series),*], empty: $empty, limit: None }
+    };
+    ($id:literal, $title:literal, $unit:ident, $needs:literal, [$($series:expr),* $(,)?], $empty:expr, limit: $limit:expr) => {
+        PanelDef { id: $id, title: $title, unit: Unit::$unit, needs: $needs, series: &[$($series),*], empty: $empty, limit: Some($limit) }
     };
 }
 
@@ -112,7 +150,8 @@ const CPU: PanelDef = panel!(
     Cores,
     "container_cpu_usage_seconds_total",
     [s("cpu", "", "cluster_cpu")],
-    NO_DATA
+    NO_DATA,
+    limit: Limit::Query("limit_cpu")
 );
 const MEMORY: PanelDef = panel!(
     "memory",
@@ -120,7 +159,27 @@ const MEMORY: PanelDef = panel!(
     Bytes,
     "container_memory_working_set_bytes",
     [s("working set", "", "cluster_memory")],
-    NO_DATA
+    NO_DATA,
+    limit: Limit::Query("limit_memory")
+);
+/// The container closest to its limit, per resource. Limits, throttling and OOM kills apply per
+/// container, so this catches a sidecar at its limit that a pod or workload sum hides.
+const LIMITS: PanelDef = panel!(
+    "limits",
+    "Closest to limit",
+    Ratio,
+    "kube_pod_container_resource_limits",
+    [
+        share("cpu (highest container)", "cpu", "limit_cpu_share", "limit_cpu"),
+        share(
+            "memory (highest container)",
+            "mem",
+            "limit_memory_share",
+            "limit_memory"
+        )
+    ],
+    "No CPU or memory limit, or no samples in this range.",
+    limit: Limit::Constant(1.0)
 );
 const NETWORK: PanelDef = panel!(
     "network",
@@ -217,14 +276,17 @@ const OOM: PanelDef = panel!(
     NO_DATA
 );
 
-/// Pods: network, disk and health (CPU and memory are in the Usage section above).
+/// Pods: limits per container, network, disk and health (CPU and memory are in the Usage
+/// section above).
 pub const POD: &[PanelDef] = &[
-    NETWORK, PACKETS, DROPPED, ERRORS, IOPS, THROUGHPUT, THROTTLED, PRESSURE, OOM,
+    LIMITS, NETWORK, PACKETS, DROPPED, ERRORS, IOPS, THROUGHPUT, THROTTLED, PRESSURE, OOM,
 ];
 
-/// Namespaces and workloads: everything, summed over their pods (pressure: the highest pod).
+/// Namespaces and workloads: everything, summed over their pods (pressure: the highest pod;
+/// limits: the container closest to its own).
 pub const GROUP: &[PanelDef] = &[
-    CPU, MEMORY, NETWORK, PACKETS, DROPPED, ERRORS, IOPS, THROUGHPUT, THROTTLED, PRESSURE, OOM,
+    CPU, MEMORY, LIMITS, NETWORK, PACKETS, DROPPED, ERRORS, IOPS, THROUGHPUT, THROTTLED, PRESSURE,
+    OOM,
 ];
 
 /// Nodes (node-exporter).
@@ -449,12 +511,22 @@ mod tests {
     fn every_panel_query_exists() {
         for panels in [POD, GROUP, NODE, VOLUME] {
             for panel in panels {
-                for series in panel.series {
+                let limit = match panel.limit {
+                    Some(Limit::Query(query)) => Some(query),
+                    _ => None,
+                };
+                let share_limits = panel.series.iter().filter_map(|s| s.limit);
+                for query in panel
+                    .series
+                    .iter()
+                    .map(|s| s.query)
+                    .chain(limit)
+                    .chain(share_limits)
+                {
                     assert!(
-                        LIBRARY.iter().any(|q| q.id == series.query),
-                        "{}: unknown query {}",
+                        LIBRARY.iter().any(|q| q.id == query),
+                        "{}: unknown query {query}",
                         panel.id,
-                        series.query
                     );
                 }
             }

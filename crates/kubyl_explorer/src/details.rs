@@ -18,10 +18,11 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClipboardItem, Context, ElementId, Entity,
-    FocusHandle, Focusable, FontWeight, IntoElement, Render, SharedString, Subscription, Task,
-    Window, div, prelude::*,
+    FocusHandle, Focusable, FontWeight, Hsla, IntoElement, Render, SharedString, Subscription,
+    Task, Window, div, prelude::*,
 };
-use kubyl_charts::Sparkline;
+use kubyl_charts::data::{limit_share, share_percent};
+use kubyl_charts::{Sparkline, limit_color, limit_share_color};
 use kubyl_core::actions::{ForwardPort, OpenView, StopForward};
 use kubyl_core::forwards::ActiveForwards;
 use kubyl_core::{
@@ -849,6 +850,32 @@ fn dim_tail(id: impl Into<ElementId>, head: String, tail: String, colors: &Color
             ..Default::default()
         },
     )])
+}
+
+/// [`dim_tail`] plus a colored suffix (the share of a limit).
+fn usage_tail(
+    id: impl Into<ElementId>,
+    head: String,
+    tail: String,
+    suffix: Option<(String, Hsla)>,
+    colors: &Colors,
+) -> Selectable {
+    let Some((suffix, color)) = suffix else {
+        return dim_tail(id, head, tail, colors);
+    };
+    let split = head.len();
+    let suffix_at = split + tail.len();
+    let text = format!("{head}{tail}{suffix}");
+    let style = |color| gpui::HighlightStyle {
+        color: Some(color),
+        ..Default::default()
+    };
+    let mut highlights = Vec::new();
+    if !tail.is_empty() {
+        highlights.push((split..suffix_at, style(colors.text_dim)));
+    }
+    highlights.push((suffix_at..text.len(), style(color)));
+    Selectable::new(id, text).highlights(highlights)
 }
 
 fn chips(items: Vec<String>, mono: bool) -> impl IntoElement {
@@ -2166,9 +2193,10 @@ impl DetailsContent {
             ),
             None => (None, None),
         };
-        let resource = |kind: &str, resource: &str| {
-            kubyl_resources::metrics::pod_resource(pod, kind, resource)
-        };
+        let request =
+            |resource: &str| kubyl_resources::metrics::pod_resource(pod, "requests", resource);
+        // What caps the pod (native sidecars, in-place resizes and pod-level limits included).
+        let limit = |resource: &str| kubyl_resources::metrics::pod_limit(pod, resource);
         // `USAGE · LAST 1H · Prometheus`
         let mut title = "Usage".to_string();
         if let Some(window) = history
@@ -2187,11 +2215,35 @@ impl DetailsContent {
             });
         let body = match (usage, &status) {
             (Some(usage), _) => {
+                // `184m / req 100m · lim 500m · 37%`; with a limit, the sparkline draws it once
+                // usage comes near (dashed red, full red from 80 %), and the share of it turns
+                // amber from 80 % and red at the limit.
                 let row = |label: &'static str,
-                           value: String,
-                           detail: String,
+                           used: f64,
+                           format: fn(f64) -> String,
+                           resource_name: &str,
                            samples: Option<Vec<f64>>,
                            color| {
+                    let request = request(resource_name);
+                    let limit = limit(resource_name);
+                    let parts: Vec<String> = [("req", request), ("lim", limit)]
+                        .iter()
+                        .filter_map(|(short, v)| v.map(|v| format!("{short} {}", format(v))))
+                        .collect();
+                    let detail = if parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" / {}", parts.join(" · "))
+                    };
+                    let share = limit.and_then(|l| limit_share(used, l)).map(|share| {
+                        (
+                            format!(" · {:.0}%", share_percent(share)),
+                            limit_share_color(share, colors),
+                        )
+                    });
+                    let samples = samples.filter(|s| s.len() >= 2);
+                    let peak = samples.iter().flatten().copied().fold(used, f64::max);
+                    let line_color = limit_color(limit.and_then(|l| limit_share(peak, l)), colors);
                     v_flex()
                         .gap(u(2.0))
                         .child(
@@ -2203,44 +2255,38 @@ impl DetailsContent {
                                     label,
                                 )))
                                 .child(h_flex().font_family(fonts::MONO).text_size(u(11.5)).child(
-                                    dim_tail(
+                                    usage_tail(
                                         SharedString::from(format!("usage-{label}-value")),
-                                        value,
+                                        format(used),
                                         detail,
+                                        share,
                                         colors,
                                     ),
                                 )),
                         )
-                        .when_some(samples.filter(|s| s.len() >= 2), |this, samples| {
-                            this.child(Sparkline::new(samples, color).height(34.0))
+                        .when_some(samples, |this, samples| {
+                            this.child(
+                                Sparkline::new(samples, color)
+                                    .height(34.0)
+                                    .limit(limit, line_color),
+                            )
                         })
-                };
-                let limits = |resource_name: &str, format: fn(f64) -> String| {
-                    let parts: Vec<String> = [("requests", "req"), ("limits", "lim")]
-                        .iter()
-                        .filter_map(|(kind, short)| {
-                            resource(kind, resource_name).map(|v| format!("{short} {}", format(v)))
-                        })
-                        .collect();
-                    if parts.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" / {}", parts.join(" · "))
-                    }
                 };
                 v_flex()
                     .gap(u(10.0))
                     .child(row(
                         "CPU",
-                        format_cpu(usage.cpu),
-                        limits("cpu", format_cpu),
+                        usage.cpu,
+                        format_cpu,
+                        "cpu",
                         history.as_ref().map(|h| h.cpu.clone()),
                         colors.accent,
                     ))
                     .child(row(
                         "Memory",
-                        format_bytes(usage.memory),
-                        limits("memory", format_bytes),
+                        usage.memory,
+                        format_bytes,
+                        "memory",
                         history.as_ref().map(|h| h.memory.clone()),
                         colors.purple,
                     ))

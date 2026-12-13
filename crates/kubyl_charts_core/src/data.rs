@@ -55,6 +55,49 @@ pub fn nice_max_binary(max: f64) -> f64 {
     nice_max(max / unit) * unit
 }
 
+/// Usage must reach this share of a limit before a chart draws the limit line and fits its axis
+/// to it. Further away, the line would squash the usage curve against the bottom; the limit is
+/// still named next to the chart (`lim 2Gi · 3%`).
+pub const LIMIT_REVEAL: f64 = 0.25;
+
+/// From this share of a limit on, the limit reads as a warning (amber from 80 %, like the usage
+/// bars of the tables).
+pub const LIMIT_WARN: f64 = 0.8;
+
+/// The value range a chart must fit to show `limit` next to usage peaking at `peak`, or `None`
+/// when the limit stays off the chart (no limit, or usage below [`LIMIT_REVEAL`] of it).
+pub fn fit_limit(peak: f64, limit: f64) -> Option<f64> {
+    if !limit.is_finite() || limit <= 0.0 || !peak.is_finite() || peak < LIMIT_REVEAL * limit {
+        return None;
+    }
+    Some(peak.max(limit))
+}
+
+/// Usage as a share of `limit` (`None` without a usable limit).
+pub fn limit_share(usage: f64, limit: f64) -> Option<f64> {
+    (limit.is_finite() && limit > 0.0 && usage.is_finite()).then(|| usage / limit)
+}
+
+/// The highest share of the limit at any one time (usage and limit on the same grid; a limit
+/// that changes over the range is compared sample by sample, not peak to peak).
+pub fn peak_share(usage: &[Option<f64>], limit: &[Option<f64>]) -> Option<f64> {
+    usage
+        .iter()
+        .zip(limit)
+        .filter_map(|(u, l)| limit_share((*u)?, (*l)?))
+        .reduce(f64::max)
+}
+
+/// Where a drawn limit sits on a chart's value axis: on the labelled 75 % gridline, so the axis
+/// label names the limit and a quarter of headroom shows usage going over it.
+pub const LIMIT_AXIS: f64 = 0.75;
+
+/// A share rounded to whole percent, as the `37%` readouts show it (colors follow the rounded
+/// value, so `100%` is never amber).
+pub fn share_percent(share: f64) -> f64 {
+    (share * 100.0).round()
+}
+
 /// Index of the timestamp closest to `fraction` (0 = left edge, 1 = right edge) of the time span.
 pub fn nearest_index(times: &[f64], fraction: f64) -> Option<usize> {
     let (first, last) = (*times.first()?, *times.last()?);

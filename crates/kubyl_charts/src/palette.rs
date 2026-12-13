@@ -46,6 +46,30 @@ pub fn other_color(colors: &Colors) -> Hsla {
     colors.text_dim
 }
 
+/// A limit line: red, dashed and thin. It stays a little muted while usage peaks below
+/// [`LIMIT_WARN`](crate::data::LIMIT_WARN) of the limit (red means error, and a pod at half its
+/// limit is fine), and turns full red from there.
+pub fn limit_color(share: Option<f64>, colors: &Colors) -> Hsla {
+    if share.is_some_and(|s| s >= crate::data::LIMIT_WARN) {
+        colors.red
+    } else {
+        colors.red.opacity(0.5)
+    }
+}
+
+/// The text color of a "% of limit" readout: dim, amber from [`LIMIT_WARN`](crate::data::LIMIT_WARN),
+/// red at or over the limit.
+pub fn limit_share_color(share: f64, colors: &Colors) -> Hsla {
+    let percent = crate::data::share_percent(share);
+    if percent >= 100.0 {
+        colors.red
+    } else if percent >= crate::data::LIMIT_WARN * 100.0 {
+        colors.yellow
+    } else {
+        colors.text_dim
+    }
+}
+
 /// Colors that follow an entity (a namespace, pod, node…) across every chart of a scope, so
 /// `payments` is the same color on the CPU, memory and network charts, in the overview and in
 /// the details.
