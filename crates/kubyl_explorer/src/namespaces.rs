@@ -95,22 +95,10 @@ pub struct NamespaceSwitcher {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Pods per namespace, and how many of them are failing (when a full pod list of the cluster is
-/// loaded anyway, e.g. by the Overview).
-#[derive(Default)]
-struct PodCounts {
-    total: std::collections::HashMap<String, usize>,
-    failing: std::collections::HashMap<String, usize>,
-}
+use kubyl_explorer_core::namespaces::{NamespaceSection, PodCounts, order, section_of};
 
 fn pods_gvr() -> Gvr {
     Gvr::new("", "v1", "pods")
-}
-
-fn namespace_of(object: &serde_json::Value) -> Option<&str> {
-    object
-        .pointer("/metadata/namespace")
-        .and_then(|v| v.as_str())
 }
 
 impl NamespaceSwitcher {
@@ -163,23 +151,13 @@ impl NamespaceSwitcher {
         let mut counts = PodCounts::default();
         let store = self.pods.entity().read(cx);
         if store.status().is_ready() {
-            for object in store.objects().values() {
-                if let Some(ns) = namespace_of(object) {
-                    *counts.total.entry(ns.to_string()).or_default() += 1;
-                }
-            }
+            counts.count_total(store.objects().values());
         }
         let full = StoreKey::new(self.cluster.clone(), pods_gvr(), None);
         if let Some(store) = ResourceStores::peek(cx, &full) {
             let store = store.read(cx);
             if store.status().is_ready() {
-                for object in store.objects().values() {
-                    if kubyl_resources::columns::is_failing("", "Pod", object)
-                        && let Some(ns) = namespace_of(object)
-                    {
-                        *counts.failing.entry(ns.to_string()).or_default() += 1;
-                    }
-                }
+                counts.count_failing(store.objects().values());
             }
         }
         counts
@@ -195,22 +173,22 @@ impl NamespaceSwitcher {
         if query.is_empty() {
             items.push(None);
         }
-        // The tab's namespaces first, then pinned ones, each group in the listed order.
+        // The tab's namespaces first, then pinned ones, then those with failing pods (so
+        // problems aren't below the fold), each group in the listed order.
         let favorites = Favorites::global(cx);
-        let mut names: Vec<String> = names
-            .into_iter()
-            .filter(|n| query.is_empty() || n.to_lowercase().contains(&query))
-            .collect();
-        // Then namespaces with failing pods, so problems aren't below the fold.
-        let failing = self.pod_counts(cx).failing;
-        names.sort_by_key(|n| {
-            let current = self.current.contains(n);
-            let pinned = favorites
-                .read(cx)
-                .namespace_position(&self.cluster, n, cx)
-                .is_some();
-            (!current, !pinned, !failing.contains_key(n))
-        });
+        let counts = self.pod_counts(cx);
+        let names = order(
+            names,
+            &query,
+            &self.current,
+            |n| {
+                favorites
+                    .read(cx)
+                    .namespace_position(&self.cluster, n, cx)
+                    .is_some()
+            },
+            &counts,
+        );
         items.extend(names.into_iter().map(|n| Some(SharedString::from(n))));
         // A typed name that isn't listed (listing forbidden) can still be used.
         if !query.is_empty() && !items.iter().any(|i| i.as_deref() == Some(query.as_str())) {
@@ -333,19 +311,17 @@ impl Render for NamespaceSwitcher {
         for (ix, item) in items.iter().enumerate() {
             // Sections as `items` orders them: current, pinned, with problems, the rest.
             let section = item.as_ref().map(|ns| {
-                if self.current.iter().any(|c| c == ns.as_ref()) {
-                    "Current"
-                } else if favorites
-                    .read(cx)
-                    .namespace_position(&self.cluster, ns, cx)
-                    .is_some()
-                {
-                    "Pinned"
-                } else if counts.failing.contains_key(ns.as_ref()) {
-                    "Failing pods"
-                } else {
-                    "Namespaces"
-                }
+                section_of(
+                    ns,
+                    &self.current,
+                    |n| {
+                        favorites
+                            .read(cx)
+                            .namespace_position(&self.cluster, n, cx)
+                            .is_some()
+                    },
+                    &counts,
+                )
             });
             if section.is_some() && section != last_section {
                 last_section = section;
@@ -357,7 +333,7 @@ impl Render for NamespaceSwitcher {
                         .text_size(u(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors.text_faint)
-                        .children(section),
+                        .children(section.map(NamespaceSection::title)),
                 );
             }
             let selected = ix == self.selected;
