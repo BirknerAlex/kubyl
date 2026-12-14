@@ -14,12 +14,14 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui-base.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 kubyl_core.workspace = true
 kubyl_settings.workspace = true
+kubyl_ui_core.workspace = true
 rust-embed.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -29,3 +31,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

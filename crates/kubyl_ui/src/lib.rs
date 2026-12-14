@@ -12,7 +12,9 @@ pub mod components;
 mod icon;
 mod theme;
 
-pub use appearance::{AppearanceSettings, ThemeChoice, apply_theme, apply_zoom, zoom};
+pub use appearance::{
+    AppearanceSettings, ThemeChoice, apply_theme, apply_zoom, enable_omarchy_default, zoom,
+};
 pub use assets::{Assets, load_fonts};
 pub use components::*;
 pub use icon::{Icon, IconName};
