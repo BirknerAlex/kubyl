@@ -2,6 +2,26 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.13.0] - 2026-12-14
+
+### Bug Fixes
+
+- Toolbar makes room for the window controls while a pane is zoomed ([653ebb1](https://github.com/BirknerAlex/kubyl/commit/653ebb1f31b79f1b5bd406a245b09f0628fbc15d))
+
+### Documentation
+
+- Document the Omarchy theme ([9335e2c](https://github.com/BirknerAlex/kubyl/commit/9335e2ca19256ae98772e289779f222cd029810f))
+
+### Features
+
+- Kubyl_ui_core reads and watches the Omarchy theme ([372d8a1](https://github.com/BirknerAlex/kubyl/commit/372d8a166d70a77c8ddf2ced407ba4272f0815af))
+- Follow the Omarchy theme live, default on Omarchy ([4f5d1bf](https://github.com/BirknerAlex/kubyl/commit/4f5d1bfed54a8e1f7d4d139cd809309006b12a87))
+- CPU and memory limits as lines on the usage charts ([586e68b](https://github.com/BirknerAlex/kubyl/commit/586e68bfd82fd3d6ebe524af2f811b42079f25ed))
+
+### Refactor
+
+- Favorites state and namespace pod counts move into kubyl_explorer_core ([108677f](https://github.com/BirknerAlex/kubyl/commit/108677f89af95b9538685914b1b0f2db31ad0fde))
+
 ## [0.12.3] - 2026-12-11
 
 ### Bug Fixes
