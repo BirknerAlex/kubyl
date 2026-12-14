@@ -42,6 +42,8 @@ fn main() {
         .run(|cx| {
             platform::init(cx);
             kubyl_core::init(cx);
+            // Before settings load: the default theme follows Omarchy where it runs.
+            kubyl_ui::enable_omarchy_default();
             kubyl_settings::init(cx);
             kubyl_ui::init(cx);
             app::init(cx);

@@ -1,4 +1,5 @@
-use gpui::{App, Global, Hsla, px, rgb, rgba};
+use gpui::{App, Global, Hsla, Rgba, px, rgb, rgba};
+use kubyl_ui_core::{OmarchyPalette, Rgb};
 
 /// Font families. IBM Plex is bundled (see `assets/fonts`); macOS uses its system UI font.
 pub mod fonts {
@@ -235,6 +236,124 @@ impl Colors {
     }
 }
 
+fn hsla(color: Rgb) -> Hsla {
+    Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: 1.0,
+    }
+    .into()
+}
+
+impl Colors {
+    /// The tokens for an Omarchy theme: Graphite or Paper (by the theme's `mode`) with the
+    /// palette's background, foreground, accent and status colors in place of ours. Surfaces and
+    /// text steps are mixes of background and foreground, and every text and status color is
+    /// lifted until it reads against the background (4.5:1 text, 3:1 status and accent).
+    pub fn omarchy(palette: &OmarchyPalette) -> Self {
+        let base = if palette.light {
+            Self::paper()
+        } else {
+            Self::graphite()
+        };
+        let (Some(bg), Some(fg), Some(accent)) = (
+            palette.get("background"),
+            palette.get("foreground"),
+            palette.get("accent"),
+        ) else {
+            return base;
+        };
+        let light = palette.light;
+        // The surfaces run from the background (mix 0) to `elevated` (mix 0.095, dark) or to
+        // `surface` (0.05, light), so a color must read on both ends, not on one reference.
+        let surfaces = [bg, bg.mix(fg, 0.095)];
+
+        let surface_step = |amount: f32| hsla(bg.mix(fg, amount));
+        // Translucent foreground for lines and hovers, like the base themes' black/white alphas.
+        let veil = |alpha: f32| hsla(fg).opacity(alpha);
+        let text_step =
+            |amount: f32, ratio: f32| hsla(fg.mix(bg, amount).ensure_contrast_on(&surfaces, ratio));
+        // The palette's color, or our theme's when it has none: both are lifted to read on this
+        // theme's surfaces (a stock red may not on a mid-gray background).
+        let tint = |key: &str, ratio: f32, fallback: Hsla| {
+            let rgba: Rgba = fallback.into();
+            let color = palette.get(key).unwrap_or(Rgb::new(rgba.r, rgba.g, rgba.b));
+            hsla(color.ensure_contrast_on(&surfaces, ratio))
+        };
+        let status = |key: &str, fallback: Hsla| tint(key, 3.0, fallback);
+        let soft = if light { 0.10 } else { 0.14 };
+
+        let accent = accent.ensure_contrast_on(&surfaces, 3.0);
+        // Selected chips and syntax keys: the accent text sits on the accent's own translucent
+        // fill over each surface, which is what it must read against.
+        let chip_fills = surfaces.map(|surface| surface.mix(accent, soft + 0.04));
+        let accent_text = accent.ensure_contrast_on(
+            &[surfaces[0], surfaces[1], chip_fills[0], chip_fills[1]],
+            4.5,
+        );
+        let green = status("green", base.green);
+        let red = status("red", base.red);
+        let yellow = status("yellow", base.yellow);
+        let orange = status("orange", base.orange);
+        let grey = text_step(0.45, 3.0);
+        let panel = surface_step(if light { 0.025 } else { 0.035 });
+        let surface = surface_step(if light { 0.05 } else { 0.07 });
+
+        Self {
+            background: hsla(bg),
+            panel,
+            surface,
+            elevated: surface_step(if light { 0.0 } else { 0.095 }),
+            sidebar: surface_step(if light { 0.035 } else { 0.055 }),
+            sidebar_border: veil(0.07),
+            border: veil(0.12),
+            border_variant: veil(0.07),
+            text: hsla(fg.ensure_contrast_on(&surfaces, 7.0)),
+            text_muted: text_step(0.25, 4.5),
+            text_dim: text_step(0.4, 4.5),
+            text_faint: text_step(0.55, 3.0),
+            accent: hsla(accent),
+            accent_strong: hsla(accent),
+            accent_soft: hsla(accent).opacity(soft),
+            green,
+            green_soft: green.opacity(soft),
+            red,
+            red_soft: red.opacity(soft),
+            yellow,
+            yellow_soft: yellow.opacity(soft),
+            grey,
+            grey_soft: grey.opacity(soft),
+            purple: status("magenta", base.purple),
+            cyan: status("cyan", base.cyan),
+            orange,
+            prod: orange,
+            selection: hsla(accent).opacity(soft + 0.04),
+            hover: veil(0.05),
+            title_bar_hover: veil(0.08),
+            input_background: if light { hsla(bg) } else { surface_step(0.05) },
+            button_background: surface,
+            kbd_background: veil(0.06),
+            chip_background: veil(0.06),
+            chip_selected_background: hsla(accent).opacity(soft + 0.04),
+            chip_selected_text: hsla(accent_text),
+            chip_selected_border: hsla(accent).opacity(0.35),
+            subheader_background: panel,
+            row_border: veil(0.07),
+            bar_track: veil(0.12),
+            error_row_background: red.opacity(soft - 0.05),
+            avatar_background: hsla(accent),
+            avatar_text: hsla(accent.on_color()),
+            on_accent: hsla(accent.on_color()),
+            window_border: veil(0.12),
+            modal_backdrop: hsla(bg).opacity(0.6),
+            syntax_key: hsla(accent_text),
+            syntax_string: tint("green", 4.5, base.syntax_string),
+            syntax_number: tint("orange", 4.5, base.syntax_number),
+        }
+    }
+}
+
 /// The active Kubyl theme.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -256,6 +375,14 @@ impl Theme {
         Self {
             dark: false,
             colors: Colors::paper(),
+        }
+    }
+
+    /// The Omarchy desktop theme. Light or dark follows the theme's `mode`.
+    pub fn omarchy(palette: &OmarchyPalette) -> Self {
+        Self {
+            dark: !palette.light,
+            colors: Colors::omarchy(palette),
         }
     }
 
@@ -452,6 +579,24 @@ mod tests {
         assert_eq!(to_hex(light.accent), "#5b5df0");
     }
 
+    fn opaque_contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b): (Rgba, Rgba) = (a.into(), b.into());
+        Rgb::new(a.r, a.g, a.b).contrast(Rgb::new(b.r, b.g, b.b))
+    }
+
+    /// Colors the palette doesn't define fall back to ours, lifted to read on its surfaces.
+    #[test]
+    fn omarchy_fallback_colors_are_lifted() {
+        let palette = kubyl_ui_core::parse_palette(
+            "background = \"#555555\"\nforeground = \"#ffffff\"\naccent = \"#8b8cff\"\n",
+        );
+        let colors = Colors::omarchy(&palette);
+        for status in [colors.red, colors.green, colors.yellow, colors.orange] {
+            assert!(opaque_contrast(status, colors.background) >= 3.0);
+            assert!(opaque_contrast(status, colors.elevated) >= 3.0);
+        }
+    }
+
     /// The accent is never a status color.
     #[test]
     fn accent_differs_from_status_colors() {
@@ -535,6 +680,87 @@ mod tests {
             }
             let ratio = contrast(colors.on_accent, colors.accent_strong, base);
             assert!(ratio >= 4.5, "white on accent_strong: {ratio:.2}");
+        }
+    }
+
+    fn palette(text: &str) -> OmarchyPalette {
+        kubyl_ui_core::parse_palette(text)
+    }
+
+    const TOKYO_NIGHT: &str = "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#a9b1d6\"\n\
+        red = \"#f7768e\"\nyellow = \"#e0af68\"\norange = \"#eb927b\"\ngreen = \"#9ece6a\"\n\
+        cyan = \"#449dab\"\nmagenta = \"#ad8ee6\"\nmuted = \"#414868\"\n";
+    const LATTE: &str = "mode = \"light\"\naccent = \"#1e66f5\"\nbackground = \"#eff1f5\"\n\
+        foreground = \"#4c4f69\"\nred = \"#d20f39\"\nyellow = \"#df8e1d\"\norange = \"#fe640b\"\n\
+        green = \"#40a02b\"\ncyan = \"#179299\"\nmagenta = \"#8839ef\"\n";
+    /// Pale text on a pale background, yellow accent: everything has to be pulled apart.
+    const LOW_CONTRAST: &str = "accent = \"#ffd60a\"\nbackground = \"#202020\"\nforeground = \"#303030\"\n\
+        red = \"#202020\"\ngreen = \"#222222\"\nyellow = \"#232323\"\n";
+
+    #[test]
+    fn omarchy_takes_the_palette_and_mode() {
+        let dark = Theme::omarchy(&palette(TOKYO_NIGHT));
+        assert!(dark.dark);
+        assert_eq!(to_hex(dark.colors.background), "#1a1b26");
+        assert_eq!(to_hex(dark.colors.accent), "#7aa2f7");
+        assert_eq!(to_hex(dark.colors.green), "#9ece6a");
+        let light = Theme::omarchy(&palette(LATTE));
+        assert!(!light.dark);
+        assert_eq!(to_hex(light.colors.background), "#eff1f5");
+        assert_eq!(to_hex(light.colors.on_accent), "#ffffff");
+    }
+
+    #[test]
+    fn omarchy_without_the_base_colors_keeps_graphite_or_paper() {
+        assert_eq!(Colors::omarchy(&palette("")), Colors::graphite());
+        assert_eq!(
+            Colors::omarchy(&palette("mode = \"light\"")),
+            Colors::paper()
+        );
+    }
+
+    #[test]
+    fn omarchy_fills_missing_colors_from_the_base_theme() {
+        let colors = Colors::omarchy(&palette(
+            "accent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\nforeground = \"#a9b1d6\"\n",
+        ));
+        assert_eq!(colors.red, Colors::graphite().red);
+    }
+
+    #[test]
+    fn omarchy_tokens_meet_contrast() {
+        for text in [TOKYO_NIGHT, LATTE, LOW_CONTRAST] {
+            let colors = Colors::omarchy(&palette(text));
+            let base = colors.panel;
+            for surface in [
+                colors.background,
+                colors.panel,
+                colors.surface,
+                colors.sidebar,
+                colors.elevated,
+            ] {
+                for (fg, min) in [
+                    (colors.text, 4.5),
+                    (colors.text_muted, 4.5),
+                    (colors.text_dim, 4.5),
+                    (colors.text_faint, 3.0),
+                    (colors.green, 3.0),
+                    (colors.red, 3.0),
+                    (colors.yellow, 3.0),
+                    (colors.accent, 3.0),
+                    (colors.chip_selected_text, 4.5),
+                ] {
+                    let ratio = contrast(fg, surface, base);
+                    assert!(
+                        ratio >= min,
+                        "{} on {}: {ratio:.2} (< {min}) in\n{text}",
+                        to_hex(fg),
+                        to_hex(surface)
+                    );
+                }
+            }
+            let ratio = contrast(colors.on_accent, colors.accent_strong, base);
+            assert!(ratio >= 4.5, "text on the accent: {ratio:.2}");
         }
     }
 }

@@ -88,7 +88,7 @@ Toolchain pinned to Rust 1.98.
   debounced atomic writes and a flush on quit. `$KUBYL_CONFIG_DIR` overrides the directory.
 - `kubyl_ui`: tokens (`cx.colors()`), sizes (`sizes::*`, always wrapped in `u(px)` so zoom works),
   fonts, `IconName` (Lucide), components listed in the task above, `DataTable` +
-  `TableDelegate`. `AppearanceSettings` (`theme`: dark/light/system, `ui_font_size`).
+  `TableDelegate`. `AppearanceSettings` (`theme`: dark/light/system/omarchy, `ui_font_size`).
 - `kubyl`: workspace (title bar, sidebar, pane group with tabs/splits/zoom, right and bottom
   docks, status bar), layout persisted in state.json (`workspace` key), menus, shortcuts
   (`secondary-*` = ⌘ on macOS, Ctrl elsewhere), welcome view, About and notifications overlays.

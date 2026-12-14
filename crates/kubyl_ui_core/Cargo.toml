@@ -1,0 +1,21 @@
+[package]
+name = "kubyl_ui_core"
+description = "The Omarchy desktop theme without the UI: palette parsing, color math, file watching."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs.workspace = true
+notify.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

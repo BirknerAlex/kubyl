@@ -90,6 +90,7 @@ crates/
   kubyl_core/               # GPUI side of kubyl_base: registries, actions, spawn_kube, GpuiHost, toasts
   kubyl_ui/                 # theme tokens (Graphite/Paper), components (Toolbar, Sidebar, Tabs,
                             #   StatusBar, Dock, Table, KeyHints, Chip, Pill, Card, Toast, Modal), icons
+  kubyl_ui_core/            # GPUI-free: Omarchy palette parsing, color math, theme-file watcher
   kubyl_settings/           # settings + state persistence (JSON in platform config dir)
   kubyl_kube/               # kubeconfig sources, auth, ConnectionManager, discovery, client pool
   kubyl_resources/          # resource registry, watch cache (reflectors), columns, actions
@@ -483,6 +484,16 @@ playfulness, keyboard first.
   `kubyl_ui::theme::Colors`; never hard-code colors in views. Main Graphite values: window
   `#17181c`, surface `#1c1d22`, surface-2 `#222329`, raised `#26272e`, text `#ececf1` /
   `#a4a6b3` / `#6e7080`, lines are white at 6.5 % (subtle) and 11 % (strong).
+- **Omarchy theme (Linux):** `theme: "omarchy"` follows the desktop theme live. It is the default
+  when `~/.local/state/omarchy/current/theme/colors.toml` exists (the binary opts in with
+  `kubyl_ui::enable_omarchy_default()`; tests and other hosts keep `dark`) and falls back to
+  Graphite without it. `Colors::omarchy` starts from Graphite/Paper by the file's `mode` and takes
+  background, foreground, accent and the status hues from the palette; surfaces and text steps are
+  mixes of background and foreground, and text, accent and status colors are lifted until they
+  reach 4.5:1 / 3:1 on the brightest surface. A watcher on `…/omarchy/current` and its `theme/`
+  directory (re-armed after every change, so a theme switch that swaps the directory is seen)
+  reloads the palette off the UI thread and re-applies the theme. It only runs while `omarchy` is
+  the selected theme.
 - **Accent:** Indigo (`#8b8cff` dark, `#5b5df0` light) marks selection, focus, links and primary
   buttons. It is never a status color. Status colors: green ok, amber warning, red error, grey
   idle/completed; each has a soft 10–14 % tint for backgrounds. Production clusters use orange.
