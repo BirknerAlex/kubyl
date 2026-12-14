@@ -12,11 +12,16 @@
 //!
 //! v2 added network (bandwidth, packets, drops, errors), disk (IOPS, throughput, busy time),
 //! CPU throttling, PSI pressure, OOM kills, node-exporter node series and volume stats.
+//! v3 added container limits (kube-state-metrics): summed limits of running pods and the
+//! container closest to its limit.
 
 use std::collections::{BTreeMap, HashSet};
 
 /// Bumped when ids or semantics change, so overrides can be checked against it.
-pub const LIBRARY_VERSION: u32 = 2;
+pub const LIBRARY_VERSION: u32 = 3;
+
+/// kube-state-metrics' container limits; the limit queries need it.
+pub const LIMITS_METRIC: &str = "kube_pod_container_resource_limits";
 
 const CPU_RULE: &str = "node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m";
 const CPU_RULE_OLD: &str =
@@ -107,6 +112,86 @@ macro_rules! pod_psi {
             "max(rate(",
             $metric,
             "{container=\"\",id=~\".*pod[0-9a-f_-]+(.slice)?\"$sel}[5m]))"
+        )
+    };
+}
+
+/// Running pods (kube-state-metrics), one series per pod: HA kube-state-metrics replicas report
+/// each pod twice, and finished pods keep their limit series until they are deleted.
+macro_rules! running_pods {
+    () => {
+        "(max by (namespace, pod) (kube_pod_status_phase{phase=\"Running\"$sel}) == 1)"
+    };
+}
+
+/// Native sidecars (init containers with `restartPolicy: Always`): they run for the pod's whole
+/// life, so their usage and limits count like an app container's. kube-state-metrics reports
+/// them with the init containers (`restart_policy` label since 2.10; older versions match none).
+macro_rules! sidecars {
+    () => {
+        "kube_pod_init_container_info{restart_policy=\"Always\"$sel}"
+    };
+}
+
+/// One limit per running container, app containers and native sidecars (kube-state-metrics,
+/// deduplicated across HA replicas). A zero limit means unlimited and is dropped (`> 0` without
+/// `bool` filters), so it neither counts as a cap nor divides usage by zero.
+macro_rules! container_limits {
+    ($resource:literal) => {
+        concat!(
+            "((max by (namespace, pod, container) (kube_pod_container_resource_limits{resource=\"",
+            $resource,
+            "\"$sel}) > 0) or (max by (namespace, pod, container) (kube_pod_init_container_resource_limits{resource=\"",
+            $resource,
+            "\"$sel} and on (namespace, pod, container) ",
+            sidecars!(),
+            ") > 0))"
+        )
+    };
+}
+
+/// Every container that runs for the pod's whole life, one series each.
+macro_rules! containers {
+    () => {
+        concat!(
+            "(max by (namespace, pod, container) (kube_pod_container_info{namespace!=\"\"$sel}) or max by (namespace, pod, container) (",
+            sidecars!(),
+            "))"
+        )
+    };
+}
+
+/// The summed limits of the running pods the filters select, or nothing when one of their
+/// containers has no limit (the sum would understate what they may use).
+macro_rules! limit_sum {
+    ($resource:literal) => {
+        concat!(
+            "sum(",
+            container_limits!($resource),
+            " * on (namespace, pod) group_left() ",
+            running_pods!(),
+            ") unless on () (",
+            containers!(),
+            " * on (namespace, pod) group_left() ",
+            running_pods!(),
+            " unless on (namespace, pod, container) ",
+            container_limits!($resource),
+            ")"
+        )
+    };
+}
+
+/// The highest usage / limit of any limited container the filters select (`$usage` grouped by
+/// namespace, pod and container). Limits and throttling apply per container, so this is what
+/// shows a sidecar at its limit while the pod as a whole looks fine.
+macro_rules! limit_share {
+    ($usage:expr, $resource:literal) => {
+        concat!(
+            "max(",
+            $usage,
+            " / on (namespace, pod, container) ",
+            container_limits!($resource),
+            ")"
         )
     };
 }
@@ -245,6 +330,20 @@ pub const LIBRARY: &[QueryDef] = &[
     q!("restarts", "Container restarts in the last hour by pod (kube-state-metrics).",
         raw: "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{namespace!=\"\"$sel}[1h]))",
         rules: []),
+    // ----- Limits (kube-state-metrics), for whatever the filters select.
+    q!("limit_cpu", "CPU limits of the running pods, in cores; empty when a container has none.",
+        raw: limit_sum!("cpu"), rules: []),
+    q!("limit_memory", "Memory limits of the running pods, in bytes; empty when a container has none.",
+        raw: limit_sum!("memory"), rules: []),
+    q!("limit_cpu_share", "CPU of the container closest to its CPU limit, as a share of that limit.",
+    raw: limit_share!(concat!("sum by (namespace, pod, container) (", cpu!(), ")"), "cpu"),
+    rules: [
+        (CPU_RULE, limit_share!("sum by (namespace, pod, container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m{namespace!=\"\"$sel})", "cpu")),
+        (CPU_RULE_OLD, limit_share!("sum by (namespace, pod, container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate{namespace!=\"\"$sel})", "cpu")),
+    ]),
+    q!("limit_memory_share", "Working set of the container closest to its memory limit, as a share of that limit.",
+        raw: limit_share!(concat!("sum by (namespace, pod, container) (", memory!(), ")"), "memory"),
+        rules: [(MEMORY_RULE, limit_share!("sum by (namespace, pod, container) (node_namespace_pod_container:container_memory_working_set_bytes{namespace!=\"\",container!=\"\"$sel})", "memory"))]),
     // ----- Pods, workloads and namespaces (cAdvisor): one value for whatever the filters
     // select. Pod network is counted on the pod's sandbox, so host-network pods (which report
     // the whole node's traffic) are left out.
@@ -485,6 +584,54 @@ mod tests {
             HashSet::from([CPU_RULE_OLD.to_string(), CPU_RULE.to_string()]),
         );
         assert!(both.render("pod_cpu", &[]).unwrap().contains("sum_rate5m"));
+    }
+
+    #[test]
+    fn limits_count_running_limited_containers() {
+        let queries = Queries::default();
+        let sum = queries
+            .render(
+                "limit_memory",
+                &[("namespace", "payments"), ("pod=~", "web-.+")],
+            )
+            .unwrap();
+        let limits = "((max by (namespace, pod, container) (kube_pod_container_resource_limits{resource=\"memory\",namespace=\"payments\",pod=~\"web-.+\"}) > 0) \
+            or (max by (namespace, pod, container) (kube_pod_init_container_resource_limits{resource=\"memory\",namespace=\"payments\",pod=~\"web-.+\"} \
+            and on (namespace, pod, container) kube_pod_init_container_info{restart_policy=\"Always\",namespace=\"payments\",pod=~\"web-.+\"}) > 0))";
+        let running = "(max by (namespace, pod) (kube_pod_status_phase{phase=\"Running\",namespace=\"payments\",pod=~\"web-.+\"}) == 1)";
+        let containers = "(max by (namespace, pod, container) (kube_pod_container_info{namespace!=\"\",namespace=\"payments\",pod=~\"web-.+\"}) \
+            or max by (namespace, pod, container) (kube_pod_init_container_info{restart_policy=\"Always\",namespace=\"payments\",pod=~\"web-.+\"}))";
+        assert_eq!(
+            sum,
+            format!(
+                "sum({limits} * on (namespace, pod) group_left() {running}) unless on () \
+                 ({containers} * on (namespace, pod) group_left() {running} unless on (namespace, pod, container) {limits})"
+            )
+        );
+        let share = queries
+            .render("limit_cpu_share", &[("namespace", "payments")])
+            .unwrap();
+        assert!(
+            share.starts_with(
+                "max(sum by (namespace, pod, container) (rate(container_cpu_usage_seconds_total{"
+            ),
+            "{share}"
+        );
+        assert!(
+            share.contains(" / on (namespace, pod, container) ((max by (namespace, pod, container) (kube_pod_container_resource_limits{resource=\"cpu\",namespace=\"payments\"}) > 0)"),
+            "{share}"
+        );
+        assert!(
+            share.contains("kube_pod_init_container_resource_limits"),
+            "{share}"
+        );
+        let rules = Queries::new(BTreeMap::new(), HashSet::from([MEMORY_RULE.to_string()]));
+        assert!(
+            rules
+                .render("limit_memory_share", &[])
+                .unwrap()
+                .contains(MEMORY_RULE)
+        );
     }
 
     #[test]

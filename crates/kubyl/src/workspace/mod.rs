@@ -495,13 +495,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether a pane fills the window: no dock is on screen then, whatever `self.docks` says.
+    fn zoomed(&self) -> bool {
+        self.zoomed.as_ref().and_then(|z| z.upgrade()).is_some()
+    }
+
     fn toggle_dock(&mut self, position: DockPosition, window: &mut Window, cx: &mut Context<Self>) {
+        // A zoomed pane hides every dock, so the toggle reads "off": clicking it un-zooms and
+        // shows the dock (instead of hiding one that was open before zooming).
+        let zoomed = self.zoomed();
         let dock = match position {
             DockPosition::Left => &mut self.docks.sidebar,
             DockPosition::Right => &mut self.docks.right,
             DockPosition::Bottom => &mut self.docks.bottom,
         };
-        dock.visible = !dock.visible;
+        dock.visible = zoomed || !dock.visible;
         let visible = dock.visible;
         if self.zoomed.take().and_then(|z| z.upgrade()).is_some() {
             for pane in self.center.panes() {
@@ -681,7 +689,7 @@ impl Workspace {
         bar.right(
             IconButton::new("toggle-bottom-dock", IconName::Terminal)
                 .icon_size(12.0)
-                .toggled(self.docks.bottom.visible)
+                .toggled(self.docks.bottom.visible && !self.zoomed())
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleBottomDock), cx)),
         )
     }
@@ -700,24 +708,28 @@ impl Workspace {
             let namespace = context.namespace.as_deref().unwrap_or("all namespaces");
             SharedString::from(format!("{} · {namespace}", cluster.name))
         });
+        // What's on screen: a zoomed pane hides the sidebar (and with it the traffic lights'
+        // space and, on Windows and Linux, the app menus) even when its dock is "visible".
+        let zoomed = self.zoomed();
+        let sidebar = self.docks.sidebar.visible && !zoomed;
         WindowToolbar::new(title)
             .subtitle(subtitle)
             .unread(unread)
             .menu_button(
-                (!cfg!(target_os = "macos") && !self.docks.sidebar.visible)
+                (!cfg!(target_os = "macos") && !sidebar)
                     .then(|| kubyl_ui::app_menu_button(cx.colors()).into_any_element()),
             )
-            .inset_traffic_lights(!self.docks.sidebar.visible)
+            .inset_traffic_lights(!sidebar)
             .end_child(
                 IconButton::new("toggle-sidebar", IconName::Columns)
                     .icon_size(14.0)
-                    .toggled(self.docks.sidebar.visible)
+                    .toggled(sidebar)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleLeftDock), cx)),
             )
             .end_child(
                 IconButton::new("toggle-right-dock", IconName::PanelRight)
                     .icon_size(14.0)
-                    .toggled(self.docks.right.visible)
+                    .toggled(self.docks.right.visible && !zoomed)
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(ToggleRightDock), cx)
                     }),
@@ -1632,6 +1644,28 @@ mod tests {
         fn build(&self, _: &mut Window, cx: &mut App) -> Box<dyn TabHandle> {
             Box::new(cx.new(|cx| PlaceholderView::for_dock(DockPosition::Bottom, cx)))
         }
+    }
+
+    #[gpui::test]
+    fn toggling_a_dock_while_zoomed_shows_it(cx: &mut TestAppContext) {
+        let _dir = init(cx);
+        let window = open(cx, WorkspaceLayout::default());
+        window
+            .update(cx, |workspace, window, cx| {
+                assert!(workspace.docks.sidebar.visible);
+                let pane = workspace.active_pane.clone();
+                workspace.toggle_zoom(&pane, cx);
+                // Zoomed, the sidebar is off screen (the toolbar makes room for the window
+                // controls): its toggle un-zooms and keeps it visible instead of hiding it.
+                assert!(workspace.zoomed());
+                workspace.toggle_dock(DockPosition::Left, window, cx);
+                assert!(!workspace.zoomed());
+                assert!(workspace.docks.sidebar.visible);
+                // Not zoomed, it toggles as before.
+                workspace.toggle_dock(DockPosition::Left, window, cx);
+                assert!(!workspace.docks.sidebar.visible);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

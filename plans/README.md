@@ -521,6 +521,15 @@ playfulness, keyboard first.
   the selected row. Status is a dot plus text, with the reason inline in tertiary text. Names are
   truncated in the middle so the distinguishing suffix stays visible. Usage is a bar against the
   limit (amber from 80 %). Rows can be grouped (e.g. pods by owner) with problem groups first.
+- **Limits on charts:** a CPU or memory limit is a thin dashed red reference line
+  (`kubyl_charts::Reference`, `Sparkline::limit`), never a series: no legend toggle, hover dot,
+  stacking or palette slot. It is drawn only once usage reaches 25 % of it (`LIMIT_REVEAL`);
+  further away the limit stays in the text (`lim 2Gi · 3%`) so the curve keeps its detail. A
+  drawn limit sits on the labelled 75 % gridline (`LIMIT_AXIS`), so the axis label names it; on
+  a share-of-limit chart the 100 % line is always drawn. The line is muted red below 80 %
+  (`LIMIT_WARN`) and full red from there; the share of the limit reads dim, amber from 80 %, red
+  at 100 % (after rounding). Requests get no line. Dashed and *neutral* still means the folded
+  "other" series. Chart tooltips paint deferred, above the neighbouring panels.
 - **Filters:** status chips double as counters and one-click filters; the filter field holds
   tokens (`ns:`, `label:`, `node:`, `status:`).
 - **Problems first:** views lead with what needs attention (problem card in the inspector, the

@@ -217,6 +217,7 @@ pub(crate) fn chart_data(
                 )
             })
             .collect(),
+        ..Default::default()
     }
 }
 

@@ -34,7 +34,7 @@ use kubyl_metrics::{MetricsService, RangeKey, RangeState, Source};
 use kubyl_overview_core::attention::{self, Attention, NextStep, Problem};
 use kubyl_resources::columns::{node_status, pod_status};
 use kubyl_resources::format::{format_bytes, format_cpu, int_at, parse_quantity, str_at};
-use kubyl_resources::metrics::{Usage, pod_resource};
+use kubyl_resources::metrics::{Usage, pod_limit, pod_resource};
 use kubyl_resources::{ResourceSelection, ResourceStores, Selected, StoreHandle, StoreKey};
 use kubyl_settings::{Settings, State};
 use kubyl_ui::{
@@ -529,7 +529,11 @@ impl OverviewView {
                             Series::new("__other", "other", other_color(&colors), values).dashed(),
                         );
                     }
-                    ChartData { times, series }
+                    ChartData {
+                        times,
+                        series,
+                        ..Default::default()
+                    }
                 }
                 None => ChartData::default(),
             };
@@ -1683,7 +1687,7 @@ impl OverviewView {
         let namespace = self.namespace.clone();
         let empty = ranked.is_empty();
         let meter = |value: f64, pod: &Value, resource: &str, format: fn(f64) -> String| {
-            let limit = pod_resource(pod, "limits", resource);
+            let limit = pod_limit(pod, resource);
             let request = pod_resource(pod, "requests", resource);
             let scale = limit.or(request);
             h_flex()

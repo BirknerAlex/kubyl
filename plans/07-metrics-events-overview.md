@@ -36,6 +36,15 @@ fallback), per-object usage everywhere, and a live events stream.
 - [x] Per-object events in the details dock (involvedObject/regarding match; the explorer's details have watched them since phase 02)
 - [x] Optional desktop notifications for new Warning events on favorited namespaces (throttled, opt-in)
 
+### Follow-up: limits on the charts (2026-12, branch `feat/metrics-limit-lines`)
+- [x] Pod Usage sparklines draw the pod's CPU/memory limit as a dashed red line once usage reaches 25 % of it (zero-based scale fitted to the limit), with `· N%` of the limit in the header
+- [x] Effective pod limit (`kubyl_resources_core::usage::pod_limit`): app containers plus native sidecars, the applied limit during an in-place resize, capped by pod-level limits; also used by the pods list bars and the overview meters
+- [x] `LineChart` reference lines (`ChartData::references`): fitted and drawn like the sparkline's, listed in the tooltip (with the share when one series is visible) and the legend, never toggled or stacked
+- [x] Workload/namespace CPU and memory panels: summed limits of the running pods (kube-state-metrics, step-shaped over the range), suppressed when a running container has no limit; `lim …` in the panel header
+- [x] "Closest to limit" panel (pods, workloads, namespaces): the highest container usage / limit for CPU and memory, with a 100 % line. Catches a sidecar at its limit that sums hide
+- [ ] Checked against real clusters (user)
+- [ ] Later: per-container rows in the pod Usage section (metrics-server parsing drops containers today), throttling next to the CPU row
+
 ## Acceptance criteria
 
 - On kind with kube-prometheus-stack (`script/prometheus-dev.sh`): charts render, time ranges work, pods list shows CPU/memory.
@@ -221,3 +230,25 @@ endpoints' pods.
   elsewhere must not receive the user's token), and only uses a host a router admitted, never
   `spec.host`. OAuth passwords and code exchanges only go to HTTPS endpoints (or loopback).
   Changed TLS/proxy settings in the kubeconfig replace the shared OpenShift auth.
+
+### 2026-12-14 (branch `feat/metrics-limit-lines`): limits on the charts
+
+- Rule (README "Design system" → Limits on charts): a limit is a thin dashed red
+  `kubyl_charts::Reference`, never a `Series`. `kubyl_charts_core::data::fit_limit` decides
+  whether it's drawn (usage ≥ `LIMIT_REVEAL` = 25 % of it) and what the axis must fit; below
+  that the limit stays in the text only, so a pod at 2 % of a 2Gi limit keeps a readable curve.
+  `limit_color` mutes the line below `LIMIT_WARN` (80 %).
+- Queries (library v3): `limit_cpu`/`limit_memory` sum one limit per running container, native
+  sidecars included (`kube_pod_init_container_*{restart_policy="Always"}`, kube-state-metrics
+  2.10+), deduplicated with `max by` (HA kube-state-metrics); the `kube_pod_status_phase == 1`
+  join drops finished pods, and the sum is empty when a running container has no limit.
+  `limit_*_share` divide per-container usage by its limit and take the max; the panel shows
+  `no limit` for a resource without one. Checked on the kind dev cluster (kube-prometheus-stack)
+  with raw metrics and recording rules: sums of limited workloads, sidecars counted, unlimited
+  sidecars and namespaces suppressed. All gated on
+  `kube_pod_container_resource_limits`; the limit line is fetched on its own and aligned to the
+  usage grid with `RangeResult::total_on`, so a missing or failing limit only drops the line.
+- Gotchas: CPU points are 5-minute rates, so a throttled container can stay well under its CPU
+  line (the "CPU throttled" panel shows it). Memory is the working set sampled per step;
+  OOM kills between samples show in the OOM panel, not as a line crossing. A pod-sum line is
+  exact for single-container pods; "Closest to limit" is the per-container truth.

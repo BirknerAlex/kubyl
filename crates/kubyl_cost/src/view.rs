@@ -299,6 +299,7 @@ impl CostView {
                 ChartData {
                     times: data.series.times.clone(),
                     series,
+                    ..Default::default()
                 }
             }
             _ => ChartData::default(),
