@@ -6154,17 +6154,30 @@ name = "kubyl_ui"
 version = "0.12.3"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "kubyl_core",
  "kubyl_settings",
+ "kubyl_ui_core",
  "rust-embed",
  "schemars 1.2.2",
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "kubyl_ui_core"
+version = "0.12.3"
+dependencies = [
+ "dirs 7.0.0",
+ "notify 8.2.0",
+ "tempfile",
  "tracing",
 ]
 

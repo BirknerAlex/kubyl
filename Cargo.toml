@@ -72,6 +72,7 @@ kubyl_settings_core = { path = "crates/kubyl_settings_core" }
 kubyl_terminal = { path = "crates/kubyl_terminal" }
 kubyl_terminal_core = { path = "crates/kubyl_terminal_core" }
 kubyl_ui = { path = "crates/kubyl_ui" }
+kubyl_ui_core = { path = "crates/kubyl_ui_core" }
 kubyl_updates = { path = "crates/kubyl_updates" }
 kubyl_updates_core = { path = "crates/kubyl_updates_core" }
 kubyl_webview = { path = "crates/kubyl_webview" }
