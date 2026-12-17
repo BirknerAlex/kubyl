@@ -2,6 +2,28 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.13.1] - 2026-12-17
+
+### Bug Fixes
+
+- Kill the whole process group of an agent, not only its launcher ([435552a](https://github.com/BirknerAlex/kubyl/commit/435552a3a9a5ec9c3b7bd2b9d344a93b84c6c7c9))
+- Retry a failed access check on the next render and clear the cell snapshot on the empty state ([02f570d](https://github.com/BirknerAlex/kubyl/commit/02f570d19a8a5a8d72a2155b03de8f85682e7cf3))
+
+### CI
+
+- Pin the macOS job to macos-15 like the release build ([a1a1aeb](https://github.com/BirknerAlex/kubyl/commit/a1a1aebc3709687574ab518573871153b3a50150))
+
+### Performance
+
+- The status-bar sessions item no longer redraws the window for every watch event ([57615d6](https://github.com/BirknerAlex/kubyl/commit/57615d6c9db3a35aee7f9bbaeb85334fb9f835e3))
+- Resource tables repaint only when a shown cell changes ([8a30729](https://github.com/BirknerAlex/kubyl/commit/8a3072959c699eeb4b27f4927ae9ef1b3f09cf0c))
+- Sidebar count badges are read outside render ([9305549](https://github.com/BirknerAlex/kubyl/commit/9305549d649d26604f1e7547ee81b31d7b942aba))
+- The sidebar is a cached view ([953ae96](https://github.com/BirknerAlex/kubyl/commit/953ae961d41b132d897890d4b2d1ad9de019a4b3))
+
+### Testing
+
+- Probe again when the fresh script is still busy on Linux ([209a0d9](https://github.com/BirknerAlex/kubyl/commit/209a0d9aadcb2bc59e82d20d194d61a4f5145c4c))
+
 ## [0.13.0] - 2026-12-14
 
 ### Bug Fixes
