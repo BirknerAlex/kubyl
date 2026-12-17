@@ -5116,6 +5116,7 @@ dependencies = [
  "gpui-component",
  "jiff 0.2.38",
  "kube",
+ "kubyl_base",
  "kubyl_charts",
  "kubyl_core",
  "kubyl_explorer_core",

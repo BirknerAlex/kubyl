@@ -19,7 +19,8 @@ use kubyl_ui::{
 use super::{
     CopySelection, ExtendNext, ExtendPrevious, FILTER_CONTEXT, FocusFilter, FocusTable,
     OpenSelected, PAGE, PodBucket, Resize, ResourceListView, SelectAll, SelectFirst, SelectLast,
-    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SetFilter, ToggleMark, ToggleWide,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SetFilter, ShownCells, ToggleMark,
+    ToggleWide, shown_cell,
 };
 
 const ROW_HEIGHT: f32 = 32.0;
@@ -492,7 +493,9 @@ fn render_rows(
     let columns = shown_columns(view, window);
     let last = columns.len().saturating_sub(1);
     let name_chars = name_chars(view, &columns, window);
-    range
+    let mut shown = Vec::with_capacity(range.len() * columns.len());
+    let elements = range
+        .clone()
         .filter_map(|index| {
             let row = view.rows.get(index)?.clone();
             let selected = view.selected_index == Some(index);
@@ -532,7 +535,9 @@ fn render_rows(
                         )
                     })
                     .children(columns.iter().enumerate().map(|(ix, def)| {
-                        let value = match view.cell(&row, def, cx) {
+                        let value = view.cell(&row, def, cx);
+                        shown.push(shown_cell(&value));
+                        let value = match value {
                             // Generated names differ at the end: keep it visible.
                             CellValue::Text(name) if def.id.as_ref() == "name" => {
                                 match name_chars {
@@ -572,7 +577,15 @@ fn render_rows(
                     .into_any_element(),
             )
         })
-        .collect()
+        .collect();
+    // `uniform_list` measures a row first and renders the visible ones last, so this ends up
+    // describing what is on screen.
+    view.shown = Some(ShownCells {
+        range,
+        columns,
+        cells: shown,
+    });
+    elements
 }
 
 /// The visible columns that fit the list's width at the last layout: when the fixed widths and
