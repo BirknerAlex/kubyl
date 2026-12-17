@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, Render, SharedString, Subscription, WeakEntity, Window, actions, div, prelude::*,
+    KeyBinding, Render, SharedString, Subscription, Task, WeakEntity, Window, actions, div,
+    prelude::*,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_core::actions::OpenView;
@@ -139,8 +140,21 @@ pub struct ClustersSection {
     /// The cluster and namespace the counts use: the title bar's, except that a tab of one
     /// object (its YAML, its logs) doesn't move it to the object's namespace.
     scope: Option<(ClusterId, Option<String>)>,
+    /// The badges of the kind rows by count store, read outside of render (see
+    /// [`Self::refresh_badges`]).
+    badges: HashMap<StoreKey, Badge>,
+    /// The kind rows of the last render, whose badges [`Self::refresh_badges`] keeps current.
+    badge_rows: Vec<(ClusterId, TreeKind)>,
     _count_observers: Vec<Subscription>,
+    _badge_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A kind row's badges: the number of objects (once loaded) and how many of them fail.
+#[derive(Clone, Debug, PartialEq)]
+struct Badge {
+    count: Option<String>,
+    failing: usize,
 }
 
 /// Whether the active tab shows one object (its YAML, its logs, its details): such a tab
@@ -166,7 +180,12 @@ impl ClustersSection {
                 this.schedule_count_sync(cx);
                 cx.notify();
             }),
-            Settings::observe::<ExplorerSettings>(cx, |_, _| {}),
+            // The tree's settings, and those of the crates that add rows (Netflow,
+            // Prometheus): the sidebar is a cached view, nothing else repaints it.
+            cx.observe_global::<Settings>(|this, cx| {
+                this.schedule_count_sync(cx);
+                cx.notify();
+            }),
             cx.observe_global::<kubyl_core::ActiveView>(|this, cx| {
                 this.follow_active_view(cx);
                 if !shows_one_object(kubyl_core::ActiveView::get(cx)) && this.adopt_scope(cx) {
@@ -223,7 +242,21 @@ impl ClustersSection {
             started: HashSet::new(),
             focus: cx.focus_handle(),
             scope: Self::shown_scope(cx),
+            badges: HashMap::new(),
+            badge_rows: Vec::new(),
             _count_observers: Vec::new(),
+            // The failing counts come from the views' stores, which the sidebar doesn't observe.
+            _badge_poll: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let alive = this.update(cx, Self::refresh_badges);
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
             _subscriptions: subscriptions,
         };
         // Expanded roots connect on start (now, or once the kubeconfigs are loaded).
@@ -366,7 +399,9 @@ impl ClustersSection {
                             if answered {
                                 cx.notify();
                             } else {
+                                // The next render asks again.
                                 this.rbac_requested.forget(&cluster, &query);
+                                cx.notify();
                             }
                         })
                         .ok();
@@ -692,7 +727,9 @@ impl ClustersSection {
         self._count_observers = self
             .counts
             .values()
-            .map(|handle| cx.observe(handle.entity(), |_, _, cx| cx.notify()))
+            // Every change of a watched object notifies; the sidebar repaints (and with it, the
+            // window) only when a count it shows is different.
+            .map(|handle| cx.observe(handle.entity(), |this, _, cx| this.refresh_badges(cx)))
             .collect();
     }
 
@@ -706,6 +743,29 @@ impl ClustersSection {
             .is_settled()
             .then(|| store.len().to_string())
             .filter(|_| store.status().is_ready())
+    }
+
+    /// Reads the badges of the shown kind rows and repaints when one reads differently. Never
+    /// from render: GPUI redraws the window whenever an entity read during a draw notifies, and
+    /// the count stores (and the views' stores the failing counts come from) notify for every
+    /// change of a watched object.
+    fn refresh_badges(&mut self, cx: &mut Context<Self>) {
+        let fresh: HashMap<StoreKey, Badge> = self
+            .badge_rows
+            .iter()
+            .map(|(cluster, kind)| {
+                let count = self.count(cluster, kind, cx);
+                let failing = match count {
+                    Some(_) => self.failing_count(cluster, kind, cx),
+                    None => 0,
+                };
+                (self.count_key(cluster, kind, cx), Badge { count, failing })
+            })
+            .collect();
+        if fresh != self.badges {
+            self.badges = fresh;
+            cx.notify();
+        }
     }
 
     /// How many objects of `kind` (in the counted namespace) are failing (pods failing,
@@ -1019,9 +1079,13 @@ impl ClustersSection {
                 if kind.gvr.resource == "events" && kind.gvr.group.is_empty() && !selected {
                     row = row.icon_color(colors.yellow);
                 }
-                if let Some(count) = self.count(cluster, kind, cx) {
+                self.badge_rows.push((cluster.clone(), kind.clone()));
+                if let Some(Badge {
+                    count: Some(count),
+                    failing,
+                }) = self.badges.get(&self.count_key(cluster, kind, cx)).cloned()
+                {
                     // The total stays quiet; failing objects get a red badge before it.
-                    let failing = self.failing_count(cluster, kind, cx);
                     if failing > 0 {
                         row = row.end_child(problem_badge(failing, &colors));
                     }
@@ -1139,6 +1203,7 @@ impl Render for ClustersSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let nav = self.items(cx);
+        self.badge_rows.clear();
         let loaded = ConnectionManager::try_global(cx).is_some_and(|m| !m.read(cx).is_loading());
         let no_contexts = loaded
             && nav.is_empty()
@@ -1147,6 +1212,9 @@ impl Render for ClustersSection {
         let no_active = loaded && nav.is_empty() && !no_contexts;
         let nav_rows: Vec<gpui::AnyElement> =
             nav.iter().map(|item| self.render_item(item, cx)).collect();
+        // Badges of rows new to this render (or counted in a new scope) follow right after it.
+        cx.spawn(async move |this, cx| this.update(cx, Self::refresh_badges).ok())
+            .detach();
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
