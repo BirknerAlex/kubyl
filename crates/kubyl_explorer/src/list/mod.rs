@@ -274,6 +274,8 @@ pub struct ResourceListView {
     /// The cells of the last render, compared once a second to repaint the ones that follow
     /// the clock (Age, Last seen) when their text changes, and only then.
     pub(crate) shown: Option<ShownCells>,
+    /// The window this list lives in, for work that finishes later and needs it.
+    window_handle: gpui::AnyWindowHandle,
     _ticker: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -476,6 +478,7 @@ impl ResourceListView {
             rbac_requested: RbacRequests::default(),
             auto_selected: false,
             shown: None,
+            window_handle: window.window_handle(),
             _ticker: ticker,
             _subscriptions: subscriptions,
         }
@@ -641,7 +644,7 @@ impl ResourceListView {
         let allowed = ConnectionManager::try_global(cx)
             .and_then(|m| m.read(cx).cached_can_i(&cluster, &query));
         if allowed.is_none() {
-            self.request_access(cluster.clone(), query, cx);
+            self.request_access(cluster.clone(), query, true, cx);
         }
         if allowed == Some(true) {
             vec![spec(None, Some(self.namespaces.clone()))]
@@ -654,8 +657,15 @@ impl ResourceListView {
     }
 
     /// Asks the API server (once per connection, and again after a failed check) whether
-    /// `query` is allowed, then re-syncs.
-    fn request_access(&mut self, cluster: ClusterId, query: AccessQuery, cx: &mut Context<Self>) {
+    /// `query` is allowed, then re-syncs. `selects_sources` marks a query that decides which
+    /// watches run: a failed check then re-syncs the sources after the pause, not only repaints.
+    fn request_access(
+        &mut self,
+        cluster: ClusterId,
+        query: AccessQuery,
+        selects_sources: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.rbac_requested.first(&cluster, &query) {
             return;
         }
@@ -663,6 +673,7 @@ impl ResourceListView {
             return;
         };
         let task = manager.update(cx, |m, cx| m.can_i(&cluster, query.clone(), cx));
+        let window = self.window_handle;
         cx.spawn(async move |this, cx| {
             let answered = task.await.is_some();
             if !answered {
@@ -674,9 +685,20 @@ impl ResourceListView {
                     cx.notify();
                 } else {
                     this.rbac_requested.forget(&cluster, &query);
+                    // The next render retries the check, even if no shown cell changed.
+                    cx.notify();
                 }
             })
             .ok();
+            if !answered && selects_sources {
+                // `desired_scopes` asks again and picks the sources for the new answer.
+                window
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| this.sync_sources(window, cx))
+                            .ok();
+                    })
+                    .ok();
+            }
         })
         .detach();
     }
@@ -1685,7 +1707,7 @@ impl ResourceListView {
             });
         }
         for query in missing {
-            self.request_access(target.cluster.clone(), query, cx);
+            self.request_access(target.cluster.clone(), query, false, cx);
         }
         let mut hints: Vec<(SharedString, SharedString)> =
             hints.into_iter().map(|(k, h, _)| (k, h)).collect();

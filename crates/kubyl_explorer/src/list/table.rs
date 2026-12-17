@@ -42,7 +42,11 @@ pub(super) fn render(
     let focus = view.focus.clone();
 
     let body = match empty {
-        Some(message) => EmptyState::new(message).into_any_element(),
+        Some(message) => {
+            // No rows are drawn, so a stale snapshot would report a change on every tick.
+            view.shown = None;
+            EmptyState::new(message).into_any_element()
+        }
         None => uniform_list(
             "rows",
             view.rows.len(),
