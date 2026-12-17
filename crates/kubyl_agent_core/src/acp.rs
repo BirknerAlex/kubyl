@@ -215,7 +215,7 @@ type Prompts = Arc<Mutex<HashMap<u64, String>>>;
 pub struct AgentConnection {
     peer: Peer,
     pub init: AgentInit,
-    child: Mutex<Option<tokio::process::Child>>,
+    child: Mutex<Option<AgentProcess>>,
     stderr: Arc<Mutex<Stderr>>,
     pub terminals: Arc<Terminals>,
     sessions: Sessions,
@@ -234,9 +234,26 @@ impl std::fmt::Debug for AgentConnection {
 impl Drop for AgentConnection {
     fn drop(&mut self) {
         self.terminals.kill_all();
-        if let Some(mut child) = self.child.lock().take() {
-            child.start_kill().ok();
+        // Dropping the process kills it and everything it started.
+        self.child.lock().take();
+    }
+}
+
+/// The agent's process. It leads its own process group, and dropping it kills the whole group:
+/// the program we start is often only a launcher (Gemini's CLI re-runs itself under node with a
+/// bigger heap, Copilot's npm shim starts a native binary), and killing just the launcher leaves
+/// the real agent running for good, holding its memory.
+struct AgentProcess(tokio::process::Child);
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id().and_then(|pid| i32::try_from(pid).ok()) {
+            // SAFETY: signals the process group the child leads (see `start`); no memory is touched.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
+        // Also the child itself (no group on other platforms); tokio reaps it in the background.
+        self.0.start_kill().ok();
     }
 }
 
@@ -253,24 +270,30 @@ pub async fn start(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("KUBECONFIG", &launch.kubeconfig);
+    // Its own process group, which `AgentProcess` kills as a whole.
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(path) = &launch.path {
         cmd.env("PATH", path);
     }
     for (name, value) in &launch.env {
         cmd.env(name, value);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{} didn't start: {e}", launch.program.display()))?;
-    let (Some(stdin), Some(stdout), Some(stderr_pipe)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let mut child = AgentProcess(
+        cmd.spawn()
+            .map_err(|e| format!("{} didn't start: {e}", launch.program.display()))?,
+    );
+    let (Some(stdin), Some(stdout), Some(stderr_pipe)) = (
+        child.0.stdin.take(),
+        child.0.stdout.take(),
+        child.0.stderr.take(),
+    ) else {
         return Err("The agent's stdio isn't available.".into());
     };
     let stderr = Arc::new(Mutex::new(Stderr::default()));
     tokio::spawn(pump_stderr(stderr_pipe, stderr.clone()));
 
-    // On failure `child` drops here, which kills it.
+    // On failure `child` drops here, which kills it and its children.
     let (mut connection, calls) =
         connect(stdout, stdin, stderr.clone(), launch.capabilities).await?;
     connection.session_meta = launch.session_meta.filter(Value::is_object);
@@ -1315,5 +1338,158 @@ mod tests {
         ));
         drop(agent_side);
         assert!(starting.await.unwrap().is_err());
+    }
+
+    /// An agent like Gemini's or Copilot's: the program we start launches the real one (a
+    /// node re-exec, a native binary) and stays around. `answer` is the reply to `initialize`.
+    #[cfg(unix)]
+    fn launcher_script(dir: &Path, answer: &str) -> Launch {
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nread line\n\
+                 id=$(echo \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n\
+                 echo '{}' | sed \"s/@ID@/$id/\"\nsleep 300\n",
+                pid_file.display(),
+                answer
+            ),
+        )
+        .unwrap();
+        Launch {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            env: Vec::new(),
+            path: None,
+            kubeconfig: dir.join("kubeconfig"),
+            cwd: dir.to_path_buf(),
+            cli_env: CliEnv::default(),
+            capabilities: ClientCapabilities::default(),
+            session_meta: None,
+        }
+    }
+
+    /// Whether `pid` still runs (a zombie waiting for its parent doesn't count).
+    #[cfg(unix)]
+    fn running(pid: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: &str) -> bool {
+        for _ in 0..40 {
+            if !running(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn grandchild(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("grandchild.pid"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Dropping the connection kills what the agent's launcher started, not only the launcher
+    /// (a leftover Gemini or Copilot process holds hundreds of MB for good).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_connection_kills_the_agents_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer =
+            r#"{"jsonrpc":"2.0","id":@ID@,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#;
+        let (agent, _calls) = start(launcher_script(dir.path(), answer)).await.unwrap();
+        let pid = grandchild(dir.path());
+        assert!(running(&pid));
+        drop(agent);
+        assert!(
+            gone(&pid).await,
+            "the agent's child {pid} outlived the connection"
+        );
+    }
+
+    /// An agent that fails `initialize` leaves nothing behind either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_start_kills_the_agents_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = r#"{"jsonrpc":"2.0","id":@ID@,"error":{"code":-32000,"message":"no"}}"#;
+        assert!(start(launcher_script(dir.path(), answer)).await.is_err());
+        let pid = grandchild(dir.path());
+        assert!(
+            gone(&pid).await,
+            "the agent's child {pid} outlived the failed start"
+        );
+    }
+
+    /// Starts and drops the real agents named in `KUBYL_REAL_AGENTS` (`gemini:--acp,copilot:--acp`)
+    /// a few times and counts the processes left over. Run inside a container with the agents
+    /// installed: `cargo test -p kubyl_agent_core --lib real_agents -- --ignored --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs the real agent CLIs"]
+    #[tokio::test]
+    async fn real_agents_leave_no_process_behind() {
+        let list = std::env::var("KUBYL_REAL_AGENTS").unwrap_or_default();
+        let rounds = 4;
+        let mut leaks = Vec::new();
+        for entry in list.split(',').filter(|e| !e.is_empty()) {
+            let (program, arg) = entry.split_once(':').unwrap_or((entry, ""));
+            let dir = tempfile::tempdir().unwrap();
+            for _ in 0..rounds {
+                let launch = Launch {
+                    program: program.into(),
+                    args: arg.split_whitespace().map(String::from).collect(),
+                    env: Vec::new(),
+                    path: std::env::var_os("PATH"),
+                    kubeconfig: dir.path().join("kubeconfig"),
+                    cwd: dir.path().to_path_buf(),
+                    cli_env: CliEnv::default(),
+                    capabilities: ClientCapabilities::default(),
+                    session_meta: None,
+                };
+                match start(launch).await {
+                    Ok((agent, _calls)) => drop(agent),
+                    Err(message) => eprintln!("{program}: {message}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let ps = std::process::Command::new("ps")
+                .args(["-eo", "pid,stat,rss,args"])
+                .output()
+                .unwrap();
+            let left: Vec<String> = String::from_utf8_lossy(&ps.stdout)
+                .lines()
+                .filter(|l| {
+                    l.contains(program) && !l.contains("cargo") && !l.contains("kubyl_agent_core")
+                })
+                .filter(|l| {
+                    !l.split_whitespace()
+                        .nth(1)
+                        .is_some_and(|s| s.starts_with('Z'))
+                })
+                .map(String::from)
+                .collect();
+            eprintln!(
+                "{program}: {} process(es) left after {rounds} rounds",
+                left.len()
+            );
+            for line in &left {
+                eprintln!("  {line}");
+            }
+            if !left.is_empty() {
+                leaks.push(format!("{program} left {} process(es)", left.len()));
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:?}");
     }
 }

@@ -271,8 +271,35 @@ pub struct ResourceListView {
     rbac_requested: RbacRequests,
     /// The first row was selected automatically once.
     auto_selected: bool,
+    /// The cells of the last render, compared once a second to repaint the ones that follow
+    /// the clock (Age, Last seen) when their text changes, and only then.
+    pub(crate) shown: Option<ShownCells>,
+    /// The window this list lives in, for work that finishes later and needs it.
+    window_handle: gpui::AnyWindowHandle,
     _ticker: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a cell shows, comparable: a button without its action.
+pub(crate) type ShownCell = kubyl_base::columns::CellValue<(
+    SharedString,
+    Option<SharedString>,
+    Option<SharedString>,
+    bool,
+    bool,
+)>;
+
+pub(crate) fn shown_cell(value: &CellValue) -> ShownCell {
+    value
+        .clone()
+        .map_buttons(|b| (b.label, b.icon, b.tooltip, b.active, b.link))
+}
+
+/// The rows and columns of the last render and their cells, row by row.
+pub(crate) struct ShownCells {
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) columns: Vec<ColumnDef>,
+    pub(crate) cells: Vec<ShownCell>,
 }
 
 /// Opens the list of `gvr` in `cluster` (in `namespace`, else the active one) with `filter`
@@ -392,10 +419,17 @@ impl ResourceListView {
             this.publish_selection(cx)
         }));
 
+        // Ages follow the clock. A repaint redraws the whole window, so it happens only when a
+        // shown cell's text changed (every second for young objects, rarely for old ones).
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let alive = this.update(cx, |this, cx| {
+                    if this.shown_cells_changed(cx) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -443,6 +477,8 @@ impl ResourceListView {
             focus,
             rbac_requested: RbacRequests::default(),
             auto_selected: false,
+            shown: None,
+            window_handle: window.window_handle(),
             _ticker: ticker,
             _subscriptions: subscriptions,
         }
@@ -608,7 +644,7 @@ impl ResourceListView {
         let allowed = ConnectionManager::try_global(cx)
             .and_then(|m| m.read(cx).cached_can_i(&cluster, &query));
         if allowed.is_none() {
-            self.request_access(cluster.clone(), query, cx);
+            self.request_access(cluster.clone(), query, true, cx);
         }
         if allowed == Some(true) {
             vec![spec(None, Some(self.namespaces.clone()))]
@@ -621,8 +657,15 @@ impl ResourceListView {
     }
 
     /// Asks the API server (once per connection, and again after a failed check) whether
-    /// `query` is allowed, then re-syncs.
-    fn request_access(&mut self, cluster: ClusterId, query: AccessQuery, cx: &mut Context<Self>) {
+    /// `query` is allowed, then re-syncs. `selects_sources` marks a query that decides which
+    /// watches run: a failed check then re-syncs the sources after the pause, not only repaints.
+    fn request_access(
+        &mut self,
+        cluster: ClusterId,
+        query: AccessQuery,
+        selects_sources: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.rbac_requested.first(&cluster, &query) {
             return;
         }
@@ -630,6 +673,7 @@ impl ResourceListView {
             return;
         };
         let task = manager.update(cx, |m, cx| m.can_i(&cluster, query.clone(), cx));
+        let window = self.window_handle;
         cx.spawn(async move |this, cx| {
             let answered = task.await.is_some();
             if !answered {
@@ -641,9 +685,20 @@ impl ResourceListView {
                     cx.notify();
                 } else {
                     this.rbac_requested.forget(&cluster, &query);
+                    // The next render retries the check, even if no shown cell changed.
+                    cx.notify();
                 }
             })
             .ok();
+            if !answered && selects_sources {
+                // `desired_scopes` asks again and picks the sources for the new answer.
+                window
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| this.sync_sources(window, cx))
+                            .ok();
+                    })
+                    .ok();
+            }
         })
         .detach();
     }
@@ -1110,6 +1165,26 @@ impl ResourceListView {
         key
     }
 
+    /// Whether a cell of the last render would read differently now (an age ticked over).
+    /// Nothing rendered yet: no.
+    fn shown_cells_changed(&self, cx: &App) -> bool {
+        let Some(shown) = &self.shown else {
+            return false;
+        };
+        let mut cells = shown.cells.iter();
+        for index in shown.range.clone() {
+            let Some(row) = self.rows.get(index) else {
+                return true;
+            };
+            for column in &shown.columns {
+                if cells.next() != Some(&shown_cell(&self.cell(row, column, cx))) {
+                    return true;
+                }
+            }
+        }
+        cells.next().is_some()
+    }
+
     /// The value of one cell.
     pub(crate) fn cell(&self, row: &rows::Row, column: &ColumnDef, cx: &App) -> CellValue {
         let source = &self.sources[row.source];
@@ -1322,7 +1397,9 @@ impl ResourceListView {
         self.sync_sources(window, cx);
     }
 
-    /// New usage numbers: re-sort when sorted by CPU or memory, else just repaint.
+    /// New usage numbers: re-sort when sorted by CPU or memory, else repaint when a shown cell
+    /// reads differently (usage of other clusters, or of rows out of view, arrives too) or the
+    /// CPU and Memory columns come or go.
     fn metrics_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.gvr.group.is_empty() || !matches!(self.gvr.resource.as_str(), "pods" | "nodes") {
             return;
@@ -1334,7 +1411,7 @@ impl ResourceListView {
         {
             self.sort_cache.clear();
             self.refresh_rows(window, cx);
-        } else {
+        } else if self.no_metrics != self.metrics_unavailable(cx) || self.shown_cells_changed(cx) {
             cx.notify();
         }
     }
@@ -1630,7 +1707,7 @@ impl ResourceListView {
             });
         }
         for query in missing {
-            self.request_access(target.cluster.clone(), query, cx);
+            self.request_access(target.cluster.clone(), query, false, cx);
         }
         let mut hints: Vec<(SharedString, SharedString)> =
             hints.into_iter().map(|(k, h, _)| (k, h)).collect();
@@ -2143,5 +2220,108 @@ mod tests {
             ..spec.clone()
         };
         assert_ne!(spec, other_cluster);
+    }
+
+    #[test]
+    fn shown_buttons_compare_by_their_look() {
+        let button = |label: &str| {
+            CellValue::Buttons(vec![CellButton::new(label.to_string(), |_| {
+                Box::new(ToggleWide)
+            })])
+        };
+        assert_eq!(shown_cell(&button("80")), shown_cell(&button("80")));
+        assert_ne!(shown_cell(&button("80")), shown_cell(&button("443")));
+    }
+
+    /// A list of `objects` in a window, drawn once, with Name and Age columns.
+    fn drawn_list(
+        objects: Vec<serde_json::Value>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<ResourceListView>,
+        &mut gpui::VisualTestContext,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            kubyl_core::init(cx);
+            kubyl_settings::init_with_dir(cx, dir.path());
+            kubyl_ui::init(cx);
+            kubyl_resources::init(cx);
+        });
+        let target = ResourceRef::list(
+            ClusterId::new("test"),
+            Gvr::new("", "v1", "pods"),
+            Some("default".into()),
+        );
+        let (list, cx) = cx.add_window_view(|window, cx| ResourceListView::new(target, window, cx));
+        list.update(cx, |list, cx| {
+            list.columns = vec![column("name", "Name"), column("age", "Age")];
+            list.rows = objects
+                .into_iter()
+                .map(|object| {
+                    let name = format::name(&object).to_string();
+                    rows::Row {
+                        source: 0,
+                        cluster: ClusterId::new("test"),
+                        key: format!("default/{name}").into(),
+                        object: Arc::new(object),
+                    }
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        (list, cx, dir)
+    }
+
+    fn pod(name: &str, age: jiff::SignedDuration) -> serde_json::Value {
+        let created = jiff::Timestamp::now() - age;
+        serde_json::json!({
+            "metadata": {
+                "name": name,
+                "namespace": "default",
+                "creationTimestamp": created.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn old_ages_do_not_repaint_the_list(cx: &mut gpui::TestAppContext) {
+        let (list, cx, _dir) = drawn_list(
+            vec![
+                pod("old", jiff::SignedDuration::from_hours(30)),
+                pod("older", jiff::SignedDuration::from_hours(24 * 40)),
+            ],
+            cx,
+        );
+        list.read_with(cx, |list, cx| {
+            let shown = list.shown.as_ref().expect("the rows were rendered");
+            assert_eq!(shown.range, 0..2);
+            assert_eq!(shown.cells.len(), 4);
+            // Day-old ages read the same a second later: no repaint.
+            assert!(!list.shown_cells_changed(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_shown_age_that_reads_differently_repaints(cx: &mut gpui::TestAppContext) {
+        let (list, cx, _dir) =
+            drawn_list(vec![pod("old", jiff::SignedDuration::from_hours(30))], cx);
+        list.update(cx, |list, cx| {
+            assert!(!list.shown_cells_changed(cx));
+            // As if the clock moved on by days.
+            let older = pod("old", jiff::SignedDuration::from_hours(24 * 40));
+            list.rows[0].object = Arc::new(older);
+            assert!(list.shown_cells_changed(cx));
+            // Rows gone since the render: repaint.
+            list.rows.clear();
+            assert!(list.shown_cells_changed(cx));
+        });
     }
 }
