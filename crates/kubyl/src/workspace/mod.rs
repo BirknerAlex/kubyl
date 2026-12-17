@@ -9,8 +9,8 @@ mod sidebar;
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
-    IntoElement, MouseButton, NavigationDirection, Pixels, Render, SharedString, Subscription,
-    WeakEntity, Window, actions, div, prelude::*, px,
+    IntoElement, MouseButton, NavigationDirection, Pixels, Render, SharedString, StyleRefinement,
+    Subscription, WeakEntity, Window, actions, div, prelude::*, px,
 };
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use kubyl_core::actions::{
@@ -640,6 +640,11 @@ impl Workspace {
         {
             self.docks.bottom.size = f32::from(*bottom) / scale;
         }
+        // The cached sidebar repaints for its own notify; one from inside a draw (render_body)
+        // may come too late for a resize that ended without a mouse-up.
+        let sidebar_width = self.docks.sidebar.size * scale;
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_width(sidebar_width, cx));
         self.save_layout(window, cx);
     }
 
@@ -798,7 +803,12 @@ impl Workspace {
                     .size_range(px(180.0 * scale)..px(640.0 * scale))
                     .flex_none()
                     .visible(self.docks.sidebar.visible)
-                    .child(self.sidebar.clone()),
+                    // Cached: it repaints when one of its views notifies (or the window refreshes),
+                    // not on every repaint of the panes, which redraw the whole window.
+                    .child(
+                        AnyView::from(self.sidebar.clone())
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
             )
             .child(resizable_panel().child(main_column(main.into_any_element())))
             .into_any_element()
