@@ -402,19 +402,64 @@ impl StatusBarItem for SessionsStatusItem {
 }
 
 struct SessionsStatusView {
+    /// What the item shows, read outside of render: render must not read the stores. GPUI
+    /// redraws the window whenever an entity read during a draw notifies, and every store
+    /// notifies for each batch of watch events (all clusters, all kinds).
+    counts: SessionCounts,
     _tick: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the status-bar item shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionCounts {
+    logs: usize,
+    terminals: usize,
+    forwards: usize,
+    watches: usize,
+}
+
+impl SessionCounts {
+    fn read(cx: &App) -> Self {
+        let registry = SessionRegistry::global(cx);
+        let registry = registry.read(cx);
+        Self {
+            logs: registry.count(SessionKind::Logs),
+            terminals: registry.count(SessionKind::Terminal),
+            forwards: registry.count(SessionKind::PortForward),
+            watches: ResourceStores::watch_count(cx),
+        }
+    }
 }
 
 impl SessionsStatusView {
     fn new(cx: &mut Context<Self>) -> Self {
         let registry: Entity<SessionRegistry> = SessionRegistry::global(cx);
         Self {
-            _tick: tick(cx),
+            counts: SessionCounts::read(cx),
+            // A store starts or stops inside its own entity, without an event: poll the counts,
+            // but repaint only when one changed. The status bar is always on screen, and
+            // repainting it every second redrew the whole window every second.
+            _tick: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, Self::update_counts).is_err() {
+                        break;
+                    }
+                }
+            }),
             _subscriptions: vec![
-                cx.observe(&registry, |_, _, cx| cx.notify()),
-                cx.observe_global::<ResourceStores>(|_, cx| cx.notify()),
+                cx.observe(&registry, |this, _, cx| this.update_counts(cx)),
+                cx.observe_global::<ResourceStores>(Self::update_counts),
             ],
+        }
+    }
+
+    fn update_counts(&mut self, cx: &mut Context<Self>) {
+        let counts = SessionCounts::read(cx);
+        if counts != self.counts {
+            self.counts = counts;
+            cx.notify();
         }
     }
 }
@@ -431,12 +476,12 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 impl Render for SessionsStatusView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let registry = SessionRegistry::global(cx);
-        let registry = registry.read(cx);
-        let forwards = registry.count(SessionKind::PortForward);
-        let terminals = registry.count(SessionKind::Terminal);
-        let logs = registry.count(SessionKind::Logs);
-        let watches = ResourceStores::watch_count(cx);
+        let SessionCounts {
+            logs,
+            terminals,
+            forwards,
+            watches,
+        } = self.counts;
         let item = |icon: IconName, label: String| {
             h_flex()
                 .gap(u(5.0))
