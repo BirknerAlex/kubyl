@@ -368,8 +368,16 @@ mod tests {
         let mut cli = HelmCliCore::new(None);
         let mut host = TestHost::new();
         assert_eq!(cli.state(), &CliState::Probing);
-        cli.probe_in(Some(path), &mut host);
-        host.run_until_idle(&mut cli);
+        // Running a script right after writing it can fail with "text file busy" on Linux when
+        // another test thread forks while the file is still open for writing: probe again.
+        for _ in 0..20 {
+            cli.probe_in(Some(path.clone()), &mut host);
+            host.run_until_idle(&mut cli);
+            if cli.info().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(cli.info().unwrap().version.to_string(), "3.19.0");
         // Unchanged: no new probe.
         cli.set_configured(None, &mut host);
