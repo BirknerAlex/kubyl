@@ -55,6 +55,7 @@ Each phase file is written so one Claude Code session can own it from start to f
 | 25 | [Lens parity: CSV export, local terminal, Applications, Ask AI, Security Center, Cost, cloud discovery](25-lens-parity.md) | 02, 05, 07, 11, 21, 22, 24 | `kubyl_security`, `kubyl_security_core`, `kubyl_cost`, `kubyl_cost_core` (new); shared commits listed in the phase file | closest screen |
 | 26 | [Agent changes and Kubyl as an MCP server](26-mcp-server.md) | 21 | `kubyl_mcp`, `kubyl_mcp_core` (new); the MCP server and tools move out of `kubyl_agent_core` | closest screen |
 | 27 | [Design system: Graphite/Paper themes, shell, components, views](27-design-system.md) | all | `kubyl_ui`, `kubyl` (shell); per-view commits in the feature crates | all (01–10) |
+| 28 | [More agent tools: HTTP through port-forwards, settings, diagnosing and fixing clusters](28-agent-tools.md) | 26 | `kubyl_mcp_core` (tools); small commits in `kubyl_portforward_core`, `kubyl_mcp`, `kubyl_agent_core`, `kubyl_settings_core`, `kubyl_helm_core`, `kubyl_flux_core`, `kubyl_argocd_core`, `kubyl_xray_core`, `kubyl_terminal_core` | closest screen |
 
 ```
 00 ─▶ 01 ─▶ 02 ─┬─▶ 03
