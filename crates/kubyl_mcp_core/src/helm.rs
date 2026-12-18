@@ -716,7 +716,15 @@ async fn check_upgrade(context: &ToolContext, args: &Value) -> Result<Checked, S
         .map_err(|e| format!("The dry run of the upgrade failed: {e}"))?;
     let counts = preview::Counts::of(&dry.changes);
     let values_changed = dry.values.as_ref().is_some_and(|v| !v.is_empty());
-    if counts.changed + counts.added + counts.removed == 0 && !values_changed {
+    // A new chart version or a changed hook is a change even if the objects are the same.
+    let chart_changed = current.summary.chart_label() != dry.release.summary.chart_label()
+        || current.hooks.len() != dry.release.hooks.len()
+        || current
+            .hooks
+            .iter()
+            .zip(&dry.release.hooks)
+            .any(|(a, b)| a.manifest != b.manifest);
+    if counts.changed + counts.added + counts.removed == 0 && !values_changed && !chart_changed {
         return Ok(Checked::Nothing(format!(
             "Nothing would change: upgrading {} with this chart and values produces the same release.",
             release_label(&row)

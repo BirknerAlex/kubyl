@@ -275,7 +275,7 @@ fn validate(item: &Item, value: &Value) -> Result<Value, String> {
                 .or_else(|| {
                     value
                         .as_f64()
-                        .filter(|f| f.fract() == 0.0)
+                        .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
                         .map(|f| f as i64)
                 })
                 .ok_or_else(|| wrong("a whole number"))?;
@@ -290,10 +290,17 @@ fn validate(item: &Item, value: &Value) -> Result<Value, String> {
             }
             Ok(json!(number))
         }
-        Control::Number { .. } => value
-            .as_f64()
-            .map(|n| json!(n))
-            .ok_or_else(|| wrong("a number")),
+        Control::Number { .. } => {
+            let number = value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| wrong("a number"))?;
+            // The window's rem size follows this; the zoom shortcuts keep it in 9 to 24.
+            if item.key() == "ui_font_size" && !(9.0..=24.0).contains(&number) {
+                return Err(format!("`{}` must be between 9 and 24.", item.key()));
+            }
+            Ok(json!(number))
+        }
         Control::Choice { options, .. } => {
             let text = value.as_str().ok_or_else(|| wrong("one of the choices"))?;
             if options.iter().any(|o| o.value == text) {
@@ -457,5 +464,27 @@ mod tests {
         assert!(
             validate(&choice, &json!("window")).is_err() && validate(&choice, &json!(1)).is_err()
         );
+    }
+
+    #[test]
+    fn the_ui_font_size_stays_in_the_range_the_zoom_keys_use() {
+        let font = item(&["ui_font_size"], Control::Number { nullable: false });
+        for bad in [0.0, 8.9, 24.1, 1e9] {
+            assert!(validate(&font, &json!(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(validate(&font, &json!(13)).unwrap(), json!(13.0));
+    }
+
+    #[test]
+    fn a_huge_whole_number_is_not_cast_into_range() {
+        let count = item(
+            &["x"],
+            Control::Integer {
+                min: Some(1.0),
+                max: Some(100.0),
+                nullable: false,
+            },
+        );
+        assert!(validate(&count, &json!(1e300)).is_err());
     }
 }

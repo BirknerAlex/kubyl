@@ -272,10 +272,11 @@ async fn check_exec(context: &ToolContext, args: &Value) -> Result<Checked, Stri
         new: format!("{line}\n"),
     });
     let (namespace, name) = (namespace.to_string(), name.to_string());
+    let uid = s(&pod, "/metadata/uid").to_string();
     Ok(Checked::Change(Box::new((
         proposal,
         Action::Run(Job::new(move |client| async move {
-            run_in_pod(client, &namespace, &name, &container, argv).await
+            run_in_pod(client, &namespace, &name, &uid, &container, argv).await
         })),
     ))))
 }
@@ -288,20 +289,38 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-/// Masks `NAME=value` lines whose name looks like a credential (an `env` dump).
+/// Masks `NAME=value` lines whose name looks like a credential (an `env` or
+/// `export -p` dump). A value that spans lines keeps its continuation lines
+/// masked too: a line that doesn't start a new assignment right after a masked
+/// one belongs to that value.
 fn mask_env_lines(text: &str) -> String {
+    let mut in_secret = false;
     text.lines()
-        .map(|line| match line.split_once('=') {
-            Some((name, value))
-                if !value.is_empty()
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && name != "PWD"
-                    && name != "OLDPWD"
-                    && redact::is_credential_name(name) =>
-            {
-                format!("{name}={}", redact::MASK)
+        .map(|line| {
+            let assignment = line
+                .strip_prefix("declare -x ")
+                .or_else(|| line.strip_prefix("export "))
+                .unwrap_or(line);
+            match assignment.split_once('=') {
+                Some((name, value))
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    let secret = !value.is_empty()
+                        && name != "PWD"
+                        && name != "OLDPWD"
+                        && redact::is_credential_name(name);
+                    in_secret = secret;
+                    if secret {
+                        let prefix = &line[..line.len() - assignment.len()];
+                        format!("{prefix}{name}={}", redact::MASK)
+                    } else {
+                        line.to_string()
+                    }
+                }
+                _ if in_secret => redact::MASK.to_string(),
+                _ => line.to_string(),
             }
-            _ => line.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -343,10 +362,21 @@ async fn run_in_pod(
     client: kube::Client,
     namespace: &str,
     name: &str,
+    uid: &str,
     container: &str,
     argv: Vec<String>,
 ) -> Result<String, String> {
     let api: Api<Pod> = Api::namespaced(client, namespace);
+    // The Pod the user approved, not a replacement that took its name meanwhile.
+    let live = api
+        .get(name)
+        .await
+        .map_err(|e| format!("Couldn't check Pod {namespace}/{name}: {}", kube_error(e)))?;
+    if !uid.is_empty() && live.metadata.uid.as_deref() != Some(uid) {
+        return Err(format!(
+            "Pod {namespace}/{name} was replaced while the approval was open; nothing ran. Ask again."
+        ));
+    }
     let params = AttachParams::default()
         .container(container)
         .stdin(false)
@@ -386,7 +416,7 @@ async fn run_in_pod(
         .await
         .map_err(|_| {
             format!(
-                "The command didn't finish within {}s and was stopped; it may still run in the container.",
+                "The command didn't finish within {}s and Kubyl stopped waiting; it may still run in the container.",
                 EXEC_TIMEOUT.as_secs()
             )
         })??;
@@ -488,15 +518,7 @@ fn check_pod(
     } else {
         context.debug_image.clone()
     };
-    let suffix = {
-        let mut n = jiff::Timestamp::now().as_second().unsigned_abs() % 36u64.pow(5);
-        let mut out = String::new();
-        for _ in 0..5 {
-            out.insert(0, char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
-            n /= 36;
-        }
-        out
-    };
+    let suffix = crate::changes::name_suffix(6);
     let pod_name = format!("kubyl-check-{suffix}");
     let pod = json!({
         "apiVersion": "v1", "kind": "Pod",
@@ -546,16 +568,21 @@ async fn run_check_pod(
         field_manager: Some(kubyl_resources_core::ops::FIELD_MANAGER.into()),
         ..Default::default()
     };
-    dynamic
+    let created = dynamic
         .create(&params, &object)
         .await
         .map_err(|e| format!("Couldn't create the check Pod: {}", kube_error(e)))?;
+    // Everything below belongs to this Pod, not to one that reuses its name.
+    let uid = created.metadata.uid.clone().unwrap_or_default();
     let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
         loop {
             tokio::time::sleep(Duration::from_millis(700)).await;
             let Ok(current) = pods.get(name).await else {
                 continue;
             };
+            if !uid.is_empty() && current.metadata.uid.as_deref() != Some(uid.as_str()) {
+                return Err("The check Pod was replaced by another Pod of the same name.".into());
+            }
             let phase = current
                 .status
                 .as_ref()
@@ -609,16 +636,28 @@ async fn run_check_pod(
         }
     })
     .await;
-    // Always clean up, whatever happened.
-    pods.delete(
-        name,
-        &DeleteParams {
-            grace_period_seconds: Some(0),
-            ..Default::default()
-        },
-    )
-    .await
-    .ok();
+    // Always clean up, whatever happened, but only the Pod this check created.
+    let cleanup = pods
+        .delete(
+            name,
+            &DeleteParams {
+                grace_period_seconds: Some(0),
+                preconditions: (!uid.is_empty()).then(|| kube::api::Preconditions {
+                    uid: Some(uid.clone()),
+                    resource_version: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    let leftover = match &cleanup {
+        Err(kube::Error::Api(status)) if status.code == 404 => String::new(),
+        Err(e) => format!(
+            "\nThe check Pod {namespace}/{name} couldn't be deleted ({e}); remove it by hand."
+        ),
+        Ok(_) => String::new(),
+    };
+    let outcome = outcome.map(|r| r.map_err(|m| format!("{m}{leftover}")));
     match outcome {
         Err(_) => Err(format!(
             "The check Pod didn't finish within {}s (it was deleted). The namespace may not schedule or allow it.",
@@ -635,7 +674,31 @@ async fn run_check_pod(
                 "The check {verdict} (exit code {}).\n{}",
                 code.map_or("unknown".into(), |c| c.to_string()),
                 logs.trim_end()
-            ))
+            ) + &leftover)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_assignments_are_masked_in_env_and_export_dumps() {
+        let dump = "PATH=/bin\nDB_PASSWORD=hunter2\nexport API_TOKEN=\"abc\"\ndeclare -x CLIENT_SECRET=\"k\"\nPWD=/app";
+        let out = mask_env_lines(dump);
+        assert!(out.contains("PATH=/bin") && out.contains("PWD=/app"));
+        assert!(!out.contains("hunter2") && !out.contains("abc") && !out.contains("\"k\""));
+        assert!(out.contains(&format!("export API_TOKEN={}", redact::MASK)));
+        assert!(out.contains(&format!("declare -x CLIENT_SECRET={}", redact::MASK)));
+    }
+
+    #[test]
+    fn the_rest_of_a_multiline_credential_is_masked_too() {
+        let out = mask_env_lines("A=1\nTLS_PRIVATE_KEY=-----BEGIN\nline two\nline three\nB=2");
+        assert_eq!(
+            out,
+            format!("A=1\nTLS_PRIVATE_KEY={m}\n{m}\n{m}\nB=2", m = redact::MASK)
+        );
     }
 }

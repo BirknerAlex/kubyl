@@ -1002,6 +1002,22 @@ fn changed_since_review(name: &str, err: kube::Error) -> String {
     }
 }
 
+/// `len` base-36 characters that differ between calls, for names of objects a
+/// change creates (two proposals built in the same second get different names).
+pub(crate) fn name_suffix(len: usize) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = jiff::Timestamp::now().as_nanosecond().unsigned_abs() as u64;
+    let mut n = nanos.wrapping_mul(2_654_435_761).wrapping_add(count);
+    let mut out = String::new();
+    for _ in 0..len {
+        out.insert(0, char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

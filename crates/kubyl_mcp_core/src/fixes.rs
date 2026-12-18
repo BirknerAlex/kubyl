@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::approval::ChangeDoc;
 use crate::changes::{Action, Checked, Job, label, masked_yaml, proposal, refuse_secret, target};
-use crate::inspect::{fetch, list};
+use crate::inspect::{fetch, list_all};
 use crate::tools::{
     ToolContext, api_for, client, int_arg, kube_error, required, resolve, str_arg, typed_json,
 };
@@ -165,10 +165,10 @@ async fn revisions(
     kind: &str,
     namespace: &str,
     uid: &str,
-) -> Vec<(i64, Value)> {
+) -> Result<Vec<(i64, Value)>, String> {
     let mut found = Vec::new();
     if kind == "Deployment" {
-        for set in list(context, "replicasets", Some(namespace), Default::default()).await {
+        for set in list_all(context, "replicasets", Some(namespace), Default::default()).await? {
             if !owned_by(&set, uid) {
                 continue;
             }
@@ -189,13 +189,13 @@ async fn revisions(
             found.push((revision, template));
         }
     } else {
-        for revision in list(
+        for revision in list_all(
             context,
             "controllerrevisions.apps",
             Some(namespace),
             Default::default(),
         )
-        .await
+        .await?
         {
             if owned_by(&revision, uid) {
                 found.push((
@@ -207,7 +207,7 @@ async fn revisions(
     }
     found.retain(|(revision, template)| *revision > 0 && template.is_object());
     found.sort_by_key(|(revision, _)| std::cmp::Reverse(*revision));
-    found
+    Ok(found)
 }
 
 async fn check_rollback(context: &ToolContext, args: &Value) -> Result<Checked, String> {
@@ -223,7 +223,7 @@ async fn check_rollback(context: &ToolContext, args: &Value) -> Result<Checked, 
     let live = api.get(name).await.map_err(kube_error)?;
     let live_json = typed_json(&live, info).ok_or("The object couldn't be read.")?;
     let uid = s(&live_json, "/metadata/uid").to_string();
-    let history = revisions(context, kind, namespace, &uid).await;
+    let history = revisions(context, kind, namespace, &uid).await?;
     let what = label(info, Some(namespace), name);
     let current = if kind == "Deployment" {
         s(
@@ -428,17 +428,10 @@ async fn cronjob(context: &ToolContext, args: &Value) -> Result<(Value, String, 
 async fn check_trigger(context: &ToolContext, args: &Value) -> Result<Checked, String> {
     let (cron, namespace, name) = cronjob(context, args).await?;
     let jobs = resolve(context, "jobs")?;
-    let suffix = {
-        // Five base-36 digits of the clock: unique enough, and short.
-        let mut n = jiff::Timestamp::now().as_second().unsigned_abs() % 36u64.pow(5);
-        let mut out = String::new();
-        for _ in 0..5 {
-            out.insert(0, char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
-            n /= 36;
-        }
-        out
-    };
+    let suffix = crate::changes::name_suffix(6);
+    // A Job name is a DNS label: cut the CronJob's name short, and not on a dash or dot.
     let short: String = name.chars().take(40).collect();
+    let short = short.trim_end_matches(['-', '.']);
     let job_name = format!("{short}-manual-{suffix}");
     let template = &cron["spec"]["jobTemplate"];
     let mut annotations = template["metadata"]["annotations"].clone();
@@ -649,20 +642,25 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
         .pointer("/spec/unschedulable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let pods = list(
+    let pods = list_all(
         context,
         "pods",
         None,
         kube::api::ListParams::default().fields(&format!("spec.nodeName={name}")),
     )
-    .await;
-    let budgets = list(
+    .await?;
+    // Budgets only add warnings; if they can't be read, say so instead of staying silent.
+    let (budgets, budgets_unread) = match list_all(
         context,
         "poddisruptionbudgets.policy",
         None,
         Default::default(),
     )
-    .await;
+    .await
+    {
+        Ok(budgets) => (budgets, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let (mut evict_list, mut kept, mut blockers, mut warnings) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for pod in &pods {
@@ -726,6 +724,11 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
             format::name(pod).to_string(),
             pod["metadata"]["uid"].as_str().map(String::from),
             format!("{label} ({owner})"),
+        ));
+    }
+    if let Some(why) = &budgets_unread {
+        warnings.push(format!(
+            "PodDisruptionBudgets couldn't be read ({why}), so evictions may wait or fail on them."
         ));
     }
     if !blockers.is_empty() {

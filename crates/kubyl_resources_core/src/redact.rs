@@ -85,6 +85,8 @@ pub fn mask_credential_fields(value: &mut Value) -> bool {
                         *text = MASK.into();
                         masked = true;
                     }
+                    // A list under a credential key (`tokens: [a, b]`): every string in it.
+                    Value::Array(_) if sensitive => masked |= mask_all_strings(child),
                     _ => masked |= mask_credential_fields(child),
                 }
             }
@@ -93,6 +95,23 @@ pub fn mask_credential_fields(value: &mut Value) -> bool {
         Value::Array(items) => items
             .iter_mut()
             .fold(false, |masked, item| mask_credential_fields(item) | masked),
+        _ => false,
+    }
+}
+
+/// Masks every non-empty string below `value`, whatever its key.
+fn mask_all_strings(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) if !text.is_empty() && text != MASK => {
+            *text = MASK.into();
+            true
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |masked, item| mask_all_strings(item) | masked),
+        Value::Object(map) => map
+            .values_mut()
+            .fold(false, |masked, item| mask_all_strings(item) | masked),
         _ => false,
     }
 }
@@ -292,5 +311,13 @@ mod tests {
     fn ordinary_text_is_borrowed() {
         let line = "2026-10-07T10:00:00Z level=info msg=\"listening on :8080\" pod=web-0";
         assert!(matches!(scrub_text(line), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_list_under_a_credential_key_is_masked_item_by_item() {
+        let mut values = json!({"auth": {"token": ["a", "b"], "users": ["x"]}});
+        assert!(mask_credential_fields(&mut values));
+        assert_eq!(values["auth"]["token"], json!([MASK, MASK]));
+        assert_eq!(values["auth"]["users"], json!(["x"]));
     }
 }

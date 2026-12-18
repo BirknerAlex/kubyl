@@ -141,6 +141,44 @@ pub(crate) async fn list(
     }
 }
 
+/// Every object of a kind, following continuation tokens. A failed read is an error, not an
+/// empty list: change planning must not proceed from a partial or denied inventory.
+pub(crate) async fn list_all(
+    context: &ToolContext,
+    kind: &str,
+    namespace: Option<&str>,
+    params: ListParams,
+) -> Result<Vec<Value>, String> {
+    const MAX_PAGES: usize = 20;
+    let info = context
+        .discovery
+        .as_ref()
+        .and_then(|d| d.resolve(kind))
+        .ok_or_else(|| format!("The cluster doesn't serve {kind}."))?;
+    let api = crate::tools::api_for(client(context)?, info, namespace);
+    let mut out = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut page = params.clone().limit(MAX_LISTED);
+        if let Some(token) = &token {
+            page = page.continue_token(token);
+        }
+        let list = api
+            .list(&page)
+            .await
+            .map_err(|e| format!("Couldn't list {kind}: {}", kube_error(e)))?;
+        out.extend(list.items.iter().filter_map(|o| typed_json(o, info)));
+        match list.metadata.continue_.filter(|t| !t.is_empty()) {
+            Some(next) => token = Some(next),
+            None => return Ok(out),
+        }
+    }
+    Err(format!(
+        "There are more than {} {kind}; not planning a change from a partial list.",
+        MAX_PAGES * MAX_LISTED as usize
+    ))
+}
+
 fn s<'a>(object: &'a Value, pointer: &str) -> &'a str {
     format::str_at(object, pointer)
 }

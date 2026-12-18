@@ -690,11 +690,19 @@ async fn check_sync(context: &ToolContext, args: &Value) -> Result<Checked, Stri
     }
     let resource = store::api_resource(&info);
     let target = AppTarget::new(namespace, name);
+    // What the user reviewed: sync only that, never a source that changed since.
+    let reviewed = sources_of(&app);
     Ok(Checked::Change(Box::new((
         proposal,
         Action::Run(Job::new(move |client| async move {
             let shown = target.name.clone();
             argo::start_operation(client, resource, target, move |app| {
+                if sources_of(app) != reviewed {
+                    return Err(argo::OpError::Invalid(
+                        "The application's source changed while the approval was open; nothing was started. Ask again."
+                            .into(),
+                    ));
+                }
                 argo::sync_operation(app, &request, "kubyl")
             })
             .await
@@ -702,4 +710,12 @@ async fn check_sync(context: &ToolContext, args: &Value) -> Result<Checked, Stri
             .map_err(|e| e.to_string())
         })),
     ))))
+}
+
+/// The application's source(s) as the sync would use them.
+fn sources_of(app: &Value) -> (Option<Value>, Option<Value>) {
+    (
+        app.pointer("/spec/source").cloned(),
+        app.pointer("/spec/sources").cloned(),
+    )
 }
