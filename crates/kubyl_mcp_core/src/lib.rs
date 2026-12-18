@@ -19,6 +19,7 @@
 //! Nothing here depends on GPUI; `kubyl_mcp` wires it into the app.
 
 pub mod approval;
+pub mod appsettings;
 pub mod changes;
 pub mod exec;
 pub mod fixes;

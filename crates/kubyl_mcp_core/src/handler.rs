@@ -63,7 +63,9 @@ impl ToolsHandler {
         if !*writes.enabled.borrow() {
             return ToolOutput::error(writes.off_message.clone());
         }
-        if context.caps.read_only {
+        // A setting belongs to Kubyl, not to the cluster the call happens to be about.
+        let about_cluster = !crate::appsettings::CHANGE_NAMES.contains(&name);
+        if about_cluster && context.caps.read_only {
             return ToolOutput::error(format!(
                 "{} is read-only in Kubyl, so no change can be made to it from here.",
                 context.cluster_name
@@ -71,7 +73,15 @@ impl ToolsHandler {
         }
         let cluster = context.cluster.clone();
         let name_of = context.cluster_name.clone();
-        let recheck = move || self.still_allowed(&cluster, &name_of, writes);
+        let recheck = move || {
+            if about_cluster {
+                self.still_allowed(&cluster, &name_of, writes)
+            } else if *writes.enabled.borrow() {
+                Ok(())
+            } else {
+                Err(writes.off_message.clone())
+            }
+        };
         changes::run_with(context, &writes.approver, name, args, &recheck).await
     }
 

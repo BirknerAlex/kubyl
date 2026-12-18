@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use gpui::App;
+use futures::StreamExt as _;
+use gpui::{App, Global};
 use kubyl_alerts::AlertsService;
 use kubyl_alerts::model::Alert;
 use kubyl_core::{ActiveContext, ClusterId};
 use kubyl_kube::ConnectionManager;
+use kubyl_mcp_core::appsettings::{ChannelSettings, SettingsRequest};
 use kubyl_mcp_core::helm::HelmAccess;
 use kubyl_mcp_core::tools::{AlertSummary, ToolContext};
 use kubyl_metrics::MetricsService;
@@ -24,6 +26,33 @@ fn alert_summary(alert: &Alert) -> AlertSummary {
         summary: alert.summary().to_string(),
         labels: alert.labels.clone(),
     }
+}
+
+/// How the tools reach the app's settings: requests go to the main thread, which owns them.
+struct SettingsLink(ChannelSettings);
+
+impl Global for SettingsLink {}
+
+/// Answers the tools' requests for settings (`get_settings`, `set_setting`) on the main thread.
+pub fn serve_settings(cx: &mut App) {
+    if cx.has_global::<SettingsLink>() || !cx.has_global::<Settings>() {
+        return;
+    }
+    let (link, mut inbox) = kubyl_mcp_core::appsettings::channel();
+    cx.set_global(SettingsLink(link));
+    cx.spawn(async move |cx| {
+        while let Some(request) = inbox.next().await {
+            cx.update(|cx| match request {
+                SettingsRequest::Catalog { reply } => {
+                    reply.send(Settings::catalog(cx)).ok();
+                }
+                SettingsRequest::Set { path, value, reply } => {
+                    reply.send(Settings::set_value(cx, &path, value)).ok();
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// What `cluster`'s tools can reach right now.
@@ -62,6 +91,9 @@ pub fn tool_context(cluster: &ClusterId, cx: &App) -> ToolContext {
         active: is_active,
         status: manager.state(cluster).label(),
         reach: Some(PortForwardManager::app_reach(cx)),
+        settings: cx.try_global::<SettingsLink>().map(|link| {
+            Arc::new(link.0.clone()) as Arc<dyn kubyl_mcp_core::appsettings::SettingsAccess>
+        }),
         debug_image: if cx.has_global::<Settings>() {
             Settings::get::<TerminalSettings>(cx).debug_image.clone()
         } else {
@@ -83,4 +115,65 @@ pub fn all_tool_contexts(cx: &App) -> Vec<ToolContext> {
     };
     let ids: Vec<ClusterId> = manager.read(cx).contexts().map(|c| c.id.clone()).collect();
     ids.iter().map(|id| tool_context(id, cx)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use kubyl_mcp_core::appsettings::SettingsAccess as _;
+    use kubyl_mcp_core::settings::McpSettings;
+
+    use super::*;
+
+    #[gpui::test]
+    async fn the_tools_read_and_change_the_apps_settings_on_the_main_thread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let link = cx.update(|cx| {
+            kubyl_settings::init_with_dir(cx, dir.path());
+            Settings::register::<McpSettings>(cx);
+            serve_settings(cx);
+            cx.try_global::<SettingsLink>()
+                .map(|link| link.0.clone())
+                .expect("the link is installed")
+        });
+
+        let pages = link.catalog().await.unwrap();
+        let mcp = pages
+            .iter()
+            .find(|p| p.key.as_deref() == Some("mcp"))
+            .expect("the mcp section");
+        assert!(
+            mcp.groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .any(|i| i.key() == "mcp.max_tool_output_kib")
+        );
+
+        let path = vec!["mcp".to_string(), "max_tool_output_kib".to_string()];
+        link.set(path.clone(), Some(serde_json::json!(128)))
+            .await
+            .unwrap();
+        assert_eq!(
+            cx.update(|cx| Settings::get::<McpSettings>(cx).max_tool_output_kib),
+            128
+        );
+
+        // A value its section can't parse is refused, and nothing changes.
+        let refused = link
+            .set(path.clone(), Some(serde_json::json!("lots")))
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(
+            cx.update(|cx| Settings::get::<McpSettings>(cx).max_tool_output_kib),
+            128
+        );
+
+        // Reset: back to the default.
+        link.set(path, None).await.unwrap();
+        assert_eq!(
+            cx.update(|cx| Settings::get::<McpSettings>(cx).max_tool_output_kib),
+            McpSettings::default().max_tool_output_kib
+        );
+    }
 }

@@ -5583,6 +5583,7 @@ dependencies = [
 name = "kubyl_mcp"
 version = "0.13.1"
 dependencies = [
+ "futures",
  "gpui",
  "gpui-component",
  "kubyl_alerts",
@@ -5596,7 +5597,9 @@ dependencies = [
  "kubyl_settings",
  "kubyl_terminal_core",
  "kubyl_ui",
+ "serde_json",
  "similar 3.2.0",
+ "tempfile",
 ]
 
 [[package]]

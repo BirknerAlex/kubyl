@@ -72,6 +72,8 @@ pub struct ToolContext {
     /// The image of the short-lived Pods of `dns_check` and `connectivity_check` (the terminal's
     /// `debug_image` setting). Empty: busybox.
     pub debug_image: String,
+    /// Kubyl's settings, for `get_settings` and `set_setting`. `None`: not available here.
+    pub settings: Option<Arc<dyn crate::appsettings::SettingsAccess>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -229,6 +231,7 @@ pub fn definitions() -> Vec<Value> {
     defs.extend(crate::inspect::definitions());
     defs.extend(crate::helm::read_definitions());
     defs.extend(crate::gitops::read_definitions());
+    defs.extend(crate::appsettings::read_definitions());
     defs
 }
 
@@ -280,6 +283,8 @@ async fn dispatch(context: &ToolContext, name: &str, args: &Value) -> Result<Str
             } else if let Some(result) = crate::helm::call(context, other, args).await {
                 result
             } else if let Some(result) = crate::gitops::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::appsettings::call(context, other, args).await {
                 result
             } else {
                 Err(format!("Kubyl has no tool named `{other}`."))

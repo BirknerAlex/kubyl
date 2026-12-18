@@ -53,6 +53,7 @@ pub fn init(cx: &mut App) {
 /// Like [`init`]; `live` off keeps GPUI tests free of sockets.
 pub fn init_with(live: bool, cx: &mut App) {
     Settings::register::<McpSettings>(cx);
+    context::serve_settings(cx);
     let service = McpService::install(live, cx);
     ChromeRegistry::add_status_item(cx, status::McpStatusItem);
 

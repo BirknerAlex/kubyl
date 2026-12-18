@@ -11,26 +11,16 @@ use agent_client_protocol_schema::v1::{
 };
 use serde_json::Value;
 
-/// Tool names of Kubyl's MCP server, to recognise its calls in the agent's tool list.
-pub const KUBYL_TOOLS: &[&str] = &[
-    "cluster_info",
-    "list_resources",
-    "get_resource",
-    "describe",
-    "events",
-    "logs",
-    "top",
-    "query_prometheus",
-    "alerts",
-    "can_i",
-    "api_resources",
-    // The change tools: Kubyl asks the user itself, so the agent's own prompt would only repeat it.
-    "apply_manifest",
-    "patch_resource",
-    "delete_resource",
-    "scale_resource",
-    "restart_resource",
-];
+/// Tool names of Kubyl's MCP server, to recognise its calls in the agent's tool list: every read
+/// tool and every change tool (Kubyl asks the user about changes itself, so the agent's own
+/// prompt would only repeat it). Taken from the tools' definitions, so a new tool is covered.
+pub static KUBYL_TOOLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    kubyl_mcp_core::tools::definitions()
+        .iter()
+        .chain(kubyl_mcp_core::changes::definitions().iter())
+        .filter_map(|tool| tool["name"].as_str().map(String::from))
+        .collect()
+});
 
 /// Whether `name` is exactly one of Kubyl's own tools as an agent names it:
 /// `mcp__kubyl__describe` (Claude, Gemini), `kubyl__describe`, `kubyl.describe`,
@@ -44,7 +34,7 @@ pub fn is_kubyl_tool(name: &str) -> bool {
         .or_else(|| name.strip_prefix("kubyl."))
         .or_else(|| name.strip_prefix("kubyl/"))
         .or_else(|| name.strip_prefix("kubyl_"));
-    rest.is_some_and(|tool| KUBYL_TOOLS.contains(&tool))
+    rest.is_some_and(|tool| KUBYL_TOOLS.iter().any(|known| known == tool))
 }
 
 /// What a session setting is about, as the agent labels it.
@@ -261,7 +251,29 @@ impl KubylCall {
                 object()
             }
             "apply_manifest" => "from YAML".into(),
-            _ => String::new(),
+            "http_request" => {
+                let method = match arg("method") {
+                    m if m.is_empty() => "GET".to_string(),
+                    m => m.to_uppercase(),
+                };
+                format!("{method} {} {}", object(), arg("path"))
+                    .trim()
+                    .to_string()
+            }
+            "connectivity_check" => format!("{}:{}", arg("host"), self.arguments["port"]),
+            "dns_check" => arg("host"),
+            "get_settings" | "gitops_status" if arg("name").is_empty() => String::new(),
+            "set_setting" => arg("key"),
+            // Everything else names an object: a kind with a name, or only a name.
+            _ => {
+                let (kind, ns, name) = (arg("kind"), arg("namespace"), arg("name"));
+                match (kind.is_empty(), ns.is_empty(), name.is_empty()) {
+                    (false, _, _) => object(),
+                    (true, false, false) => format!("{ns}/{name}"),
+                    (true, true, false) => name,
+                    _ => String::new(),
+                }
+            }
         }
     }
 }
@@ -366,10 +378,10 @@ fn kubyl_call(title: &str, name: Option<&str>, raw_input: Option<&Value>) -> Opt
         .iter()
         // Longest first, so `list_resources` isn't taken for `logs`… (no overlaps today, but
         // keep it robust).
-        .filter(|tool| haystack.contains(*tool))
+        .filter(|tool| haystack.contains(tool.as_str()))
         .max_by_key(|tool| tool.len())?;
     Some(KubylCall {
-        tool: tool.to_string(),
+        tool: tool.clone(),
         arguments: raw_input.cloned().unwrap_or(Value::Null),
     })
 }
@@ -643,6 +655,74 @@ mod tests {
         assert!(!is_kubyl_tool("mcp__kubyl__delete_everything"));
         assert!(!is_kubyl_tool("Run kubyl describe in a shell"));
         assert!(!is_kubyl_tool("mcp__other__describe"));
+    }
+
+    #[test]
+    fn every_tool_the_server_has_is_recognised_and_summarised() {
+        for tool in [
+            "http_request",
+            "list_ports",
+            "diagnose_pod",
+            "related_resources",
+            "rollout_status",
+            "node_status",
+            "helm_diff",
+            "gitops_status",
+            "rollback_resource",
+            "drain_node",
+            "exec_in_pod",
+            "dns_check",
+            "reconcile",
+            "sync",
+            "get_settings",
+            "set_setting",
+        ] {
+            assert!(is_kubyl_tool(&format!("mcp__kubyl__{tool}")), "{tool}");
+        }
+        let call = |tool: &str, arguments: Value| {
+            KubylCall {
+                tool: tool.into(),
+                arguments,
+            }
+            .summary()
+        };
+        assert_eq!(
+            call(
+                "http_request",
+                json!({"kind": "pod", "namespace": "shop", "name": "web-1", "method": "post", "path": "/-/reload"})
+            ),
+            "POST pod shop/web-1 /-/reload"
+        );
+        assert_eq!(
+            call(
+                "diagnose_pod",
+                json!({"namespace": "shop", "name": "web-1"})
+            ),
+            "shop/web-1"
+        );
+        assert_eq!(call("node_status", json!({"name": "n1"})), "n1");
+        assert_eq!(
+            call(
+                "rollback_resource",
+                json!({"kind": "deploy", "namespace": "shop", "name": "web"})
+            ),
+            "deploy shop/web"
+        );
+        assert_eq!(
+            call(
+                "connectivity_check",
+                json!({"host": "db.shop.svc", "port": 5432})
+            ),
+            "db.shop.svc:5432"
+        );
+        assert_eq!(
+            call(
+                "set_setting",
+                json!({"key": "logs.wrap_lines", "value": true})
+            ),
+            "logs.wrap_lines"
+        );
+        assert_eq!(call("gitops_status", json!({})), "");
     }
 
     #[test]

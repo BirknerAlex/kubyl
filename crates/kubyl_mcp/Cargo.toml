@@ -13,6 +13,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+futures.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 kubyl_alerts.workspace = true
@@ -26,7 +27,9 @@ kubyl_resources.workspace = true
 kubyl_settings.workspace = true
 kubyl_terminal_core.workspace = true
 kubyl_ui.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
