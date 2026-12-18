@@ -6067,6 +6067,7 @@ dependencies = [
  "kubyl_core",
  "kubyl_explorer",
  "kubyl_kube",
+ "kubyl_metrics",
  "kubyl_resources",
  "kubyl_resources_core",
  "kubyl_routeflow_core",

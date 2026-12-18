@@ -23,7 +23,8 @@ use kubyl_resources::store::find_resource;
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
 use kubyl_resources_core::ops::get_json;
 use kubyl_resources_core::store::api_resource;
-use kubyl_routeflow_core::settings::RouteflowSettings;
+use kubyl_routeflow_core::settings::{RouteflowSettings, StatsMode, StatsWindow};
+use kubyl_routeflow_core::stats::{self, Collected, RouteStats, Scope};
 use kubyl_routeflow_core::{
     CertLookup, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, Node, Options, Start, build,
     certs, layout,
@@ -196,6 +197,10 @@ pub struct RouteflowView {
     pending: Option<Task<()>>,
     computing: Option<Task<()>>,
     again: bool,
+    /// The window of the traffic numbers, and what the last read of them gave.
+    window: StatsWindow,
+    collected: Option<Collected>,
+    stats_task: Option<Task<()>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -224,6 +229,13 @@ impl RouteflowView {
             pending: None,
             computing: None,
             again: false,
+            window: if cx.has_global::<kubyl_settings::Settings>() {
+                kubyl_settings::Settings::get::<RouteflowSettings>(cx).stats_window
+            } else {
+                StatsWindow::default()
+            },
+            collected: None,
+            stats_task: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -369,8 +381,13 @@ impl RouteflowView {
                 {
                     this.selected = None;
                 }
+                let mut computed = computed;
+                if let Some(collected) = &this.collected {
+                    stats::apply(Arc::make_mut(&mut computed.graph), collected);
+                }
                 this.computed = Some(computed);
                 this.read_certs(cx);
+                this.start_stats(cx);
                 if std::mem::take(&mut this.again) {
                     this.schedule(cx);
                 }
@@ -470,6 +487,70 @@ impl RouteflowView {
                 .ok();
             })
             .detach();
+        }
+    }
+
+    /// Whether numbers are wanted and the cluster's Prometheus can be asked.
+    fn prometheus(&self, cx: &App) -> Option<kubyl_metrics::prometheus::PromClient> {
+        if cx.has_global::<kubyl_settings::Settings>()
+            && kubyl_settings::Settings::get::<RouteflowSettings>(cx).stats == StatsMode::Off
+        {
+            return None;
+        }
+        kubyl_metrics::MetricsService::global(cx).and_then(|m| m.read(cx).prometheus(&self.cluster))
+    }
+
+    /// Reads the traffic numbers now and then again every 15 seconds, while the tab is open.
+    /// Nothing runs for a graph without a controller that has an adapter.
+    fn start_stats(&mut self, cx: &mut Context<Self>) {
+        if self.stats_task.is_some() {
+            return;
+        }
+        self.stats_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let step = this.update(cx, |this, cx| {
+                    let graph = this.graph()?.clone();
+                    if stats::adapters_for(&graph).is_empty() {
+                        return None;
+                    }
+                    let client = this.prometheus(cx)?;
+                    let window = this.window;
+                    Some(kubyl_core::spawn_kube(cx, async move {
+                        stats::collect(&client, &graph, window).await
+                    }))
+                });
+                let Ok(step) = step else { break };
+                if let Some(task) = step {
+                    let collected = task.await;
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            this.collected = Some(collected);
+                            if let (Some(computed), Some(collected)) =
+                                (&mut this.computed, &this.collected)
+                            {
+                                stats::apply(Arc::make_mut(&mut computed.graph), collected);
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+            }
+        }));
+    }
+
+    fn set_window(&mut self, window: StatsWindow, cx: &mut Context<Self>) {
+        if self.window != window {
+            self.window = window;
+            // Restarts the loop so the new window is read at once.
+            self.stats_task = None;
+            self.start_stats(cx);
+            cx.notify();
         }
     }
 
@@ -727,6 +808,71 @@ fn short(text: &str, max: usize) -> String {
     }
 }
 
+/// `12.3 req/s · 2.1% errors` (and `service-wide` when it isn't the route's own).
+fn stats_line(stats: &RouteStats) -> String {
+    let mut text = format!("{} req/s", rate(stats.rps));
+    if stats.error_rate >= 0.0005 {
+        text.push_str(&format!(" · {:.1}% 5xx", stats.error_rate * 100.0));
+    }
+    if stats.scope == Scope::Service {
+        text.push_str(" · service-wide");
+    }
+    text
+}
+
+fn rate(value: f64) -> String {
+    if value >= 100.0 {
+        format!("{value:.0}")
+    } else if value >= 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+fn bytes_rate(value: f64) -> String {
+    const UNITS: [&str; 4] = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+    let mut v = value;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
+fn seconds(value: f64) -> String {
+    if value < 1.0 {
+        format!("{:.0} ms", value * 1000.0)
+    } else {
+        format!("{value:.2} s")
+    }
+}
+
+/// The 2xx / 3xx / 4xx / 5xx bar along the foot of a card.
+fn status_bar(stats: &RouteStats, colors: &Colors) -> AnyElement {
+    let parts = [
+        (stats.share(1), colors.green),
+        (stats.share(2), colors.accent),
+        (stats.share(3), colors.yellow),
+        (stats.share(4), colors.red),
+    ];
+    h_flex()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(3.0))
+        .bg(colors.border_variant)
+        .children(
+            parts
+                .into_iter()
+                .filter(|(share, _)| *share > 0.0)
+                .map(|(share, color)| div().h_full().bg(color).w(gpui::relative(share as f32))),
+        )
+        .into_any_element()
+}
+
 impl RouteflowView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.colors().clone();
@@ -796,6 +942,22 @@ impl RouteflowView {
                     ),
             )
             .child(div().flex_1())
+            .when(self.has_stats(), |this| {
+                this.child(Segmented::new().children(StatsWindow::ALL.map(|w| {
+                    Segment::new(
+                        SharedString::from(format!("rf-window-{}", w.range())),
+                        w.range(),
+                    )
+                    .selected(self.window == w)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_window(w, cx)))
+                })))
+            })
+    }
+
+    /// Whether any node in the graph has traffic numbers.
+    fn has_stats(&self) -> bool {
+        self.graph()
+            .is_some_and(|g| g.nodes.values().any(|n| n.stats.is_some()))
     }
 
     fn graph_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -849,6 +1011,11 @@ impl RouteflowView {
             })
             .collect();
         let paint_colors = colors.clone();
+        let max_rps = graph
+            .edges
+            .iter()
+            .filter_map(|e| e.rps)
+            .fold(0.0_f64, f64::max);
         let lane_top = positions.lane_top.map(|t| at([0.0, t - 28.0])[1]);
         layer = layer.child(
             canvas(
@@ -887,7 +1054,14 @@ impl RouteflowView {
                     for (edge, from, target, touches) in &edges {
                         let color = edge_color(edge, &paint_colors, *touches);
                         let share = edge.weight.map(|w| f32::from(w.share) / 100.0);
-                        let width = 1.5 + share.unwrap_or(0.0) * 3.0;
+                        // Thicker with traffic (log scale), or with the configured weight.
+                        let traffic = match edge.rps {
+                            Some(rps) if max_rps > 0.0 => {
+                                (((1.0 + rps).ln() / (1.0 + max_rps).ln()) as f32).clamp(0.0, 1.0)
+                            }
+                            _ => 0.0,
+                        };
+                        let width = 1.5 + share.unwrap_or(0.0).max(traffic) * 3.0;
                         let dx = ((target[0] - from[0]) / 2.0).max(24.0);
                         let c1 = [from[0] + dx, from[1]];
                         let c2 = [target[0] - dx, target[1]];
@@ -1081,8 +1255,21 @@ impl RouteflowView {
                                         .text_color(health_color(first.health, &colors))
                                         .child(first.message.clone()),
                                 )
+                            })
+                            .when(!compact && node.issues.is_empty(), |this| {
+                                match &node.stats {
+                                    Some(stats) => this.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(u(10.5))
+                                            .text_color(colors.text_dim)
+                                            .child(stats_line(stats)),
+                                    ),
+                                    None => this,
+                                }
                             }),
                     )
+                    .children(node.stats.as_ref().map(|stats| status_bar(stats, &colors)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.focus.focus(window, cx);
@@ -1347,6 +1534,65 @@ impl RouteflowView {
                         .text_size(u(12.0))
                         .text_color(colors.red)
                         .child(problem.clone()),
+                );
+            }
+        }
+        if let Some(stats) = &node.stats {
+            panel = panel.child(heading("Traffic"));
+            let mut rows: Vec<(&str, String)> = vec![
+                ("Requests", format!("{} req/s", rate(stats.rps))),
+                ("Errors (5xx)", format!("{:.2}%", stats.error_rate * 100.0)),
+            ];
+            let classes = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+            let by_class: Vec<String> = stats
+                .classes
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v > 0.0)
+                .map(|(i, v)| format!("{} {}", classes[i], rate(*v)))
+                .collect();
+            if !by_class.is_empty() {
+                rows.push(("By status", by_class.join(" · ")));
+            }
+            for (name, value) in [("p50", stats.p50), ("p95", stats.p95), ("p99", stats.p99)] {
+                if let Some(v) = value {
+                    rows.push((name, seconds(v)));
+                }
+            }
+            if let Some(v) = stats.bytes_in {
+                rows.push(("In", bytes_rate(v)));
+            }
+            if let Some(v) = stats.bytes_out {
+                rows.push(("Out", bytes_rate(v)));
+            }
+            if stats.scope == Scope::Service {
+                rows.push((
+                    "Scope",
+                    "service-wide: the controller counts per Service, not per route".into(),
+                ));
+            }
+            for (key, value) in rows {
+                panel = panel.child(
+                    h_flex()
+                        .items_start()
+                        .gap(u(8.0))
+                        .mb(u(3.0))
+                        .text_size(u(12.0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(u(96.0))
+                                .text_color(colors.text_faint)
+                                .child(key),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(fonts::MONO)
+                                .text_color(colors.text)
+                                .child(value),
+                        ),
                 );
             }
         }

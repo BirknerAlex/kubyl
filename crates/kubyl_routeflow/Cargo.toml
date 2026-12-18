@@ -17,6 +17,7 @@ gpui.workspace = true
 kubyl_core.workspace = true
 kubyl_explorer.workspace = true
 kubyl_kube.workspace = true
+kubyl_metrics.workspace = true
 kubyl_resources.workspace = true
 kubyl_resources_core.workspace = true
 kubyl_routeflow_core.workspace = true
