@@ -178,15 +178,27 @@ pub(crate) enum Action {
 }
 
 /// What an approved change does, for tools that bring their own action.
-pub struct Job(Box<dyn FnOnce(kube::Client) -> BoxFuture<'static, Result<String, String>> + Send>);
+pub struct Job(
+    Box<dyn FnOnce(kube::Client) -> BoxFuture<'static, Result<String, String>> + Send>,
+    Option<Duration>,
+);
 
 impl Job {
+    /// The same, for work that legitimately takes longer than the usual step limit.
+    pub fn with_timeout<F, Fut>(limit: Duration, run: F) -> Self
+    where
+        F: FnOnce(kube::Client) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(Box::new(move |client| Box::pin(run(client))), Some(limit))
+    }
+
     pub fn new<F, Fut>(run: F) -> Self
     where
         F: FnOnce(kube::Client) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        Self(Box::new(move |client| Box::pin(run(client))))
+        Self(Box::new(move |client| Box::pin(run(client))), None)
     }
 }
 
@@ -261,12 +273,16 @@ async fn change(
     }
     recheck()?;
     let client = client(context)?;
-    tokio::time::timeout(STEP_TIMEOUT, execute(client, action))
+    let limit = match &action {
+        Action::Run(Job(_, Some(limit))) => *limit,
+        _ => STEP_TIMEOUT,
+    };
+    tokio::time::timeout(limit, execute(client, action))
         .await
         .map_err(|_| {
             format!(
                 "{title} took longer than {}s; check the cluster for its state.",
-                STEP_TIMEOUT.as_secs()
+                limit.as_secs()
             )
         })?
 }

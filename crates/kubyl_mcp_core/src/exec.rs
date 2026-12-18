@@ -421,6 +421,17 @@ async fn run_in_pod(
             )
         })??;
     let code = exit_code(&status);
+    if code.is_none() {
+        return Err(format!(
+            "The session ended without an exit status, so it isn't known whether the command finished. Output so far:\n{}{}",
+            mask_env_lines(stdout.trim_end()),
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("\n--- stderr ---\n{}", mask_env_lines(stderr.trim_end()))
+            }
+        ));
+    }
     let mut out = match code {
         Some(0) => "Exit code 0\n".to_string(),
         Some(code) => format!("Exit code {code}\n"),
@@ -577,8 +588,16 @@ async fn run_check_pod(
     let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
         loop {
             tokio::time::sleep(Duration::from_millis(700)).await;
-            let Ok(current) = pods.get(name).await else {
-                continue;
+            let current = match pods.get(name).await {
+                Ok(current) => current,
+                // A refusal won't pass by waiting: say it instead of timing out.
+                Err(kube::Error::Api(status)) if status.code == 401 || status.code == 403 => {
+                    return Err(format!(
+                        "The check Pod was created but its status can't be read: {}",
+                        status.message
+                    ));
+                }
+                Err(_) => continue,
             };
             if !uid.is_empty() && current.metadata.uid.as_deref() != Some(uid.as_str()) {
                 return Err("The check Pod was replaced by another Pod of the same name.".into());
@@ -597,7 +616,7 @@ async fn run_check_pod(
                     .and_then(|c| c.state.as_ref())
                     .and_then(|s| s.terminated.as_ref())
                     .map(|t| t.exit_code);
-                let logs = pods
+                let logs = match pods
                     .logs(
                         name,
                         &kube::api::LogParams {
@@ -606,7 +625,10 @@ async fn run_check_pod(
                         },
                     )
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(logs) => logs,
+                    Err(e) => format!("(the check's output couldn't be read: {})", kube_error(e)),
+                };
                 return Ok::<_, String>((phase, code, logs));
             }
             // A Pod that can't start won't finish: say why instead of waiting.

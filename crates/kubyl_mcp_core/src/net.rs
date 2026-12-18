@@ -610,12 +610,24 @@ pub(crate) struct Response {
 impl Response {
     fn render(&self, head: bool, view: &View) -> String {
         let mut out = format!("HTTP {} {}\n", self.status, self.reason);
+        // Headers stay well inside a page: a server can send them without a limit.
+        let header_budget = MAX_PAGE / 4;
+        let mut cut = 0;
         for (name, value) in &self.headers {
-            if HIDDEN_RESPONSE_HEADERS.contains(&name.as_str()) {
-                writeln!(out, "{name}: [hidden]").ok();
+            let line = if HIDDEN_RESPONSE_HEADERS.contains(&name.as_str()) {
+                format!("{name}: [hidden]\n")
             } else {
-                writeln!(out, "{name}: {value}").ok();
+                let value: String = value.chars().take(1024).collect();
+                format!("{name}: {value}\n")
+            };
+            if out.len() + line.len() > header_budget {
+                cut += 1;
+            } else {
+                out.push_str(&line);
             }
+        }
+        if cut > 0 {
+            writeln!(out, "[{cut} more header(s) not shown]").ok();
         }
         if head {
             return out;
@@ -713,6 +725,16 @@ impl Response {
     }
 }
 
+/// What follows a sample's name and labels: a value and an optional integer timestamp.
+fn is_sample_tail(tail: &str) -> bool {
+    let mut parts = tail.split_whitespace();
+    let value = parts
+        .next()
+        .is_some_and(|v| v.parse::<f64>().is_ok() || matches!(v, "NaN" | "+Inf" | "-Inf" | "Inf"));
+    let timestamp = parts.next().is_none_or(|t| t.parse::<i64>().is_ok());
+    value && timestamp && parts.next().is_none()
+}
+
 /// The key two sample lines share when they are the same series: everything up to the closing
 /// brace of the labels (`name{a="1"}`), or the name alone; any other line is its own key.
 fn series_key(line: &str) -> &str {
@@ -727,14 +749,12 @@ fn series_key(line: &str) -> &str {
     if rest.starts_with('{') {
         // The labels can hold `}` inside a quoted value; the sample's value follows the last one.
         return match trimmed.rfind('}') {
-            Some(close) if trimmed[close + 1..].split_whitespace().count() <= 2 => {
-                &trimmed[..=close]
-            }
+            Some(close) if is_sample_tail(&trimmed[close + 1..]) => &trimmed[..=close],
             _ => trimmed,
         };
     }
     // `name value [timestamp]`
-    if rest.starts_with(char::is_whitespace) && rest.split_whitespace().count() <= 2 {
+    if rest.starts_with(char::is_whitespace) && is_sample_tail(rest) {
         return &trimmed[..name_end];
     }
     trimmed

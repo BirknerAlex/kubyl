@@ -216,10 +216,7 @@ async fn gitops_status(context: &ToolContext, args: &Value) -> Result<String, St
                     s(&app, "/metadata/name"),
                     sync,
                     health,
-                    s(&app, "/status/sync/revision")
-                        .chars()
-                        .take(8)
-                        .collect::<String>(),
+                    synced_revision(&app).chars().take(8).collect::<String>(),
                     one_line(s(&app, "/status/operationState/message"))
                 ),
             ));
@@ -335,7 +332,7 @@ async fn argo_detail(_context: &ToolContext, app: &Value) -> String {
         out,
         "Sync: {} (revision {})   Health: {} {}",
         s(app, "/status/sync/status"),
-        s(app, "/status/sync/revision"),
+        synced_revision(app),
         s(app, "/status/health/status"),
         s(app, "/status/health/message")
     )
@@ -362,7 +359,7 @@ async fn argo_detail(_context: &ToolContext, app: &Value) -> String {
         )
         .ok();
     }
-    let automated = app.pointer("/spec/syncPolicy/automated").is_some();
+    let automated = auto_sync_on(app);
     writeln!(out, "Auto-sync: {}", if automated { "on" } else { "off" }).ok();
     if let Some(operation) = app.pointer("/status/operationState") {
         writeln!(
@@ -566,7 +563,7 @@ async fn check_reconcile(context: &ToolContext, args: &Value) -> Result<Checked,
         })
         .ok_or("The cluster doesn't serve the source's kind.")?;
     proposal.warnings.push(format!(
-        "Reconciles its source {} first and waits for it (up to 2 minutes).",
+        "Reconciles its source {} first and waits for it (up to 50 seconds).",
         source.label(namespace)
     ));
     let (object_target, source_target) = (
@@ -658,7 +655,7 @@ async fn check_sync(context: &ToolContext, args: &Value) -> Result<Checked, Stri
             "sync: {}\nhealth: {}\nrevision: {}\n",
             s(&app, "/status/sync/status"),
             s(&app, "/status/health/status"),
-            s(&app, "/status/sync/revision")
+            synced_revision(&app)
         )),
         new: masked_yaml(strip_urls(json!({"operation": operation["sync"]}))),
     });
@@ -683,7 +680,7 @@ async fn check_sync(context: &ToolContext, args: &Value) -> Result<Checked, Stri
             .warnings
             .push("Dry run: nothing is applied.".into());
     }
-    if app.pointer("/spec/syncPolicy/automated").is_some() {
+    if auto_sync_on(&app) {
         proposal
             .warnings
             .push("Auto-sync is on: Argo CD syncs this application by itself too.".into());
@@ -710,6 +707,25 @@ async fn check_sync(context: &ToolContext, args: &Value) -> Result<Checked, Stri
             .map_err(|e| e.to_string())
         })),
     ))))
+}
+
+/// Whether Argo CD syncs the application by itself (`automated` present and not disabled).
+fn auto_sync_on(app: &Value) -> bool {
+    app.pointer("/spec/syncPolicy/automated")
+        .is_some_and(|a| a.is_object() && a.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+}
+
+/// The synced revision(s): one per source for a multi-source Application.
+fn synced_revision(app: &Value) -> String {
+    let many: Vec<&str> = format::array_at(app, "/status/sync/revisions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if many.is_empty() {
+        s(app, "/status/sync/revision").to_string()
+    } else {
+        many.join(", ")
+    }
 }
 
 /// The application's source(s) as the sync would use them.

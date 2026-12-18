@@ -40,7 +40,7 @@ fn healthy_pod() -> Value {
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "ok-1", "namespace": "shop", "uid": "ok-uid"},
         "spec": {"containers": [{"name": "ok", "image": "ok:1"}]},
-        "status": {"phase": "Running", "containerStatuses": [{"name": "ok", "ready": true, "restartCount": 0,
+        "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [{"name": "ok", "ready": true, "restartCount": 0,
             "state": {"running": {"startedAt": "2026-12-18T06:00:00Z"}}}]},
     })
 }

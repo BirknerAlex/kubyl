@@ -30,7 +30,11 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 k() { kubectl --context "$CONTEXT" "$@"; }
 
 if [ "${1:-}" = "--env" ]; then
-  kubeconfig="${KUBECONFIG:-$HOME/.kube/config}"
+  # One file for the test even when KUBECONFIG lists several (it holds this context's
+  # credentials, in a development directory).
+  mkdir -p "$DIR"
+  kubeconfig="$DIR/kubeconfig"
+  (umask 077; kubectl config view --raw --flatten --minify --context "$CONTEXT" >"$kubeconfig")
   printf 'export HELM_REPOSITORY_CONFIG=%q HELM_REPOSITORY_CACHE=%q HELM_CONFIG_HOME=%q\n' "$HELM_REPOSITORY_CONFIG" "$HELM_REPOSITORY_CACHE" "$HELM_CONFIG_HOME"
   printf 'export KUBYL_TEST_KUBECONFIG=%q KUBYL_TEST_CONTEXT=%q KUBYL_TEST_CHART=local/demo\n' "$kubeconfig" "$CONTEXT"
   exit 0

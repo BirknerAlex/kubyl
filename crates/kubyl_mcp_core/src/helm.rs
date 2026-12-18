@@ -189,6 +189,17 @@ async fn rows(
     namespace: Option<&str>,
     name: Option<&str>,
 ) -> Result<Vec<Row>, String> {
+    rows_noted(context, namespace, name)
+        .await
+        .map(|(rows, _)| rows)
+}
+
+/// The releases, and a note when one kind of release storage couldn't be read.
+async fn rows_noted(
+    context: &ToolContext,
+    namespace: Option<&str>,
+    name: Option<&str>,
+) -> Result<(Vec<Row>, Option<String>), String> {
     let client = client(context)?;
     let mut selector = SELECTOR.to_string();
     if let Some(name) = name {
@@ -214,13 +225,20 @@ async fn rows(
         Some(ns) => Api::namespaced(client, ns),
         None => Api::all(client),
     };
-    if let Ok(list) = maps.list_metadata(&params).await {
-        objects.extend(
+    let mut maps_problem = None;
+    match maps.list_metadata(&params).await {
+        Ok(list) => objects.extend(
             meta_json(list.items)
                 .into_iter()
                 .map(|o| (Driver::ConfigMap, Arc::new(o))),
-        );
+        ),
+        Err(err) => maps_problem = Some(kube_error(err)),
     }
+    let partial = match (&problem, &maps_problem) {
+        (Some(p), None) => Some(format!("Secret-backed releases couldn't be read: {p}")),
+        (None, Some(p)) => Some(format!("ConfigMap-backed releases couldn't be read: {p}")),
+        _ => None,
+    };
     if objects.is_empty()
         && let Some(problem) = problem
     {
@@ -233,15 +251,27 @@ async fn rows(
             }
         ));
     }
-    Ok(release::group(&objects)
-        .into_iter()
-        .map(|(namespace, name, driver, revisions, _)| Row {
-            namespace,
-            name,
-            driver,
-            revisions,
-        })
-        .collect())
+    let partial = partial.map(|p| {
+        if namespace.is_none() {
+            format!(
+                "{p} (the list may be incomplete; pass `namespace` if the user may read only there)"
+            )
+        } else {
+            format!("{p} (the list may be incomplete)")
+        }
+    });
+    Ok((
+        release::group(&objects)
+            .into_iter()
+            .map(|(namespace, name, driver, revisions, _)| Row {
+                namespace,
+                name,
+                driver,
+                revisions,
+            })
+            .collect(),
+        partial,
+    ))
 }
 
 async fn row_for(context: &ToolContext, args: &Value) -> Result<Row, String> {
@@ -323,11 +353,12 @@ fn ago(timestamp: Option<jiff::Timestamp>, now: jiff::Timestamp) -> String {
 }
 
 async fn helm_list(context: &ToolContext, args: &Value) -> Result<String, String> {
-    let mut found = rows(context, str_arg(args, "namespace"), None).await?;
+    let (mut found, partial) = rows_noted(context, str_arg(args, "namespace"), None).await?;
     if found.is_empty() {
-        return Ok(
-            "No Helm releases found (or the user may not read Helm's release storage).".into(),
-        );
+        return Ok(format!(
+            "No Helm releases found (or the user may not read Helm's release storage).{}",
+            partial.map(|p| format!("\n{p}")).unwrap_or_default()
+        ));
     }
     let truncated = found.len() > MAX_RELEASES;
     found.truncate(MAX_RELEASES);
@@ -376,6 +407,9 @@ async fn helm_list(context: &ToolContext, args: &Value) -> Result<String, String
     }
     if truncated {
         writeln!(out, "[more than {MAX_RELEASES} releases: pass `namespace`]").ok();
+    }
+    if let Some(partial) = partial {
+        writeln!(out, "[{partial}]").ok();
     }
     Ok(out)
 }
@@ -556,6 +590,10 @@ fn parse_chart(text: &str) -> Result<ChartRef, String> {
         });
     }
     match text.split_once('/') {
+        // Helm prefers a local directory or file of that name over the repository chart.
+        Some(_) if std::path::Path::new(text).exists() => Err(format!(
+            "`{text}` is also a local path, which helm would use instead of the repository chart; run from elsewhere or name the chart another way."
+        )),
         Some((repo, name)) if !repo.is_empty() && !name.is_empty() && !name.contains('/') => {
             Ok(ChartRef::Repo {
                 repo: repo.to_string(),
@@ -566,6 +604,56 @@ fn parse_chart(text: &str) -> Result<ChartRef, String> {
             "`chart` is `repo/name` of a repository added to helm, or `oci://…`; `{text}` is neither."
         )),
     }
+}
+
+/// Helm's own timeout is five minutes; the step may take that plus hooks and the record.
+const HELM_STEP: std::time::Duration = std::time::Duration::from_secs(6 * 60);
+
+/// The release is still at the revision the user reviewed: someone else may have upgraded or
+/// rolled it back while the card was open.
+async fn release_unchanged(client: kube::Client, row: &Row) -> Result<(), String> {
+    async fn newest<K>(client: kube::Client, row: &Row) -> Result<u32, String>
+    where
+        K: kube::Resource<Scope = kube::core::NamespaceResourceScope, DynamicType = ()>
+            + Clone
+            + serde::de::DeserializeOwned
+            + std::fmt::Debug,
+    {
+        let api: Api<K> = Api::namespaced(client, &row.namespace);
+        let params = ListParams::default().labels(&format!("owner=helm,name={}", row.name));
+        let list = api.list_metadata(&params).await.map_err(kube_error)?;
+        Ok(list
+            .items
+            .iter()
+            .filter_map(|o| {
+                o.metadata
+                    .labels
+                    .as_ref()?
+                    .get("version")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0))
+    }
+    let now = match row.driver {
+        Driver::Secret => newest::<Secret>(client, row).await,
+        Driver::ConfigMap => newest::<ConfigMap>(client, row).await,
+    }
+    .map_err(|e| {
+        format!(
+            "Couldn't check release {} before changing it: {e}",
+            row.name
+        )
+    })?;
+    let reviewed = row.revisions.first().map_or(0, |r| r.revision);
+    if now != reviewed {
+        return Err(format!(
+            "Release {}/{} changed while the approval was open (revision {reviewed} reviewed, {now} now); nothing was changed. Ask again.",
+            row.namespace, row.name
+        ));
+    }
+    Ok(())
 }
 
 fn access(context: &ToolContext) -> Result<&HelmAccess, String> {
@@ -662,9 +750,11 @@ async fn check_rollback(context: &ToolContext, args: &Value) -> Result<Checked, 
         no_hooks: false,
     };
     let (name, revision) = (row.name.clone(), target.revision);
+    let reviewed = row.clone();
     Ok(Checked::Change(Box::new((
         proposal,
-        Action::Run(Job::new(move |_| async move {
+        Action::Run(Job::with_timeout(HELM_STEP, move |client| async move {
+            release_unchanged(client, &reviewed).await?;
             cli::run(
                 &helm.info,
                 helm.target.as_ref(),
@@ -685,18 +775,20 @@ async fn check_upgrade(context: &ToolContext, args: &Value) -> Result<Checked, S
     let chart = parse_chart(required(args, "chart")?)?;
     chart.validate()?;
     let version = str_arg(args, "version").map(String::from);
-    let values = args
-        .get("values")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let values = match args.get("values") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err("`values` is a YAML string.".into()),
+    };
     if !values.trim().is_empty() {
         kubyl_helm_core::values::parse(&values)
             .map_err(|e| format!("`values` isn't valid YAML: {e}"))?;
     }
-    let reuse = args
-        .get("reuse_values")
-        .is_none_or(|v| v.as_bool().unwrap_or(true));
+    let reuse = match args.get("reuse_values") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("`reuse_values` is true or false.".into()),
+    };
     let current = load(context, &row, &row.revisions[0]).await?;
     let mut spec = UpgradeSpec {
         name: row.name.clone(),
@@ -760,9 +852,11 @@ async fn check_upgrade(context: &ToolContext, args: &Value) -> Result<Checked, S
     // Apply the chart version the preview showed, even when the repository moves on meanwhile.
     spec.version = preview::rendered_version(&dry).or(spec.version);
     let name = row.name.clone();
+    let reviewed = row.clone();
     Ok(Checked::Change(Box::new((
         proposal,
-        Action::Run(Job::new(move |_| async move {
+        Action::Run(Job::with_timeout(HELM_STEP, move |client| async move {
+            release_unchanged(client, &reviewed).await?;
             let invocation = cmd::upgrade(&spec, &values, Mode::Apply, helm.info.version);
             cli::run(&helm.info, helm.target.as_ref(), invocation, None, None)
                 .await

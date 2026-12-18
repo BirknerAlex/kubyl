@@ -215,6 +215,18 @@ async fn owners(context: &ToolContext, object: &Value) -> Vec<Value> {
         };
         let namespace = format::namespace(&current);
         match fetch(context, &kind, namespace, s(owner, "/name")).await {
+            // A same-named replacement is not the owner this object points at.
+            Ok(Some(found))
+                if !s(owner, "/uid").is_empty()
+                    && !s(&found, "/metadata/uid").is_empty()
+                    && s(owner, "/uid") != s(&found, "/metadata/uid") =>
+            {
+                chain.push(json!({
+                    "kind": s(owner, "/kind"),
+                    "metadata": {"name": s(owner, "/name"), "namespace": namespace},
+                }));
+                break;
+            }
             Ok(Some(found)) => {
                 chain.push(found.clone());
                 current = found;
@@ -256,16 +268,14 @@ pub(crate) fn event_lines(events: &mut [Value], limit: usize, now: Timestamp) ->
 }
 
 pub(crate) async fn events_of(context: &ToolContext, object: &Value) -> Vec<Value> {
-    let (Some(namespace), Some(uid)) = (
-        format::namespace(object),
-        object["metadata"]["uid"].as_str(),
-    ) else {
+    let Some(uid) = object["metadata"]["uid"].as_str() else {
         return events_by_name(context, object).await;
     };
+    // A cluster-scoped object (a Node) has its Events in any namespace.
     list(
         context,
         "events",
-        Some(namespace),
+        format::namespace(object),
         ListParams::default().fields(&format!("involvedObject.uid={uid}")),
     )
     .await
@@ -381,7 +391,7 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
             "/status/ephemeralContainerStatuses",
         ),
     ];
-    let mut crashed: Vec<String> = Vec::new();
+    let mut crashed: BTreeMap<String, bool> = BTreeMap::new();
     for (title, spec_path, status_path) in groups {
         for spec in items(&pod, spec_path) {
             let cname = s(spec, "/name");
@@ -411,7 +421,7 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                     )),
                     "CrashLoopBackOff" => {
                         findings.push(format!("{cname} keeps crashing and is being backed off."));
-                        crashed.push(cname.to_string());
+                        crashed.entry(cname.to_string()).or_insert(true);
                     }
                     "CreateContainerConfigError" | "CreateContainerError" => findings.push(format!(
                         "{cname} can't be created: {} (often a missing ConfigMap, Secret or key).",
@@ -429,7 +439,8 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                 )
                 .ok();
                 if terminated["exitCode"].as_i64().unwrap_or(0) != 0 {
-                    crashed.push(cname.to_string());
+                    // The run that failed is the current one: its logs are not "previous".
+                    crashed.insert(cname.to_string(), false);
                 }
             }
             if let Some(last) = state.pointer("/lastState/terminated") {
@@ -442,7 +453,9 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                     s(last, "/message")
                 )
                 .ok();
-                crashed.push(cname.to_string());
+                if code != 0 || reason == "OOMKilled" {
+                    crashed.entry(cname.to_string()).or_insert(true);
+                }
                 if reason == "OOMKilled" {
                     let limit = s(spec, "/resources/limits/memory");
                     findings.push(format!(
@@ -480,8 +493,8 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                 && !state["ready"].as_bool().unwrap_or(true)
                 && state.pointer("/state/running").is_some()
             {
-                findings.push(if spec.get("readinessProbe").is_some() {
-                    format!("{cname} is running but not ready: its readiness probe is failing (see the events).")
+                findings.push(if spec.get("readinessProbe").is_some() || spec.get("startupProbe").is_some() {
+                    format!("{cname} is running but not ready: a readiness or startup probe hasn't passed yet (the events say which).")
                 } else {
                     format!("{cname} is running but not ready.")
                 });
@@ -526,44 +539,69 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
         }
     }
 
-    // The previous logs of what crashed.
-    crashed.sort();
-    crashed.dedup();
-    for container in crashed.iter().take(2) {
+    // The logs of the run that failed (the previous one, or the current one if it ended).
+    if crashed.len() > 2 {
+        let names: Vec<&str> = crashed.keys().skip(2).map(String::as_str).collect();
+        notes.push(format!(
+            "More containers failed than the logs shown: {}.",
+            names.join(", ")
+        ));
+    }
+    for (container, previous) in crashed.iter().take(2) {
         let api: Api<k8s_openapi::api::core::v1::Pod> =
             Api::namespaced(client(context)?, namespace);
         let params = LogParams {
             container: Some(container.clone()),
-            previous: true,
+            previous: *previous,
             tail_lines: Some(30),
             limit_bytes: Some(16 * 1024),
             ..LogParams::default()
         };
+        let kind = if *previous { "Previous logs" } else { "Logs" };
         match api.logs(name, &params).await {
             Ok(text) if !text.trim().is_empty() => {
                 writeln!(
                     out,
-                    "\nPrevious logs of {container} (last 30 lines):\n{}",
+                    "\n{kind} of {container} (last 30 lines):\n{}",
                     scrub(text.trim_end())
                 )
                 .ok();
             }
-            _ => {
+            first => {
+                let why = match first {
+                    Ok(_) => "empty".to_string(),
+                    Err(e) => format!("couldn't be read: {}", kube_error(e)),
+                };
+                if !*previous {
+                    writeln!(out, "\n{kind} of {container}: {why}.").ok();
+                    continue;
+                }
                 let params = LogParams {
                     container: Some(container.clone()),
                     tail_lines: Some(30),
                     limit_bytes: Some(16 * 1024),
                     ..LogParams::default()
                 };
-                if let Ok(text) = api.logs(name, &params).await
-                    && !text.trim().is_empty()
-                {
-                    writeln!(
-                        out,
-                        "\nLogs of {container} (last 30 lines; no previous run):\n{}",
-                        scrub(text.trim_end())
-                    )
-                    .ok();
+                match api.logs(name, &params).await {
+                    Ok(text) if !text.trim().is_empty() => {
+                        writeln!(
+                            out,
+                            "\nPrevious logs of {container}: {why}. Current logs instead (last 30 lines):\n{}",
+                            scrub(text.trim_end())
+                        )
+                        .ok();
+                    }
+                    Ok(_) => {
+                        writeln!(out, "\nLogs of {container}: previous {why}; current empty.").ok();
+                    }
+                    Err(e) => {
+                        writeln!(
+                            out,
+                            "\nLogs of {container}: previous {why}; current couldn't be read: {}.",
+                            kube_error(e)
+                        )
+                        .ok();
+                    }
                 }
             }
         }
@@ -574,7 +612,7 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
         writeln!(out, "\nNote: {note}").ok();
     }
     if findings.is_empty() {
-        if pod_status.reason == "Running" && !pod_status.is_degraded() {
+        if pod_status.reason == "Running" && !pod_status.is_degraded() && pod_ready(&pod) {
             writeln!(
                 out,
                 "\nFindings: nothing wrong found; the Pod is running and ready."
@@ -597,6 +635,36 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
 }
 
 // ----- related_resources -----
+
+/// A workload's whole label selector (`matchLabels` and `matchExpressions`) as a query string.
+fn full_selector(object: &Value) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(map) = object
+        .pointer("/spec/selector/matchLabels")
+        .and_then(Value::as_object)
+    {
+        parts.extend(
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}"))),
+        );
+    }
+    for e in items(object, "/spec/selector/matchExpressions") {
+        let key = s(e, "/key");
+        let values = items(e, "/values")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        match s(e, "/operator") {
+            "In" => parts.push(format!("{key} in ({values})")),
+            "NotIn" => parts.push(format!("{key} notin ({values})")),
+            "Exists" => parts.push(key.to_string()),
+            "DoesNotExist" => parts.push(format!("!{key}")),
+            _ => {}
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
 
 fn selector_of(object: &Value, pointer: &str) -> Option<String> {
     let map = object.pointer(pointer)?.as_object()?;
@@ -645,6 +713,23 @@ async fn pods_of(context: &ToolContext, namespace: &str, selector: &str) -> Vec<
     .await
 }
 
+/// The kind with its API group (`Widget.example.org`), so a lookup by name can't land on
+/// another group's kind of the same name.
+fn qualified(info: &kubyl_kube_core::discovery::ApiResourceInfo) -> String {
+    if info.gvk.group.is_empty() {
+        info.gvk.kind.clone()
+    } else {
+        format!("{}.{}", info.gvk.kind, info.gvk.group)
+    }
+}
+
+/// `Ready=True` on the Pod (readiness gates included), not just ready containers.
+fn pod_ready(pod: &Value) -> bool {
+    items(pod, "/status/conditions")
+        .iter()
+        .any(|c| s(c, "/type") == "Ready" && s(c, "/status") == "True")
+}
+
 async fn related_resources(context: &ToolContext, args: &Value) -> Result<String, String> {
     let info = crate::tools::resolve(context, required(args, "kind")?)?.clone();
     let name = required(args, "name")?;
@@ -653,7 +738,7 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
     } else {
         None
     };
-    let object = fetch(context, &info.gvk.kind, namespace, name)
+    let object = fetch(context, &qualified(&info), namespace, name)
         .await?
         .ok_or_else(|| format!("{} {name} doesn't exist.", info.gvk.kind))?;
     crate::tools::refuse_helm_release(&info, &object)?;
@@ -683,6 +768,13 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
             let labels = object["metadata"]["labels"].clone();
             let services = list(context, "services", Some(ns), ListParams::default()).await;
             let mut matching = Vec::new();
+            let all_ingresses = list(
+                context,
+                "ingresses.networking.k8s.io",
+                Some(ns),
+                ListParams::default(),
+            )
+            .await;
             for service in &services {
                 if selects(&service["spec"]["selector"], &labels) {
                     matching.push(format!(
@@ -690,13 +782,17 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
                         format::name(service),
                         s(service, "/spec/type")
                     ));
-                    let ingresses = ingresses_for(context, ns, format::name(service)).await;
+                    let ingresses = ingresses_for(&all_ingresses, format::name(service));
                     matching.extend(ingresses);
                 }
             }
             writeln!(out, "Services selecting it: {}", list_or_none(&matching)).ok();
             if !matching.is_empty() && !status::pod_status(&object).reason.eq("Running") {
-                writeln!(out, "  (the Pod isn't Running, so it isn't an endpoint)").ok();
+                writeln!(
+                    out,
+                    "  (the Pod isn't Running, so it normally gets no traffic; only a Service that publishes not-ready addresses sends it any)"
+                )
+                .ok();
             }
             // Volumes.
             for volume in items(&object, "/spec/volumes") {
@@ -756,7 +852,7 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
                     if pods.is_empty() {
                         writeln!(
                             out,
-                            "  The selector matches no Pod: the Service has no endpoints."
+                            "  The selector matches no Pod, so the Service has nothing to send traffic to."
                         )
                         .ok();
                     }
@@ -794,7 +890,14 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
             } else {
                 writeln!(out, "Endpoints: {ready} ready of {total}").ok();
             }
-            let ingresses = ingresses_for(context, ns, name).await;
+            let all_ingresses = list(
+                context,
+                "ingresses.networking.k8s.io",
+                Some(ns),
+                ListParams::default(),
+            )
+            .await;
+            let ingresses = ingresses_for(&all_ingresses, name);
             writeln!(out, "Exposed by: {}", list_or_none(&ingresses)).ok();
         }
         "Ingress" => {
@@ -830,10 +933,7 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
                             Some(selector) => pods_of(context, ns, &selector).await,
                             None => Vec::new(),
                         };
-                        let ready = pods
-                            .iter()
-                            .filter(|p| !status::pod_status(p).is_degraded())
-                            .count();
+                        let ready = pods.iter().filter(|p| pod_ready(p)).count();
                         writeln!(
                             out,
                             "Backend service {backend}: {ready} of {} pod(s) ready",
@@ -876,7 +976,7 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
             writeln!(out, "Used by: {}", list_or_none(&users)).ok();
         }
         "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
-            let selector = selector_of(&object, "/spec/selector/matchLabels")
+            let selector = full_selector(&object)
                 .or_else(|| selector_of(&object, "/spec/template/metadata/labels"));
             if kind == "Deployment" {
                 let sets = list(context, "replicasets", Some(ns), ListParams::default()).await;
@@ -950,27 +1050,20 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
     Ok(out)
 }
 
-async fn ingresses_for(context: &ToolContext, namespace: &str, service: &str) -> Vec<String> {
+fn ingresses_for(ingresses: &[Value], service: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for ingress in list(
-        context,
-        "ingresses.networking.k8s.io",
-        Some(namespace),
-        ListParams::default(),
-    )
-    .await
-    {
+    for ingress in ingresses {
         let backends =
             |v: &Value| v.pointer("/backend/service/name").and_then(Value::as_str) == Some(service);
         let default = ingress
             .pointer("/spec/defaultBackend/service/name")
             .and_then(Value::as_str)
             == Some(service);
-        let rule = items(&ingress, "/spec/rules")
+        let rule = items(ingress, "/spec/rules")
             .iter()
             .any(|r| items(r, "/http/paths").iter().any(backends));
         if default || rule {
-            found.push(format!("ingress {}", format::name(&ingress)));
+            found.push(format!("ingress {}", format::name(ingress)));
         }
     }
     found
@@ -992,7 +1085,7 @@ async fn workload(context: &ToolContext, args: &Value) -> Result<(Value, String)
     let kind = workload_kind(&info.gvk.kind)?.to_string();
     let name = required(args, "name")?;
     let namespace = namespace_of(context, args)?;
-    let object = fetch(context, &info.gvk.kind, Some(namespace), name)
+    let object = fetch(context, &qualified(&info), Some(namespace), name)
         .await?
         .ok_or_else(|| format!("{kind} {namespace}/{name} doesn't exist."))?;
     Ok((object, kind))
@@ -1047,9 +1140,15 @@ async fn rollout_status(context: &ToolContext, args: &Value) -> Result<String, S
             } else if s(&object, "/spec/updateStrategy/type") == "OnDelete" {
                 "OnDelete strategy: Pods update only when deleted".to_string()
             } else if partition > 0 {
-                format!(
-                    "paused by partition {partition}: only Pods from ordinal {partition} up are updated"
-                )
+                if updated >= (desired - partition).max(0) && ready >= desired {
+                    format!(
+                        "complete for partition {partition}: Pods below ordinal {partition} intentionally stay on the old revision"
+                    )
+                } else {
+                    format!(
+                        "in progress, limited by partition {partition}: only Pods from ordinal {partition} up are updated"
+                    )
+                }
             } else if updated < desired || ready < desired {
                 "in progress".to_string()
             } else {
@@ -1088,7 +1187,7 @@ async fn rollout_status(context: &ToolContext, args: &Value) -> Result<String, S
     }
     // What is wrong with the Pods of the new revision.
     if verdict != "complete"
-        && let Some(selector) = selector_of(&object, "/spec/selector/matchLabels")
+        && let Some(selector) = full_selector(&object)
     {
         let pods = pods_of(context, &namespace, &selector).await;
         let mut problems = Vec::new();
@@ -1284,15 +1383,36 @@ async fn node_status(context: &ToolContext, args: &Value) -> Result<String, Stri
         .iter()
         .filter(|p| !matches!(s(p, "/status/phase"), "Succeeded" | "Failed"))
         .collect();
+    // What the scheduler reserves for a Pod: the larger of the app containers plus sidecars
+    // and the biggest init container, plus the Pod's overhead.
     let request = |resource: &str| -> f64 {
+        let of = |c: &Value| {
+            c.pointer(&format!("/resources/requests/{resource}"))
+                .and_then(Value::as_str)
+                .and_then(format::parse_quantity)
+                .unwrap_or(0.0)
+        };
         running
             .iter()
-            .flat_map(|pod| items(pod, "/spec/containers"))
-            .filter_map(|c| {
-                c.pointer(&format!("/resources/requests/{resource}"))
+            .map(|pod| {
+                let sidecars: f64 = items(pod, "/spec/initContainers")
+                    .iter()
+                    .filter(|c| s(c, "/restartPolicy") == "Always")
+                    .map(of)
+                    .sum();
+                let apps: f64 = items(pod, "/spec/containers").iter().map(of).sum();
+                let biggest_init = items(pod, "/spec/initContainers")
+                    .iter()
+                    .filter(|c| s(c, "/restartPolicy") != "Always")
+                    .map(of)
+                    .fold(0.0, f64::max);
+                let overhead = pod
+                    .pointer(&format!("/spec/overhead/{resource}"))
                     .and_then(Value::as_str)
+                    .and_then(format::parse_quantity)
+                    .unwrap_or(0.0);
+                (apps + sidecars).max(biggest_init) + overhead
             })
-            .filter_map(format::parse_quantity)
             .sum()
     };
     let (cpu_requested, memory_requested) = (request("cpu"), request("memory"));

@@ -317,7 +317,7 @@ async fn reading_tools_find_what_is_wrong() {
             && history.contains("nginx:1.27-alpine"),
         "{history}"
     );
-    let node = ok(call(&live, "node_status", json!({"name": "kubyl-dev-worker"})).await);
+    let node = ok(call(&live, "node_status", json!({"name": worker(1)})).await);
     assert!(
         node.contains("Ready") && node.contains("requested by Pods"),
         "{node}"
@@ -337,9 +337,15 @@ async fn reading_tools_find_what_is_wrong() {
         "{diff}"
     );
 
-    // GitOps without Flux or Argo CD.
+    // GitOps: answers whether or not Flux and Argo CD are installed (the other test needs them).
     let gitops = ok(call(&live, "gitops_status", json!({})).await);
-    assert!(gitops.contains("No Flux or Argo CD objects"), "{gitops}");
+    assert!(
+        gitops.contains("No Flux or Argo CD objects")
+            || gitops.contains("Kustomization")
+            || gitops.contains("Application")
+            || gitops.contains("HelmRelease"),
+        "{gitops}"
+    );
 }
 
 #[tokio::test]
@@ -433,6 +439,8 @@ async fn changing_tools_act_only_through_approval() {
         json!({"name": pod_of(&live, "web-").await}),
     )
     .await);
+    // The budget needs the replacement to be ready before the next Pod goes.
+    settle(&live.client).await;
     ok(call(
         &live,
         "evict_pod",
@@ -447,10 +455,10 @@ async fn changing_tools_act_only_through_approval() {
     );
 
     // Cordon, drain (the budget is honoured), uncordon.
-    ok(call(&live, "cordon_node", json!({"name": "kubyl-dev-worker2"})).await);
-    let drain = call(&live, "drain_node", json!({"name": "kubyl-dev-worker2"})).await;
+    ok(call(&live, "cordon_node", json!({"name": worker(2)})).await);
+    let drain = call(&live, "drain_node", json!({"name": worker(2)})).await;
     println!("drain finished: error={}", drain.1);
-    ok(call(&live, "uncordon_node", json!({"name": "kubyl-dev-worker2"})).await);
+    ok(call(&live, "uncordon_node", json!({"name": worker(2)})).await);
 
     // Helm rollback.
     let rolled = ok(call(&live, "helm_rollback", json!({"name": "demo"})).await);
@@ -467,6 +475,16 @@ async fn changing_tools_act_only_through_approval() {
         )
         .await);
         println!("{upgraded}");
+    }
+}
+
+/// A worker node of the dev cluster (`script/dev-cluster.sh` creates two: `-worker`, `-worker2`).
+fn worker(n: usize) -> String {
+    let cluster = std::env::var("KUBYL_DEV_CLUSTER").unwrap_or_else(|_| "kubyl-dev".into());
+    if n <= 1 {
+        format!("{cluster}-worker")
+    } else {
+        format!("{cluster}-worker{n}")
     }
 }
 

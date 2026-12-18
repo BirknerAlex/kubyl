@@ -122,8 +122,9 @@ impl Rig {
 
 fn fake_helm(dir: &Path, dry_run_release: &Value) -> PathBuf {
     std::fs::write(dir.join("dry.json"), dry_run_release.to_string()).unwrap();
+    // The directory is quoted in the script, so a path with a space works.
     let script = format!(
-        "#!/bin/sh\necho \"$@\" >> {dir}/calls.log\ncat > {dir}/stdin.log\ncase \"$*\" in\n  *--dry-run*) cat {dir}/dry.json ;;\n  *) echo '{{\"version\": 4}}' ;;\nesac\n",
+        "#!/bin/sh\nd='{dir}'\necho \"$@\" >> \"$d/calls.log\"\ncat > \"$d/stdin.log\"\ncase \"$*\" in\n  *--dry-run*) cat \"$d/dry.json\" ;;\n  *) echo '{{\"version\": 4}}' ;;\nesac\n",
         dir = dir.display()
     );
     let path = dir.join("helm");

@@ -156,6 +156,33 @@ impl Drop for ReachGuard {
     }
 }
 
+/// The wait for a forward to open. If the caller is dropped after the manager already
+/// opened the forward but before this resumed, the forward is stopped here instead of left
+/// listening for ever.
+struct PendingOpen {
+    answer: oneshot::Receiver<Result<Opened, String>>,
+    commands: mpsc::UnboundedSender<ReachCommand>,
+}
+
+impl PendingOpen {
+    async fn wait(mut self) -> Result<Opened, String> {
+        (&mut self.answer)
+            .await
+            .map_err(|_| "the port-forward stopped".to_string())?
+    }
+}
+
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        self.answer.close();
+        if let Ok(Some(Ok(opened))) = self.answer.try_recv() {
+            self.commands
+                .unbounded_send(ReachCommand::Stop(opened.id))
+                .ok();
+        }
+    }
+}
+
 /// Opens forwards to Services. Implemented by [`ChannelReach`]; a feature that needs one takes
 /// an `Arc<dyn Reach>`.
 pub trait Reach: Send + Sync + 'static {
@@ -246,9 +273,12 @@ impl Reach for ChannelReach {
                     reply,
                 })
                 .map_err(|_| "port-forwards aren't available".to_string())?;
-            let opened = answer
-                .await
-                .map_err(|_| "the port-forward stopped".to_string())??;
+            let opened = PendingOpen {
+                answer,
+                commands: commands.clone(),
+            }
+            .wait()
+            .await?;
             Ok(Reached {
                 local_port: opened.local_port,
                 stopped: opened.stopped,
@@ -271,9 +301,12 @@ impl Reach for ChannelReach {
                     reply,
                 })
                 .map_err(|_| "port-forwards aren't available".to_string())?;
-            let opened = answer
-                .await
-                .map_err(|_| "the port-forward stopped".to_string())??;
+            let opened = PendingOpen {
+                answer,
+                commands: commands.clone(),
+            }
+            .wait()
+            .await?;
             Ok(Reached {
                 local_port: opened.local_port,
                 stopped: opened.stopped,

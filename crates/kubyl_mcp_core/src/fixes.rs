@@ -198,10 +198,14 @@ async fn revisions(
         .await?
         {
             if owned_by(&revision, uid) {
-                found.push((
-                    revision["revision"].as_i64().unwrap_or(0),
-                    revision["data"]["spec"]["template"].clone(),
-                ));
+                found.push((revision["revision"].as_i64().unwrap_or(0), {
+                    // A strategic-merge directive Kubernetes stores in the template.
+                    let mut template = revision["data"]["spec"]["template"].clone();
+                    if let Some(map) = template.as_object_mut() {
+                        map.remove("$patch");
+                    }
+                    template
+                }));
             }
         }
     }
@@ -238,7 +242,15 @@ async fn check_rollback(context: &ToolContext, args: &Value) -> Result<Checked, 
     }
     .ok_or_else(|| format!("{what} has no revision history to roll back to."))?;
     let wanted = match int_arg(args, "revision") {
-        Some(revision) => revision,
+        Some(revision) if revision > 0 => revision,
+        Some(revision) => {
+            return Err(format!(
+                "`revision` must be a positive revision number, not {revision}."
+            ));
+        }
+        None if args.get("revision").is_some_and(|v| !v.is_null()) => {
+            return Err("`revision` must be a positive whole number.".into());
+        }
         None => history
             .iter()
             .map(|(r, _)| *r)
@@ -564,7 +576,11 @@ async fn evict_pod_now(
     // the agent wait for ever.
     match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
         Ok(result) => eviction_outcome(name, result),
-        Err(_) => Err(blocked_message(name, "it kept being refused")),
+        // A client timeout doesn't say whether the API server accepted it.
+        Err(_) => Err(format!(
+            "The eviction of {name} got no answer within {}s: it may or may not have been accepted (a PodDisruptionBudget may be holding it back). Check the Pod with get_resource before asking again.",
+            EVICTION_WAIT.as_secs()
+        )),
     }
 }
 
@@ -795,15 +811,21 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
                 },
             ))
             .await;
-            let (mut done, mut failed) = (0, Vec::new());
+            let (mut done, mut gone, mut failed) = (0, 0, Vec::new());
             for (pod, outcome) in results {
                 match outcome {
+                    Ok(message) if message.contains("already gone") => gone += 1,
                     Ok(_) => done += 1,
                     Err(message) => failed.push(format!("{pod}: {message}")),
                 }
             }
             let summary = format!(
-                "Node {node} is cordoned. Eviction accepted for {done} Pod(s); they terminate and are recreated elsewhere (node_status shows what is left)."
+                "Node {node} is cordoned. Eviction accepted for {done} Pod(s){}; they terminate and are recreated elsewhere (node_status shows what is left).",
+                if gone > 0 {
+                    format!(", {gone} more were already gone")
+                } else {
+                    String::new()
+                }
             );
             if failed.is_empty() {
                 Ok(summary)
