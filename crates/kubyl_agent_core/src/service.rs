@@ -251,8 +251,17 @@ impl Thread {
     }
 
     /// Nothing was asked yet (a thread prepared while the user composes the first message).
+    /// What the agent says by itself at start (Claude's "Remote Control connected" banner, a
+    /// notice) doesn't count: the panel would drop the thread for it and prepare another, which
+    /// says it again, for ever.
     pub fn is_unused(&self) -> bool {
-        self.transcript.entries.is_empty() && self.pending.is_empty() && self.queued.is_empty()
+        self.pending.is_empty()
+            && self.queued.is_empty()
+            && !self
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::User { .. } | Entry::Tool(_)))
     }
 }
 
@@ -2059,6 +2068,38 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn what_the_agent_says_by_itself_does_not_use_up_a_prepared_thread() {
+        let (mut h, id) = harness(vec![]);
+        assert!(h.core.thread(id).unwrap().is_unused());
+        // Claude's "Remote Control connected" banner arrives unprompted at start; so may a notice.
+        h.core
+            .thread_mut(id)
+            .unwrap()
+            .transcript
+            .entries
+            .push(Entry::Agent {
+                text: "Remote Control connected".into(),
+                message_id: None,
+            });
+        h.core.notice(id, "Heads up", false, &mut h.host);
+        assert!(
+            h.core.thread(id).unwrap().is_unused(),
+            "the panel drops a used draft and prepares another, which says it again"
+        );
+        // The user's first message does.
+        h.core
+            .thread_mut(id)
+            .unwrap()
+            .transcript
+            .entries
+            .push(Entry::User {
+                text: "hi".into(),
+                chips: Vec::new(),
+            });
+        assert!(!h.core.thread(id).unwrap().is_unused());
     }
 
     #[test]
