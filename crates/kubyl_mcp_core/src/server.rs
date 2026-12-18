@@ -618,7 +618,10 @@ mod tests {
         let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let body: Value =
             serde_json::from_str(&raw_post(&server, Some(&token), false, list).await.1).unwrap();
-        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(
+            body["result"]["tools"].as_array().unwrap().len(),
+            crate::tools::definitions().len()
+        );
 
         let no_id = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"cluster_info"}}"#;
         let body: Value =
@@ -665,7 +668,10 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["id"], 1);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(
+            lines[1]["result"]["tools"].as_array().unwrap().len(),
+            crate::tools::definitions().len()
+        );
 
         // A stopped server still answers requests with an error.
         let url = server.url();

@@ -42,6 +42,23 @@ pub async fn serve_cluster(
     .await
 }
 
+/// The tools an agent reaches for in nearly every conversation, flagged `anthropic/alwaysLoad`
+/// so Claude Code keeps their schemas in the prompt. Past a size it defers the tools of an MCP
+/// server behind a search, and a model that calls a deferred tool blind guesses its arguments and
+/// fails once. The rest of the (many) tools stay deferrable: the agent finds them when it needs
+/// them. What is here is what starts and drives most investigations: look at the cluster, read
+/// objects, events and logs, and ask why a Pod isn't running.
+pub const ALWAYS_LOADED: &[&str] = &[
+    "list_clusters",
+    "cluster_info",
+    "list_resources",
+    "get_resource",
+    "describe",
+    "events",
+    "logs",
+    "diagnose_pod",
+];
+
 pub struct ToolsHandler {
     scope: Scope,
     writes: Option<Writes>,
@@ -63,7 +80,9 @@ impl ToolsHandler {
         if !*writes.enabled.borrow() {
             return ToolOutput::error(writes.off_message.clone());
         }
-        if context.caps.read_only {
+        // A setting belongs to Kubyl, not to the cluster the call happens to be about.
+        let about_cluster = !crate::appsettings::CHANGE_NAMES.contains(&name);
+        if about_cluster && context.caps.read_only {
             return ToolOutput::error(format!(
                 "{} is read-only in Kubyl, so no change can be made to it from here.",
                 context.cluster_name
@@ -71,7 +90,15 @@ impl ToolsHandler {
         }
         let cluster = context.cluster.clone();
         let name_of = context.cluster_name.clone();
-        let recheck = move || self.still_allowed(&cluster, &name_of, writes);
+        let recheck = move || {
+            if about_cluster {
+                self.still_allowed(&cluster, &name_of, writes)
+            } else if *writes.enabled.borrow() {
+                Ok(())
+            } else {
+                Err(writes.off_message.clone())
+            }
+        };
         changes::run_with(context, &writes.approver, name, args, &recheck).await
     }
 
@@ -125,8 +152,9 @@ so don't try to work around the masking. ",
         if self.writes.is_some() {
             text.push_str(
                 "The read tools can't change anything. The change tools (apply_manifest, patch_resource, delete_resource, \
-scale_resource, restart_resource) work only while the user allows changes, and each change is shown to them \
-for approval in Kubyl before it happens; if they reject it, don't retry it unchanged.",
+scale_resource, restart_resource, rollback_resource, drain_node, delete_pod, exec_in_pod, helm_rollback, sync…, and \
+http_request with any method but GET, HEAD or OPTIONS) work only while the user allows changes, and each change is shown \
+to them for approval in Kubyl before it happens; if they reject it, don't retry it unchanged.",
             );
         } else {
             text.push_str(
@@ -159,6 +187,14 @@ for approval in Kubyl before it happens; if they reject it, don't retry it uncha
                 }),
             );
         }
+        for def in &mut defs {
+            if def["name"]
+                .as_str()
+                .is_some_and(|name| ALWAYS_LOADED.contains(&name))
+            {
+                def["_meta"] = json!({ "anthropic/alwaysLoad": true });
+            }
+        }
         defs
     }
 
@@ -177,7 +213,7 @@ for approval in Kubyl before it happens; if they reject it, don't retry it uncha
                     }
                 }
             };
-            if changes::is_change_tool(name) {
+            if changes::needs_approval(name, &arguments) {
                 self.change(&context, name, &arguments).await
             } else {
                 tools::call(&context, name, &arguments).await
@@ -345,10 +381,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_core_tools_ask_to_stay_in_the_prompt() {
+        let (_tx, context) = watch::channel(cluster("kind-dev", true, true));
+        let handler = ToolsHandler::new(Scope::Cluster(context), None);
+        let flagged: Vec<String> = handler
+            .tools()
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true)
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                "cluster_info",
+                "list_resources",
+                "get_resource",
+                "describe",
+                "events",
+                "logs",
+                "diagnose_pod"
+            ]
+        );
+        // Every name on the list is a tool Kubyl has (a typo would silently flag nothing).
+        let all = ToolsHandler::new(Scope::Clusters(watch::channel(Arc::new(vec![])).1), None);
+        let names: Vec<String> = all
+            .tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        for name in ALWAYS_LOADED {
+            assert!(names.contains(&name.to_string()), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_thread_server_offers_changes_only_with_a_gate_and_refuses_them_while_off() {
         let (_tx, context) = watch::channel(cluster("kind-dev", true, true));
         let read_only = ToolsHandler::new(Scope::Cluster(context.clone()), None);
-        assert_eq!(read_only.tools().len(), 11);
+        assert_eq!(read_only.tools().len(), tools::definitions().len());
         assert!(read_only.instructions().contains("can't change"));
 
         let (enabled_tx, enabled) = watch::channel(false);
@@ -365,7 +435,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(
+            names.len(),
+            tools::definitions().len() + changes::definitions().len()
+        );
         assert!(names.contains(&"scale_resource".to_string()));
         assert!(handler.instructions().contains("approval"));
 

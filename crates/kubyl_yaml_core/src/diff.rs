@@ -139,6 +139,16 @@ fn normalized(text: &str) -> String {
 
 /// Diffs `old` (live) against `new` (buffer) with `context` lines around changes.
 pub fn diff(old: &str, new: &str, context: usize) -> LineDiff {
+    diff_with(old, new, context, true)
+}
+
+/// Like [`diff`] but every line counts, also paths a server would own (`status`, `metadata.uid`):
+/// for text that isn't a Kubernetes object, such as Helm values.
+pub fn diff_all(old: &str, new: &str, context: usize) -> LineDiff {
+    diff_with(old, new, context, false)
+}
+
+fn diff_with(old: &str, new: &str, context: usize, skip_server_managed: bool) -> LineDiff {
     let old_norm = normalized(old);
     let new_norm = normalized(new);
     let diff = TextDiff::from_lines(&old_norm, &new_norm);
@@ -153,7 +163,7 @@ pub fn diff(old: &str, new: &str, context: usize) -> LineDiff {
             || paths
                 .get(ix)
                 .and_then(Option::as_ref)
-                .is_some_and(is_server_managed)
+                .is_some_and(|p| skip_server_managed && is_server_managed(p))
     };
     // Changes that only touch server-managed, blank or comment lines become equal.
     let ops: Vec<DiffOp> = diff
@@ -449,5 +459,15 @@ spec:
         );
         let theirs = LIVE.replace("360h", "100h");
         assert_eq!(merge(LIVE, &ours, &theirs), Merge::Conflict);
+    }
+
+    #[test]
+    fn diff_all_keeps_a_status_key_that_is_just_a_value() {
+        let (old, new) = ("status: a\n", "status: b\n");
+        assert!(
+            diff(old, new, 0).is_empty(),
+            "server-managed paths are skipped"
+        );
+        assert!(!diff_all(old, new, 0).is_empty());
     }
 }

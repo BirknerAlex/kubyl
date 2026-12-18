@@ -118,6 +118,10 @@ rustls-native-certs = "0.8.4"
 # TLS checks of the kubeconfig editor (the versions and features kube already uses).
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.15.1"
+# A self-signed certificate for tests of TLS clients.
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+# A fake exec server in tests (the version kube uses).
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 
 # Assets

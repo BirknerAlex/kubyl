@@ -70,6 +70,50 @@ impl Settings {
         Ok(())
     }
 
+    /// Like [`Settings::set_value`], but the returned task finishes once settings.json is
+    /// written. If the write fails the value goes back to what it was, so the setting never
+    /// looks changed while the file says otherwise.
+    pub fn set_value_saved(
+        cx: &mut App,
+        path: &[String],
+        value: Option<serde_json::Value>,
+    ) -> Result<gpui::Task<Result<(), String>>, String> {
+        let previous = path
+            .iter()
+            .try_fold(cx.global::<Self>().store.raw(), |node, key| node.get(key))
+            .cloned();
+        let write =
+            cx.update_global::<Self, _>(|settings, _| settings.store.set_value(path, value))?;
+        let (file, contents) = match write {
+            Write::File { path, contents } => (path, contents),
+            Write::Unreadable(path) => {
+                return Err(format!(
+                    "Not saved: {} has errors. Fix or delete it first.",
+                    path.display()
+                ));
+            }
+        };
+        let ticket = WriteTicket::new();
+        let saved = cx.background_executor().spawn(async move {
+            ticket
+                .write(&file, &contents)
+                .map_err(|err| format!("Couldn't save {}: {err}", file.display()))
+        });
+        let path = path.to_vec();
+        Ok(cx.spawn(async move |cx| {
+            let result = saved.await;
+            if let Err(message) = &result {
+                cx.update(|cx| {
+                    cx.update_global::<Self, _>(|settings, _| {
+                        settings.store.set_value(&path, previous).ok();
+                    });
+                    report(cx, message.clone());
+                });
+            }
+            result
+        }))
+    }
+
     /// Path of `settings.json`.
     pub fn path(cx: &App) -> &Path {
         cx.global::<Self>().store.path()

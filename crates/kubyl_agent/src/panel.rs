@@ -883,7 +883,12 @@ impl AgentPanel {
                     weak,
                     &colors,
                 ),
-                kind => pending_card(thread.id, pending.id, kind, &colors),
+                kind => {
+                    // The cluster may have become production since the proposal was made.
+                    let production = ConnectionManager::try_global(cx)
+                        .is_some_and(|m| m.read(cx).caps(&thread.cluster).production);
+                    pending_card(thread.id, pending.id, kind, production, &colors)
+                }
             });
         }
         div()
@@ -1523,7 +1528,13 @@ fn terminal_block(thread: ThreadId, terminal: &str, key: (usize, usize), cx: &Ap
         .into_any_element()
 }
 
-fn pending_card(thread: ThreadId, pending: u64, kind: &PendingKind, colors: &Colors) -> AnyElement {
+fn pending_card(
+    thread: ThreadId,
+    pending: u64,
+    kind: &PendingKind,
+    cluster_is_production: bool,
+    colors: &Colors,
+) -> AnyElement {
     let answer = move |answer: Answer| {
         move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
             if let Some(service) = AgentService::global(cx) {
@@ -1673,48 +1684,28 @@ fn pending_card(thread: ThreadId, pending: u64, kind: &PendingKind, colors: &Col
         // Forms render through `form_request`, which keeps their inputs.
         PendingKind::Form { .. } => card.into_any_element(),
         PendingKind::Change { proposal } => {
+            // Production clusters get the same question: turning changes on was the user's
+            // decision, and typing a name doesn't fit a conversation. The red button and the
+            // PROD badge in the card say which cluster it is.
+            let mut proposal = proposal.clone();
+            proposal.production |= cluster_is_production;
             let production = proposal.production;
-            let too_large = kubyl_mcp::view::is_truncated(proposal);
-            let for_dialog = proposal.clone();
+            let too_large = kubyl_mcp::view::is_truncated(&proposal);
             card.child(header(IconName::Diff, proposal.title.clone()))
-                .child(kubyl_mcp::view::proposal_body(proposal, colors))
+                .child(kubyl_mcp::view::proposal_body(&proposal, colors))
                 .child(
                     h_flex()
                         .gap(u(6.0))
                         .child({
                             let button = Button::new(("agent-apply-change", pending as usize))
-                                .label(if production {
-                                    "Apply to production…"
-                                } else {
-                                    "Apply"
-                                })
+                                .label("Apply")
                                 .disabled(too_large)
-                                .on_click(move |event, window, cx| {
-                                    // Read the flag now: the cluster may have been marked PROD
-                                    // while the change waited.
-                                    if production || kubyl_mcp::view::is_production(&for_dialog, cx) {
-                                        // A production cluster needs its name typed.
-                                        let for_dialog = for_dialog.clone();
-                                        kubyl_mcp::view::ask(
-                                            for_dialog,
-                                            "The agent",
-                                            move |decision, _, cx| {
-                                                let answer = match decision {
-                                                    kubyl_mcp_core::approval::Decision::Approved => Answer::Allow,
-                                                    kubyl_mcp_core::approval::Decision::Rejected => Answer::Deny,
-                                                };
-                                                if let Some(service) = AgentService::global(cx) {
-                                                    service.update(cx, |s, cx| s.answer(thread, pending, answer, cx));
-                                                }
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        answer(Answer::Allow)(event, window, cx);
-                                    }
-                                });
-                            if production { button.danger() } else { button.primary() }
+                                .on_click(answer(Answer::Allow));
+                            if production {
+                                button.danger()
+                            } else {
+                                button.primary()
+                            }
                         })
                         .child(
                             Button::new(("agent-reject-change", pending as usize))
@@ -3284,7 +3275,7 @@ fn confirm_changes(
                                 .p(u(16.0))
                                 .text_size(u(12.5))
                                 .text_color(colors.text_muted)
-                                .child(line(format!("The agent can create, change, scale, restart and delete objects on {cluster} through your account.")))
+                                .child(line(format!("The agent can create, change, scale, restart, roll back, drain and delete things on {cluster} through your account, run commands in its Pods, send requests other than GET to its workloads, and change a few of Kubyl's settings.")))
                                 .child(line("Every change is shown to you as a diff first and happens only after you click Apply.".into()))
                                 .child(line("Enabling this can cause issues: an agent can misread logs, be steered by text it finds in the cluster, or propose a change that causes an outage or loses data. Changes may not be reversible. Read each diff before you apply it.".into()))
                                 .child(line("It applies to this conversation only and turns off when you close it. Secrets can't be written through the agent.".into()))
@@ -3294,7 +3285,7 @@ fn confirm_changes(
                                             .gap(u(6.0))
                                             .text_color(colors.red)
                                             .child(kubyl_ui::ProdBadge)
-                                            .child("This is a production cluster. Applying will also ask you to type its name."),
+                                            .child("This is a production cluster."),
                                     )
                                 }),
                         )

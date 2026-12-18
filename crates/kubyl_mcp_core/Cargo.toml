@@ -26,19 +26,29 @@ jiff.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 kubyl_base.workspace = true
+kubyl_argocd_core.workspace = true
+kubyl_flux_core.workspace = true
+kubyl_helm_core.workspace = true
 kubyl_kube_core.workspace = true
 kubyl_metrics_core.workspace = true
+kubyl_portforward_core.workspace = true
 kubyl_resources_core.workspace = true
 kubyl_settings_core.workspace = true
 kubyl_yaml_core.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 schemars.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-std", "sync", "time", "net", "rt"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true

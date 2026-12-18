@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
+
 use kube::api::{Api, DeleteParams, DynamicObject, Patch, PatchParams, Preconditions};
 use kube::discovery::ApiResource;
 use kubyl_kube_core::discovery::ApiResourceInfo;
@@ -41,10 +43,30 @@ const MAX_DOCS: usize = 20;
 
 pub fn is_change_tool(name: &str) -> bool {
     CHANGE_TOOLS.contains(&name)
+        || crate::fixes::NAMES.contains(&name)
+        || crate::helm::CHANGE_NAMES.contains(&name)
+        || crate::gitops::CHANGE_NAMES.contains(&name)
+        || crate::exec::NAMES.contains(&name)
+        || crate::appsettings::CHANGE_NAMES.contains(&name)
+}
+
+/// Whether this call is a change: a change tool, or an `http_request` that isn't a read.
+pub fn needs_approval(name: &str, args: &Value) -> bool {
+    is_change_tool(name) || (name == "http_request" && crate::net::needs_approval(args))
 }
 
 /// The change tools for `tools/list`.
 pub fn definitions() -> Vec<Value> {
+    let mut defs = base_definitions();
+    defs.extend(crate::fixes::definitions());
+    defs.extend(crate::helm::change_definitions());
+    defs.extend(crate::gitops::change_definitions());
+    defs.extend(crate::exec::definitions());
+    defs.extend(crate::appsettings::change_definitions());
+    defs
+}
+
+fn base_definitions() -> Vec<Value> {
     let tool = |name: &str,
                 description: &str,
                 properties: Value,
@@ -63,7 +85,7 @@ pub fn definitions() -> Vec<Value> {
         })
     };
     let kind = json!({"type": "string", "description": "Kind, plural or short name: `deploy`, `Deployment`, `certificates.cert-manager.io`."});
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
     let name = json!({"type": "string", "description": "Object name."});
     vec![
         tool(
@@ -116,7 +138,7 @@ pub fn definitions() -> Vec<Value> {
 
 /// What a checked change will do once approved.
 #[derive(Debug)]
-enum Action {
+pub(crate) enum Action {
     /// Each document, and whether the object existed when the user reviewed it. One that did
     /// not is created (and fails if someone created it meanwhile) instead of merged into.
     Apply(Vec<(Prepared, bool)>),
@@ -151,9 +173,75 @@ enum Action {
         /// The version the user reviewed (a conflict if the object moved on).
         resource_version: Option<String>,
     },
+    /// Anything else (a request, a node operation…): runs once approved.
+    Run(Job),
 }
 
-enum Checked {
+type JobRun =
+    Box<dyn FnOnce(Option<kube::Client>) -> BoxFuture<'static, Result<String, String>> + Send>;
+
+/// What an approved change does, for tools that bring their own action.
+pub struct Job(
+    JobRun,
+    Option<Duration>,
+    /// Needs no cluster connection (an application setting).
+    bool,
+);
+
+impl Job {
+    /// The same, for work that legitimately takes longer than the usual step limit.
+    pub fn with_timeout<F, Fut>(limit: Duration, run: F) -> Self
+    where
+        F: FnOnce(kube::Client) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(
+            Box::new(move |client| Box::pin(with_client(client, run))),
+            Some(limit),
+            false,
+        )
+    }
+
+    /// An action that doesn't touch the cluster, so it runs even without a connection.
+    pub fn local<F, Fut>(run: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(Box::new(move |_| Box::pin(run())), None, true)
+    }
+
+    pub fn new<F, Fut>(run: F) -> Self
+    where
+        F: FnOnce(kube::Client) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(
+            Box::new(move |client| Box::pin(with_client(client, run))),
+            None,
+            false,
+        )
+    }
+}
+
+async fn with_client<F, Fut>(client: Option<kube::Client>, run: F) -> Result<String, String>
+where
+    F: FnOnce(kube::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    match client {
+        Some(client) => run(client).await,
+        None => Err("The cluster isn't connected in Kubyl.".into()),
+    }
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job")
+    }
+}
+
+pub(crate) enum Checked {
     /// Nothing would change.
     Nothing(String),
     Change(Box<(Proposal, Action)>),
@@ -217,13 +305,22 @@ async fn change(
         }
     }
     recheck()?;
-    let client = client(context)?;
-    tokio::time::timeout(STEP_TIMEOUT, execute(client, action))
+    let local = matches!(&action, Action::Run(Job(_, _, true)));
+    let client = if local {
+        client(context).ok()
+    } else {
+        Some(client(context)?)
+    };
+    let limit = match &action {
+        Action::Run(Job(_, Some(limit), _)) => *limit,
+        _ => STEP_TIMEOUT,
+    };
+    tokio::time::timeout(limit, execute(client, action))
         .await
         .map_err(|_| {
             format!(
                 "{title} took longer than {}s; check the cluster for its state.",
-                STEP_TIMEOUT.as_secs()
+                limit.as_secs()
             )
         })?
 }
@@ -235,11 +332,26 @@ async fn check(context: &ToolContext, name: &str, args: &Value) -> Result<Checke
         "delete_resource" => check_delete(context, args).await,
         "scale_resource" => check_scale(context, args).await,
         "restart_resource" => check_restart(context, args).await,
-        other => Err(format!("Kubyl has no change tool named `{other}`.")),
+        "http_request" => check_request(context, args).await,
+        other => {
+            if let Some(result) = crate::fixes::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::helm::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::gitops::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::exec::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::appsettings::check(context, other, args).await {
+                result
+            } else {
+                Err(format!("Kubyl has no change tool named `{other}`."))
+            }
+        }
     }
 }
 
-fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
+pub(crate) fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
     let cluster = context
         .cluster
         .clone()
@@ -255,7 +367,7 @@ fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
 }
 
 /// `deployment shop/web`.
-fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String {
+pub(crate) fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String {
     let kind = info.gvk.kind.to_lowercase();
     match namespace {
         Some(ns) => format!("{kind} {ns}/{name}"),
@@ -263,7 +375,7 @@ fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String 
     }
 }
 
-fn target<'a>(
+pub(crate) fn target<'a>(
     context: &'a ToolContext,
     args: &'a Value,
 ) -> Result<(&'a ApiResourceInfo, Option<&'a str>, &'a str), String> {
@@ -281,7 +393,7 @@ fn target<'a>(
     Ok((info, namespace, name))
 }
 
-fn refuse_secret(info: &ApiResourceInfo, what: &str) -> Result<(), String> {
+pub(crate) fn refuse_secret(info: &ApiResourceInfo, what: &str) -> Result<(), String> {
     if info.gvk.group.is_empty() && info.gvk.kind == "Secret" {
         return Err(format!(
             "Kubyl doesn't {what} Secrets for agents: values would have to pass through the agent. Ask the user to do it in Kubyl or with kubectl."
@@ -303,7 +415,7 @@ fn comparable(mut object: Value, info_kind: (&str, &str)) -> Value {
 }
 
 /// A comparable object as masked YAML.
-fn masked_yaml(mut object: Value) -> String {
+pub(crate) fn masked_yaml(mut object: Value) -> String {
     redact::mask_object(&mut object);
     format::to_yaml(&object)
 }
@@ -338,6 +450,17 @@ fn kind_warnings(kind: &str, action: &str, out: &mut Vec<String>) {
         _ => return,
     };
     out.push(warning.to_string());
+}
+
+// ----- http_request (every method but the read ones) -----
+
+async fn check_request(context: &ToolContext, args: &Value) -> Result<Checked, String> {
+    let prepared = crate::net::prepare(context, args).await?;
+    let proposal = prepared.proposal(proposal(context, String::new())?);
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Run(Job::new(move |_| prepared.send())),
+    ))))
 }
 
 // ----- apply_manifest -----
@@ -751,8 +874,14 @@ async fn check_restart(context: &ToolContext, args: &Value) -> Result<Checked, S
 
 // ----- acting -----
 
-async fn execute(client: kube::Client, action: Action) -> Result<String, String> {
+async fn execute(client: Option<kube::Client>, action: Action) -> Result<String, String> {
+    let action = match action {
+        Action::Run(job) => return (job.0)(client).await,
+        other => other,
+    };
+    let client = client.ok_or("The cluster isn't connected in Kubyl.")?;
     match action {
+        Action::Run(_) => unreachable!("a job returned above"),
         Action::Apply(docs) => {
             let mut lines = Vec::new();
             let mut failed = false;
@@ -932,6 +1061,22 @@ fn changed_since_review(name: &str, err: kube::Error) -> String {
     }
 }
 
+/// `len` base-36 characters that differ between calls, for names of objects a
+/// change creates (two proposals built in the same second get different names).
+pub(crate) fn name_suffix(len: usize) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = jiff::Timestamp::now().as_nanosecond().unsigned_abs() as u64;
+    let mut n = nanos.wrapping_mul(2_654_435_761).wrapping_add(count);
+    let mut out = String::new();
+    for _ in 0..len {
+        out.insert(0, char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,7 +1086,16 @@ mod tests {
     fn every_change_tool_has_a_definition_and_is_not_read_only() {
         let defs = definitions();
         let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
-        assert_eq!(names, CHANGE_TOOLS);
+        let expected: Vec<&str> = CHANGE_TOOLS
+            .iter()
+            .chain(crate::fixes::NAMES)
+            .chain(crate::helm::CHANGE_NAMES)
+            .chain(crate::gitops::CHANGE_NAMES)
+            .chain(crate::exec::NAMES)
+            .chain(crate::appsettings::CHANGE_NAMES)
+            .copied()
+            .collect();
+        assert_eq!(names, expected);
         for def in &defs {
             assert_eq!(def["annotations"]["readOnlyHint"], false);
         }

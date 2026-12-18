@@ -19,6 +19,7 @@ use kubyl_base::{CellValue, ClusterCaps, ClusterId, ResourceRef};
 use kubyl_kube_core::access::{self, AccessQuery};
 use kubyl_kube_core::discovery::{ApiResourceInfo, Discovery};
 use kubyl_metrics_core::prometheus::PromClient;
+use kubyl_portforward_core::reach::Reach;
 use kubyl_resources_core::{columns, describe, format, redact, store};
 use serde_json::{Value, json};
 
@@ -63,6 +64,16 @@ pub struct ToolContext {
     pub active: bool,
     /// `connected`, `connecting`, `not connected`, … for `list_clusters`.
     pub status: String,
+    /// Opens temporary port-forwards for `http_request`. `None`: the host has none.
+    pub reach: Option<Arc<dyn Reach>>,
+    /// How the user's `helm` reaches the cluster, for the Helm change tools. `None`: no usable
+    /// `helm`.
+    pub helm: Option<Arc<crate::helm::HelmAccess>>,
+    /// The image of the short-lived Pods of `dns_check` and `connectivity_check` (the terminal's
+    /// `debug_image` setting). Empty: busybox.
+    pub debug_image: String,
+    /// Kubyl's settings, for `get_settings` and `set_setting`. `None`: not available here.
+    pub settings: Option<Arc<dyn crate::appsettings::SettingsAccess>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -115,7 +126,7 @@ pub fn definitions() -> Vec<Value> {
     let kind = json!({"type": "string", "description": "Kind, plural or short name, optionally with the group: `pods`, `deploy`, `Deployment`, `certificates.cert-manager.io`."});
     let namespace = json!({"type": "string", "description": "Namespace. Omit for cluster-scoped kinds or (lists) all namespaces."});
     let name = json!({"type": "string", "description": "Object name."});
-    vec![
+    let mut defs = vec![
         tool(
             "cluster_info",
             "The cluster this conversation is about: name, Kubernetes version, flags (production, read-only), what it serves (OpenShift, metrics, Prometheus, alerts) and what the user has open in Kubyl. Call this first.",
@@ -215,18 +226,30 @@ pub fn definitions() -> Vec<Value> {
             json!({ "filter": {"type": "string", "description": "Only kinds whose name or group contains this."} }),
             &[],
         ),
-    ]
+    ];
+    defs.extend(crate::net::definitions());
+    defs.extend(crate::inspect::definitions());
+    defs.extend(crate::helm::read_definitions());
+    defs.extend(crate::gitops::read_definitions());
+    defs.extend(crate::appsettings::read_definitions());
+    defs
 }
 
 /// Runs tool `name` with `args`. Never panics on bad input; errors come back as text.
 pub async fn call(context: &ToolContext, name: &str, args: &Value) -> ToolOutput {
-    let result = tokio::time::timeout(TIMEOUT, dispatch(context, name, args)).await;
+    // An HTTP request has the time to open its forward and then to wait for the answer.
+    let limit = if name == "http_request" {
+        TIMEOUT * 3
+    } else {
+        TIMEOUT
+    };
+    let result = tokio::time::timeout(limit, dispatch(context, name, args)).await;
     let output = match result {
         Ok(Ok(text)) => ToolOutput::ok(text),
         Ok(Err(message)) => ToolOutput::error(message),
         Err(_) => ToolOutput::error(format!(
             "{name} took longer than {}s; narrow it down.",
-            TIMEOUT.as_secs()
+            limit.as_secs()
         )),
     };
     finish(context, name == "logs", output)
@@ -258,7 +281,21 @@ async fn dispatch(context: &ToolContext, name: &str, args: &Value) -> Result<Str
         "alerts" => alerts(context, args),
         "can_i" => can_i(context, args).await,
         "api_resources" => api_resources(context, args),
-        other => Err(format!("Kubyl has no tool named `{other}`.")),
+        "list_ports" => crate::net::list_ports(context, args).await,
+        "http_request" => crate::net::http_request(context, args).await,
+        other => {
+            if let Some(result) = crate::inspect::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::helm::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::gitops::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::appsettings::call(context, other, args).await {
+                result
+            } else {
+                Err(format!("Kubyl has no tool named `{other}`."))
+            }
+        }
     }
 }
 
@@ -1018,7 +1055,8 @@ mod tests {
             .iter()
             .map(|d| d["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), definitions().len());
+        assert!(names.contains(&"http_request".to_string()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let context = ToolContext {
             cluster_name: "kind-dev".into(),

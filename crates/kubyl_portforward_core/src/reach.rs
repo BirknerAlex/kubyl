@@ -14,7 +14,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
-use kubyl_base::ClusterId;
+use kubyl_base::{ClusterId, ResourceRef};
+
+use crate::resolve::{ForwardKind, RemotePort};
 
 /// The port of a Service to reach.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,30 @@ pub struct ReachRequest {
     pub timeout: Duration,
     /// Give up earlier when the forward is reconnecting (its target doesn't resolve) for this
     /// long, reporting why. `None`: wait for `timeout`.
+    pub reconnect_grace: Option<Duration>,
+}
+
+/// Any target a forward can reach: a Pod, a Service or a workload (resolved to one of its Pods
+/// for every connection), on a port number. For features that talk to more than one Service,
+/// such as an agent's HTTP requests; the forward is as temporary as a [`ReachRequest`]'s.
+#[derive(Clone)]
+pub struct ReachTarget {
+    pub client: kube::Client,
+    pub cluster: ClusterId,
+    pub namespace: String,
+    /// What was asked for (`pod/web-1`, `svc/api`, `deploy/web`), for labels.
+    pub target: ResourceRef,
+    pub kind: ForwardKind,
+    /// A number, never a name: [`RemotePort::Container`] for Pods and workloads,
+    /// [`RemotePort::Service`] for Services.
+    pub port: RemotePort,
+    /// The session title of the forward, e.g. `Agent · pod/web-1 :8080`.
+    pub title: String,
+    /// The target speaks TLS (for the URL the forward shows).
+    pub https: bool,
+    /// Give up when the forward doesn't listen within this time.
+    pub timeout: Duration,
+    /// See [`ReachRequest::reconnect_grace`].
     pub reconnect_grace: Option<Duration>,
 }
 
@@ -130,16 +156,53 @@ impl Drop for ReachGuard {
     }
 }
 
+/// The wait for a forward to open. If the caller is dropped after the manager already
+/// opened the forward but before this resumed, the forward is stopped here instead of left
+/// listening for ever.
+struct PendingOpen {
+    answer: oneshot::Receiver<Result<Opened, String>>,
+    commands: mpsc::UnboundedSender<ReachCommand>,
+}
+
+impl PendingOpen {
+    async fn wait(mut self) -> Result<Opened, String> {
+        (&mut self.answer)
+            .await
+            .map_err(|_| "the port-forward stopped".to_string())?
+    }
+}
+
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        self.answer.close();
+        if let Ok(Some(Ok(opened))) = self.answer.try_recv() {
+            self.commands
+                .unbounded_send(ReachCommand::Stop(opened.id))
+                .ok();
+        }
+    }
+}
+
 /// Opens forwards to Services. Implemented by [`ChannelReach`]; a feature that needs one takes
 /// an `Arc<dyn Reach>`.
 pub trait Reach: Send + Sync + 'static {
     fn reach(&self, request: ReachRequest) -> BoxFuture<'static, Result<Reached, String>>;
+
+    /// Opens a forward to a Pod, Service or workload. Hosts that can't refuse it.
+    fn reach_target(&self, request: ReachTarget) -> BoxFuture<'static, Result<Reached, String>> {
+        drop(request);
+        Box::pin(async { Err("port-forwards to this target aren't available".to_string()) })
+    }
 }
 
 /// What a [`ChannelReach`] sends to the host that owns the forwards.
 pub enum ReachCommand {
     Open {
         request: Box<ReachRequest>,
+        reply: oneshot::Sender<Result<Opened, String>>,
+    },
+    OpenTarget {
+        request: Box<ReachTarget>,
         reply: oneshot::Sender<Result<Opened, String>>,
     },
     Stop(u64),
@@ -210,9 +273,40 @@ impl Reach for ChannelReach {
                     reply,
                 })
                 .map_err(|_| "port-forwards aren't available".to_string())?;
-            let opened = answer
-                .await
-                .map_err(|_| "the port-forward stopped".to_string())??;
+            let opened = PendingOpen {
+                answer,
+                commands: commands.clone(),
+            }
+            .wait()
+            .await?;
+            Ok(Reached {
+                local_port: opened.local_port,
+                stopped: opened.stopped,
+                _guard: ReachGuard {
+                    id: opened.id,
+                    commands,
+                },
+            })
+        }
+        .boxed()
+    }
+
+    fn reach_target(&self, request: ReachTarget) -> BoxFuture<'static, Result<Reached, String>> {
+        let commands = self.commands.clone();
+        async move {
+            let (reply, answer) = oneshot::channel();
+            commands
+                .unbounded_send(ReachCommand::OpenTarget {
+                    request: Box::new(request),
+                    reply,
+                })
+                .map_err(|_| "port-forwards aren't available".to_string())?;
+            let opened = PendingOpen {
+                answer,
+                commands: commands.clone(),
+            }
+            .wait()
+            .await?;
             Ok(Reached {
                 local_port: opened.local_port,
                 stopped: opened.stopped,
