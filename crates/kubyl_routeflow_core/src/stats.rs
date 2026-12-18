@@ -49,6 +49,29 @@ pub enum Scope {
 }
 
 impl RouteStats {
+    /// Another controller's numbers for the same node. Two controllers in front of one Service
+    /// add up (what reaches the Service); quantiles of different controllers don't, so they go.
+    /// A route is one controller's, so a second claim on it is ignored.
+    fn add_service_wide(&mut self, other: &RouteStats) {
+        if self.scope != Scope::Service || other.scope != Scope::Service {
+            return;
+        }
+        self.rps += other.rps;
+        for (a, b) in self.classes.iter_mut().zip(other.classes) {
+            *a += b;
+        }
+        self.error_rate = if self.rps > 0.0 {
+            (self.classes[4] / self.rps).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.p50 = None;
+        self.p95 = None;
+        self.p99 = None;
+        self.bytes_in = self.bytes_in.zip(other.bytes_in).map(|(a, b)| a + b);
+        self.bytes_out = self.bytes_out.zip(other.bytes_out).map(|(a, b)| a + b);
+    }
+
     /// The share of requests with a status class (`0` 1xx … `4` 5xx), 0 to 1.
     pub fn share(&self, class: usize) -> f64 {
         if self.rps > 0.0 {
@@ -141,8 +164,12 @@ pub async fn collect(client: &PromClient, graph: &Graph, window: StatsWindow) ->
         }
         out.adapters.push(adapter.name());
         for (id, stats) in adapter.map(graph, &results) {
-            // Two adapters naming one node (two controllers on one Service): keep the first.
-            out.stats.entry(id).or_insert(stats);
+            match out.stats.get_mut(&id) {
+                Some(existing) => existing.add_service_wide(&stats),
+                None => {
+                    out.stats.insert(id, stats);
+                }
+            }
         }
     }
     out
@@ -171,6 +198,18 @@ pub(crate) fn label<'a>(sample: &'a Sample, name: &str) -> &'a str {
         .get(name)
         .map(String::as_str)
         .unwrap_or_default()
+}
+
+/// A label of the controller's own series. When Prometheus scrapes through a ServiceMonitor, a
+/// label the target also carries (`namespace`, `service`) is renamed `exported_<name>` and the
+/// scrape target's value takes its place; the controller's own value is the exported one.
+pub(crate) fn own<'a>(sample: &'a Sample, name: &str) -> &'a str {
+    sample
+        .labels
+        .get(&format!("exported_{name}"))
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| label(sample, name))
 }
 
 /// A status class from a code (`"503"` → 4) or a class (`"5"`, `"5xx"`).
@@ -209,6 +248,45 @@ impl Accumulator {
 /// Quantiles by node from `histogram_quantile` results: `(node, value)` per quantile query.
 pub(crate) fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(rps: f64, errors: f64) -> RouteStats {
+        let mut classes = [0.0; 5];
+        classes[1] = rps - errors;
+        classes[4] = errors;
+        RouteStats {
+            rps,
+            classes,
+            error_rate: errors / rps,
+            p95: Some(0.1),
+            scope: Scope::Service,
+            ..RouteStats::default()
+        }
+    }
+
+    #[test]
+    fn two_controllers_in_front_of_one_service_add_up() {
+        let mut a = service(8.0, 0.0);
+        a.add_service_wide(&service(2.0, 2.0));
+        assert_eq!(a.rps, 10.0);
+        assert!((a.error_rate - 0.2).abs() < 1e-9);
+        assert_eq!(a.p95, None);
+    }
+
+    #[test]
+    fn a_route_belongs_to_one_controller() {
+        let mut route = RouteStats {
+            rps: 5.0,
+            scope: Scope::Route,
+            ..RouteStats::default()
+        };
+        route.add_service_wide(&service(9.0, 0.0));
+        assert_eq!(route.rps, 5.0);
+    }
 }
 
 #[cfg(test)]

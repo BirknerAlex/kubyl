@@ -1710,3 +1710,58 @@ impl Render for RouteflowView {
             .child(body)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_short_and_say_when_they_are_service_wide() {
+        let stats = RouteStats {
+            rps: 12.34,
+            error_rate: 0.021,
+            scope: Scope::Service,
+            ..RouteStats::default()
+        };
+        assert_eq!(stats_line(&stats), "12.3 req/s · 2.1% 5xx · service-wide");
+        let quiet = RouteStats {
+            rps: 0.5,
+            ..RouteStats::default()
+        };
+        assert_eq!(stats_line(&quiet), "0.50 req/s");
+        assert_eq!(rate(250.4), "250");
+        assert_eq!(bytes_rate(2048.0), "2.0 KiB/s");
+        assert_eq!(seconds(0.25), "250 ms");
+        assert_eq!(seconds(1.5), "1.50 s");
+    }
+
+    #[test]
+    fn long_text_is_cut_with_an_ellipsis() {
+        assert_eq!(short("abcdef", 10), "abcdef");
+        assert_eq!(short("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn every_kind_has_an_icon_and_every_health_a_word() {
+        for kind in [
+            Kind::Entry,
+            Kind::Ingress,
+            Kind::Gateway,
+            Kind::Listener,
+            Kind::Route,
+            Kind::Service,
+            Kind::Backend,
+            Kind::Workload,
+            Kind::ReplicaSet,
+            Kind::Pods,
+            Kind::Secret,
+            Kind::Certificate,
+            Kind::Issuer,
+            Kind::Challenge,
+        ] {
+            let _ = icon_of(kind);
+        }
+        assert_eq!(health_word(Health::Unreadable), "Can't read");
+        assert_eq!(health_tone(Health::Broken), Tone::Bad);
+    }
+}

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use kubyl_metrics_core::prometheus::Sample;
 
 use super::{
-    Accumulator, Query, Results, RouteStats, Scope, StatsAdapter, class_of, finite, label,
+    Accumulator, Query, Results, RouteStats, Scope, StatsAdapter, class_of, finite, label, own,
 };
 use crate::model::{Graph, NodeId};
 
@@ -34,24 +34,30 @@ impl StatsAdapter for IngressNginx {
     fn queries(&self, w: &str) -> Vec<Query> {
         let quantile = |q: &str| {
             format!(
-                "histogram_quantile({q}, sum by (namespace, ingress, le) (rate({DURATION}[{w}])))"
+                "histogram_quantile({q}, sum by (exported_namespace, namespace, ingress, le) (rate({DURATION}[{w}])))"
             )
         };
         vec![
             Query::new(
                 "requests",
-                format!("sum by (namespace, ingress, service, status) (rate({REQUESTS}[{w}]))"),
+                format!(
+                    "sum by (exported_namespace, namespace, ingress, exported_service, service, status) (rate({REQUESTS}[{w}]))"
+                ),
             ),
             Query::new("p50", quantile("0.5")),
             Query::new("p95", quantile("0.95")),
             Query::new("p99", quantile("0.99")),
             Query::new(
                 "bytes_in",
-                format!("sum by (namespace, ingress) (rate({REQUEST_SIZE}[{w}]))"),
+                format!(
+                    "sum by (exported_namespace, namespace, ingress) (rate({REQUEST_SIZE}[{w}]))"
+                ),
             ),
             Query::new(
                 "bytes_out",
-                format!("sum by (namespace, ingress) (rate({RESPONSE_SIZE}[{w}]))"),
+                format!(
+                    "sum by (exported_namespace, namespace, ingress) (rate({RESPONSE_SIZE}[{w}]))"
+                ),
             ),
         ]
     }
@@ -60,11 +66,8 @@ impl StatsAdapter for IngressNginx {
         let mut ingresses: BTreeMap<NodeId, Accumulator> = BTreeMap::new();
         let mut services: BTreeMap<NodeId, Accumulator> = BTreeMap::new();
         for s in results.get("requests").into_iter().flatten() {
-            let (ns, ingress, service) = (
-                label(s, "namespace"),
-                label(s, "ingress"),
-                label(s, "service"),
-            );
+            let (ns, ingress, service) =
+                (own(s, "namespace"), label(s, "ingress"), own(s, "service"));
             let class = class_of(label(s, "status"));
             let ing_id = format!("ing/{ns}/{ingress}");
             if graph.nodes.contains_key(&ing_id) {
@@ -115,7 +118,7 @@ fn name_of<'a>(id: &'a str, _: &str) -> &'a str {
 fn by_ingress(samples: Option<&Vec<Sample>>, namespace: &str, ingress: &str) -> Option<f64> {
     samples?
         .iter()
-        .find(|s| label(s, "namespace") == namespace && label(s, "ingress") == ingress)
+        .find(|s| own(s, "namespace") == namespace && label(s, "ingress") == ingress)
         .and_then(|s| finite(s.value))
 }
 
@@ -200,5 +203,46 @@ mod tests {
         let q = IngressNginx.queries("1h");
         assert!(q.iter().all(|q| q.promql.contains("[1h]")));
         assert!(q[0].promql.contains("nginx_ingress_controller_requests"));
+    }
+}
+
+#[cfg(test)]
+mod scrape_tests {
+    use super::super::testing::sample;
+    use super::*;
+    use crate::model::{Kind, Node};
+
+    #[test]
+    fn labels_renamed_by_a_service_monitor_are_read_back() {
+        let mut g = Graph::default();
+        g.nodes.insert(
+            "ing/shop/web".into(),
+            Node::new(
+                "ing/shop/web",
+                Kind::Ingress,
+                "Ingress",
+                Some("shop"),
+                "web",
+            ),
+        );
+        let mut results = Results::new();
+        // Prometheus put its own scrape target in `namespace` and `service` and kept the
+        // controller's values as `exported_*`.
+        results.insert(
+            "requests",
+            vec![sample(
+                &[
+                    ("namespace", "ingress-nginx"),
+                    ("service", "ingress-nginx-controller-metrics"),
+                    ("exported_namespace", "shop"),
+                    ("exported_service", "web"),
+                    ("ingress", "web"),
+                    ("status", "200"),
+                ],
+                4.0,
+            )],
+        );
+        let stats = IngressNginx.map(&g, &results);
+        assert_eq!(stats["ing/shop/web"].rps, 4.0);
     }
 }

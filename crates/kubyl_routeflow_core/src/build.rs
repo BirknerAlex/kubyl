@@ -163,13 +163,8 @@ impl<'a> Builder<'a> {
                     .map(String::from)
             })
             .collect();
+        // Many clusters (NodePort, hostNetwork, kind) never publish an address: not a problem.
         node.fact("Address", addresses.join(", "));
-        if addresses.is_empty() {
-            node.issue(
-                Health::Warn,
-                "No address yet: the controller hasn't published one",
-            );
-        }
         self.add(node);
 
         let mut hosts: BTreeSet<String> = BTreeSet::new();
@@ -1344,7 +1339,11 @@ fn pod_state(pod: &Value) -> (String, Health) {
         "Failed" => Health::Broken,
         _ => Health::Warn,
     };
-    let phase = if phase.is_empty() { "Unknown" } else { phase };
+    let phase = match phase {
+        "" => "Unknown",
+        "Running" if !pod_ready(pod) => "Not ready",
+        other => other,
+    };
     (phase.to_string(), health)
 }
 

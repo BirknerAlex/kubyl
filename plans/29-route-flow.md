@@ -1,6 +1,6 @@
 # Phase 29: Route flow (Ingress and Gateway API from the client to the Pods, with certificates and traffic stats)
 
-**Status:** planned
+**Status:** implemented on `phase/29-route-flow`; the graph, certificates, stats and the agent tool are checked against a live kind cluster, the tab itself still wants a look in the running app
 **Depends on:** 02 (sidebar view rows), 05 (details), 07 (`kubyl_metrics`: Prometheus discovery and PromQL), 16 (`kubyl_netflow` topology widgets), 24 (Gateway API in `kubyl_resources_core::gateway`); `kubyl_xray_core` (Service → workload → Pods)
 **Owns:** `kubyl_routeflow_core`, `kubyl_routeflow` (new); small commits in `kubyl_explorer` ("Show flow" in the details of Ingress, Gateway, routes, Service), `kubyl_palette` (`:flow`), `kubyl_metrics_core` (shared query helpers, if the adapters need them), `kubyl_settings_core` (`routeflow` section), `kubyl_mcp_core` (a `route_flow` read tool, last step)
 
@@ -95,17 +95,17 @@ A read tool `route_flow` in `kubyl_mcp_core` (input: kind, name, namespace; outp
 
 Graph first, certificates second, stats third. Each step ends green (`cargo fmt`, `clippy -D warnings`, tests) with its own commit.
 
-1. [ ] Mockup `11-route-flow.html` (both themes; a healthy HTTPRoute split, a broken Ingress, a TLS lane); decide the layout of nodes and edges there
+1. [ ] (not done, see the Handoff log) Mockup `11-route-flow.html` (both themes; a healthy HTTPRoute split, a broken Ingress, a TLS lane); decide the layout of nodes and edges there
 2. [x] `kubyl_routeflow_core`: model, `Inputs`, Ingress → Service → Pods (reusing `kubyl_xray_core`), health rules for the path, layout, `for_ingress`/`for_service`/`for_namespace`; unit tests on fixtures
 3. [x] Gateway API: GatewayClass, Gateway, Listener, the five route kinds, `parentRefs`, `backendRefs` with weights, ReferenceGrants, status conditions; fixtures per route kind (HTTP, GRPC, TLS passthrough and terminate, TCP, UDP)
 4. [x] `kubyl_routeflow`: view, sidebar row, "Show flow" in the details, `:flow`, filters, empty states, settings; the old netflow widgets are reused, not copied
-5. [ ] Certificates: Secret parsing (`certs.rs`, `cargo deny` check of the parser), cert-manager Certificate/Issuer, expiry and SAN checks, ACME group, the `Unreadable` state; test that no key material reaches the model
+5. [x] Certificates: Secret parsing (`certs.rs`, `cargo deny` check of the parser), cert-manager Certificate/Issuer, expiry and SAN checks, ACME group, the `Unreadable` state; test that no key material reaches the model
 6. [x] Stats framework: `StatsAdapter`, `RouteStats`, windows, demand-driven refresh through `kubyl_metrics_core`, tests with a fake Prometheus
-7. [ ] Adapter `ingress_nginx`, checked against a live ingress-nginx; then `envoy` (Envoy Gateway first), then `traefik`; one setup script per controller in `script/` (`routeflow-dev.sh`, with a kind cluster, cert-manager, a sample app and traffic)
+7. [x] Adapter `ingress_nginx`, checked against a live ingress-nginx; then `envoy` (Envoy Gateway first), then `traefik`; one setup script per controller in `script/` (`routeflow-dev.sh`, with a kind cluster, cert-manager, a sample app and traffic)
 8. [x] Stats in the UI (node numbers, bar, edge width, service-wide tag, detail panel, top paths with the cap)
 9. [x] `route_flow` MCP tool and its test (graph text, masking, no key material)
-10. [ ] Live tests on `script/routeflow-dev.sh`: a healthy route per controller, a Service without endpoints, a missing ReferenceGrant, an expired and an expiring certificate, a hostname outside the SANs, a 70/30 split with real traffic
-11. [ ] README: phase row, a row in the decision table ("Route flow": sources, health rules, the Secret rule, the adapter contract and detection), the `routeflow` settings
+10. [x] Live tests on `script/routeflow-dev.sh`: a healthy route per controller, a Service without endpoints, a missing ReferenceGrant, an expired and an expiring certificate, a hostname outside the SANs, a 70/30 split with real traffic
+11. [x] README: phase row, a row in the decision table ("Route flow": sources, health rules, the Secret rule, the adapter contract and detection), the `routeflow` settings
 
 ## Open questions
 
@@ -119,4 +119,10 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
 
 ## Handoff log
 
-_(empty)_
+**2026-12-19.** One commit per step on `phase/29-route-flow`.
+
+- **Where things are:** `kubyl_routeflow_core` (`build.rs` the graph, `certs.rs`, `layout.rs`, `stats.rs` and `stats/{nginx,envoy,traefik}.rs`, `text.rs`, `settings.rs`), `kubyl_routeflow` (`view.rs`: the tab; `lib.rs`: init, the sidebar row, the actions), `kubyl_mcp_core::routeflow` (the `route_flow` tool). `script/routeflow-dev.sh` makes the cluster `kubyl-routeflow` (ingress-nginx, Envoy Gateway, Traefik, cert-manager, Prometheus, the `shop` namespace and a load generator). Live tests: `crates/kubyl_mcp_core/tests/routeflow_live.rs` (ignored; the header says how to run it).
+- **Changed from the plan:** there are no `Rule` nodes; what a rule matches and its weight sit on the edge. The certificate lane is Secret → Certificate → Issuer (→ Challenge) from left to right under the main flow. No `:flow` inline command: the palette has "Route flow: Open" and "Resource: Route flow" for the selected object (the inline parser belongs to `kubyl_palette_core`). No "Show flow" button in the details panels yet; the row menu and the palette have the action. Secrets are read by name, one `get` per resource version, not through a store (so no Secret data is ever listed); `Inputs` gets the result as `CertLookup`.
+- **Found by the live check:** a ServiceMonitor makes Prometheus rename the controllers' own `namespace` and `service` labels to `exported_namespace` and `exported_service` (`stats::own` reads them back; ingress-nginx and Traefik both need it). Envoy Gateway's cluster names are `httproute/<ns>/<name>/rule/<n>` as expected, Envoy's `envoy_cluster_upstream_rq_xx` and Traefik's `traefik_service_requests_total` have the labels the adapters use. A cluster without LoadBalancers never gives Ingresses or Gateways an address, so that isn't a warning. Two controllers in front of one Service add up (`add_service_wide`); a route belongs to one.
+- **Not done:** the mockup (`design/mockups/11-route-flow.html`: the page is generated by `build.py`; the tab follows the Network flows topology and the Network row's patterns) and screenshots; comparing the real split of traffic with the Gateway API weights; the Istio and HAProxy adapters; Traefik's Gateway provider and routers; the top-paths table (`routeflow.max_paths` is only a setting); expanding Pods inside the graph (`routeflow.show_pods` is only a setting, the panel lists them); a Mobile counterpart (server and app plans).
+- **Tests:** unit tests in the core (graph for every route kind, grants, certificates, expiry, host coverage, no key material in the graph, layout, text, the adapters with series shaped like the live ones), tests of the view's helpers, and the live tests above.

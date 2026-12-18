@@ -21,7 +21,7 @@ pub fn to_text(graph: &Graph) -> String {
     let mut nodes: Vec<_> = graph.nodes.values().collect();
     nodes.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.id.cmp(&b.id)));
     for n in nodes {
-        let _ = write!(out, "{} {}", n.kind.label(), qualified(n));
+        let _ = write!(out, "{} {}", type_of(n), qualified(n));
         if !n.info.is_empty() {
             let _ = write!(out, " [{}]", n.info);
         }
@@ -78,7 +78,7 @@ pub fn to_text(graph: &Graph) -> String {
     } else {
         let _ = writeln!(out, "\nProblems:");
         for (n, i) in problems {
-            let _ = writeln!(out, "  {} {}: {}", n.kind.label(), qualified(n), i.message);
+            let _ = writeln!(out, "  {} {}: {}", type_of(n), qualified(n), i.message);
         }
     }
     out
@@ -88,5 +88,14 @@ fn qualified(n: &crate::model::Node) -> String {
     match &n.namespace {
         Some(ns) => format!("{ns}/{}", n.name),
         None => n.name.clone(),
+    }
+}
+
+/// The Kubernetes kind (`HTTPRoute`, `ClusterIssuer`), else what the node is (`Entry`).
+fn type_of(n: &crate::model::Node) -> &str {
+    if n.api_kind.is_empty() {
+        n.kind.label()
+    } else {
+        &n.api_kind
     }
 }

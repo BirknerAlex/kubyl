@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Accumulator, Query, Results, RouteStats, Scope, StatsAdapter, class_of, finite, label,
+    Accumulator, Query, Results, RouteStats, Scope, StatsAdapter, class_of, finite, label, own,
 };
 use crate::model::{Graph, Kind, NodeId};
 
@@ -28,24 +28,30 @@ impl StatsAdapter for Traefik {
     fn queries(&self, w: &str) -> Vec<Query> {
         let quantile = |q: &str| {
             format!(
-                "histogram_quantile({q}, sum by (service, le) (rate(traefik_service_request_duration_seconds_bucket[{w}])))"
+                "histogram_quantile({q}, sum by (exported_service, service, le) (rate(traefik_service_request_duration_seconds_bucket[{w}])))"
             )
         };
         vec![
             Query::new(
                 "requests",
-                format!("sum by (service, code) (rate(traefik_service_requests_total[{w}]))"),
+                format!(
+                    "sum by (exported_service, service, code) (rate(traefik_service_requests_total[{w}]))"
+                ),
             ),
             Query::new("p50", quantile("0.5")),
             Query::new("p95", quantile("0.95")),
             Query::new("p99", quantile("0.99")),
             Query::new(
                 "bytes_in",
-                format!("sum by (service) (rate(traefik_service_requests_bytes_total[{w}]))"),
+                format!(
+                    "sum by (exported_service, service) (rate(traefik_service_requests_bytes_total[{w}]))"
+                ),
             ),
             Query::new(
                 "bytes_out",
-                format!("sum by (service) (rate(traefik_service_responses_bytes_total[{w}]))"),
+                format!(
+                    "sum by (exported_service, service) (rate(traefik_service_responses_bytes_total[{w}]))"
+                ),
             ),
         ]
     }
@@ -60,7 +66,7 @@ impl StatsAdapter for Traefik {
         let resolve = |name: &str| node_of(name, &services);
         let mut acc: BTreeMap<NodeId, Accumulator> = BTreeMap::new();
         for s in results.get("requests").into_iter().flatten() {
-            if let Some(id) = resolve(label(s, "service")) {
+            if let Some(id) = resolve(own(s, "service")) {
                 acc.entry(id)
                     .or_default()
                     .request(class_of(label(s, "code")), s.value);
@@ -74,7 +80,7 @@ impl StatsAdapter for Traefik {
                 let mut found = results
                     .get(name)?
                     .iter()
-                    .filter(|s| resolve(label(s, "service")).as_ref() == Some(&id));
+                    .filter(|s| resolve(own(s, "service")).as_ref() == Some(&id));
                 let first = found.next()?;
                 found
                     .next()
