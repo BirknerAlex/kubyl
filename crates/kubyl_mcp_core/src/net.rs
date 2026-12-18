@@ -36,6 +36,8 @@ use crate::tools::{ToolContext, client, required, str_arg};
 /// Most response bytes read; the rest is dropped and the answer says so. A page of it goes back
 /// to the agent (see [`View`]); `grep` and `offset` reach the rest.
 pub const MAX_RESPONSE: usize = 8 << 20;
+/// Most bytes of one `http_request` answer (see [`View`]).
+pub const MAX_PAGE: usize = 40 * 1024;
 /// Most request body bytes.
 pub const MAX_REQUEST: usize = 256 << 10;
 /// How long one request may take once the forward listens.
@@ -228,7 +230,10 @@ impl View {
         Ok(Self {
             grep,
             offset,
-            budget: max_output.max(1024),
+            // Claude Code refuses an MCP answer over about 25k tokens and saves it to a file
+            // instead; metrics text is token-dense (a 65 KB page of /metrics was refused), so a
+            // page stays well below, whatever the general limit is.
+            budget: max_output.clamp(1024, MAX_PAGE),
         })
     }
 }

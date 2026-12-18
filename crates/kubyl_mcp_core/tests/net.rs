@@ -601,3 +601,26 @@ async fn a_bad_grep_or_offset_is_refused_before_a_forward_opens() {
     }
     assert!(rig.reach.asked.lock().is_empty());
 }
+
+#[tokio::test]
+async fn a_page_stays_below_what_claude_code_accepts_whatever_the_general_limit_is() {
+    let rig = rig().await;
+    let mut context = rig.context.clone();
+    context.max_output = 256 * 1024;
+    let out = tools::call(
+        &context,
+        "http_request",
+        &request(json!({"port": 8080, "path": "/metrics"})),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.len() <= kubyl_mcp_core::net::MAX_PAGE,
+        "{} bytes",
+        out.text.len()
+    );
+    assert!(
+        out.text.contains("next page: offset="),
+        "the rest is a page away"
+    );
+}
