@@ -727,7 +727,7 @@ fn series_key(line: &str) -> &str {
     if rest.starts_with('{') {
         // The labels can hold `}` inside a quoted value; the sample's value follows the last one.
         return match trimmed.rfind('}') {
-            Some(close) if trimmed[close + 1..].trim_start().split_whitespace().count() <= 2 => {
+            Some(close) if trimmed[close + 1..].split_whitespace().count() <= 2 => {
                 &trimmed[..=close]
             }
             _ => trimmed,
