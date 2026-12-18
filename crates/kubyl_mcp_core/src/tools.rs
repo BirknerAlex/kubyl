@@ -19,6 +19,7 @@ use kubyl_base::{CellValue, ClusterCaps, ClusterId, ResourceRef};
 use kubyl_kube_core::access::{self, AccessQuery};
 use kubyl_kube_core::discovery::{ApiResourceInfo, Discovery};
 use kubyl_metrics_core::prometheus::PromClient;
+use kubyl_portforward_core::reach::Reach;
 use kubyl_resources_core::{columns, describe, format, redact, store};
 use serde_json::{Value, json};
 
@@ -63,6 +64,8 @@ pub struct ToolContext {
     pub active: bool,
     /// `connected`, `connecting`, `not connected`, … for `list_clusters`.
     pub status: String,
+    /// Opens temporary port-forwards for `http_request`. `None`: the host has none.
+    pub reach: Option<Arc<dyn Reach>>,
 }
 
 impl std::fmt::Debug for ToolContext {

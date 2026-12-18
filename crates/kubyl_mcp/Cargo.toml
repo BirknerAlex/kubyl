@@ -20,6 +20,7 @@ kubyl_core.workspace = true
 kubyl_kube.workspace = true
 kubyl_mcp_core.workspace = true
 kubyl_metrics.workspace = true
+kubyl_portforward.workspace = true
 kubyl_resources.workspace = true
 kubyl_settings.workspace = true
 kubyl_ui.workspace = true

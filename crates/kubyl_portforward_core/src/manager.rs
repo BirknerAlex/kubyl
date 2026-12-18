@@ -18,7 +18,7 @@ use kubyl_base::types::ActiveForward;
 use kubyl_base::{ClusterId, Gvr, Notice, ResourceRef, Tone};
 
 use crate::listener::{self, ForwardEvent};
-use crate::reach::{Opened, ReachCommand, ReachInbox, ReachPort, ReachRequest};
+use crate::reach::{Opened, ReachCommand, ReachInbox, ReachPort, ReachRequest, ReachTarget};
 use crate::resolve::{self, ForwardKind, RemotePort};
 
 /// How often a reconnecting forward re-resolves its target.
@@ -648,49 +648,91 @@ impl ForwardsCore {
                     reply.send(Err("the port isn't resolved".into())).ok();
                     return;
                 };
-                let target = Target {
-                    cluster: cluster.clone(),
-                    namespace: namespace.clone(),
-                    kind: ForwardKind::Service {
-                        service: service.clone(),
-                    },
-                    port: RemotePort::Service(Some(number)),
-                    // Loopback only.
-                    bind_address: "127.0.0.1".into(),
-                    local_port: 0,
-                    target: ResourceRef::object(
-                        cluster,
-                        Gvr::new("", "v1", "services"),
-                        Some(namespace),
-                        service,
-                    ),
-                    remote_port: Some(number),
-                    http: false,
-                    https,
-                    open_browser: false,
-                    ephemeral: Some(title),
-                };
-                let id = self.next_id();
-                self.start(id, client, target, false, host);
-                host.effect(ForwardsEffect::Reaching(id));
-                let expire = host.after(timeout, move |this, host| {
-                    this.give_up(
-                        id,
-                        "the port-forward didn't start (needs create pods/portforward)".into(),
-                        host,
-                    );
-                });
-                self.waiting.insert(
-                    id,
-                    Waiting {
-                        reply,
-                        reconnect_grace,
-                        _timers: vec![expire],
-                    },
+                let target = ResourceRef::object(
+                    cluster.clone(),
+                    Gvr::new("", "v1", "services"),
+                    Some(namespace.clone()),
+                    service.clone(),
                 );
-                self.settle(id, host);
+                self.open_reached(
+                    ReachTarget {
+                        client,
+                        cluster,
+                        namespace,
+                        target,
+                        kind: ForwardKind::Service { service },
+                        port: RemotePort::Service(Some(number)),
+                        title,
+                        https,
+                        timeout,
+                        reconnect_grace,
+                    },
+                    reply,
+                    host,
+                );
+            }
+            ReachCommand::OpenTarget { request, reply } => {
+                self.open_reached(*request, reply, host);
             }
         }
+    }
+
+    /// Starts the temporary forward of a request and answers `reply` once it listens.
+    fn open_reached(
+        &mut self,
+        request: ReachTarget,
+        reply: oneshot::Sender<Result<Opened, String>>,
+        host: &mut dyn Host<Self>,
+    ) {
+        let ReachTarget {
+            client,
+            cluster,
+            namespace,
+            target,
+            kind,
+            port,
+            title,
+            https,
+            timeout,
+            reconnect_grace,
+        } = request;
+        let remote_port = match &port {
+            RemotePort::Container(number) | RemotePort::Service(number) => *number,
+        };
+        let target = Target {
+            cluster,
+            namespace,
+            kind,
+            port,
+            // Loopback only.
+            bind_address: "127.0.0.1".into(),
+            local_port: 0,
+            target,
+            remote_port,
+            http: false,
+            https,
+            open_browser: false,
+            ephemeral: Some(title),
+        };
+        let id = self.next_id();
+        self.start(id, client, target, false, host);
+        host.effect(ForwardsEffect::Reaching(id));
+        let expire = host.after(timeout, move |this, host| {
+            this.give_up(
+                id,
+                "the port-forward didn't start (needs create pods/portforward)".into(),
+                host,
+            );
+        });
+        self.waiting.insert(
+            id,
+            Waiting {
+                reply,
+                reconnect_grace,
+                _timers: vec![expire],
+            },
+        );
+        self.settle(id, host);
     }
 
     /// The most recently started live HTTP forward's URL, for "open last forward".
@@ -858,6 +900,68 @@ mod reach_tests {
                 .iter()
                 .any(|e| matches!(e, ForwardsEffect::Released(released) if *released == id))
         );
+    }
+
+    #[test]
+    fn a_target_request_forwards_a_pod_on_its_container_port() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut host = TestHost::default();
+        let mut core = ForwardsCore::default();
+        let (reach, _serving) = serve(&mut core, &mut host);
+        let base = request(&runtime, Duration::from_secs(30));
+        let cluster = base.cluster.clone();
+        let target = reach::ReachTarget {
+            client: base.client,
+            cluster: cluster.clone(),
+            namespace: "shop".into(),
+            target: ResourceRef::object(
+                cluster,
+                Gvr::new("", "v1", "pods"),
+                Some("shop".into()),
+                "web-1".into(),
+            ),
+            kind: ForwardKind::Pod {
+                pod: "web-1".into(),
+            },
+            port: RemotePort::Container(Some(6060)),
+            title: "Agent · pod/web-1 :6060".into(),
+            https: false,
+            timeout: Duration::from_secs(30),
+            reconnect_grace: None,
+        };
+        let (tx, answer) = std::sync::mpsc::channel();
+        let future = reach.reach_target(target);
+        runtime.spawn(async move {
+            tx.send(future.await).ok();
+        });
+
+        host.run_until(&mut core, |core, _| core.forwards().count() == 1);
+        let id = started(&core);
+        let forward = core.forward(id).unwrap().target();
+        assert_eq!(forward.bind_address, "127.0.0.1");
+        assert_eq!(
+            forward.kind,
+            ForwardKind::Pod {
+                pod: "web-1".into()
+            }
+        );
+        assert_eq!(forward.port, RemotePort::Container(Some(6060)));
+        assert_eq!(forward.ephemeral.as_deref(), Some("Agent · pod/web-1 :6060"));
+        assert!(core.active().is_empty(), "temporary forwards aren't listed");
+
+        core.forwards.get_mut(&id).unwrap().state = ForwardState::Starting;
+        core.apply_event(
+            id,
+            &ForwardEvent::Listening { local_port: 40130 },
+            &mut host,
+        );
+        let reached = answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached.local_port, 40130);
+        drop(reached);
+        host.run_until(&mut core, |core, _| core.forwards().count() == 0);
     }
 
     #[test]

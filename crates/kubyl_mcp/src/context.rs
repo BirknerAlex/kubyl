@@ -9,6 +9,7 @@ use kubyl_core::{ActiveContext, ClusterId};
 use kubyl_kube::ConnectionManager;
 use kubyl_mcp_core::tools::{AlertSummary, ToolContext};
 use kubyl_metrics::MetricsService;
+use kubyl_portforward::manager::PortForwardManager;
 use kubyl_resources::ResourceSelection;
 
 fn alert_summary(alert: &Alert) -> AlertSummary {
@@ -57,6 +58,7 @@ pub fn tool_context(cluster: &ClusterId, cx: &App) -> ToolContext {
         log_lines: 0,
         active: is_active,
         status: manager.state(cluster).label(),
+        reach: Some(PortForwardManager::app_reach(cx)),
     }
 }
 
