@@ -98,7 +98,7 @@ Graph first, certificates second, stats third. Each step ends green (`cargo fmt`
 1. [ ] Mockup `11-route-flow.html` (both themes; a healthy HTTPRoute split, a broken Ingress, a TLS lane); decide the layout of nodes and edges there
 2. [x] `kubyl_routeflow_core`: model, `Inputs`, Ingress → Service → Pods (reusing `kubyl_xray_core`), health rules for the path, layout, `for_ingress`/`for_service`/`for_namespace`; unit tests on fixtures
 3. [x] Gateway API: GatewayClass, Gateway, Listener, the five route kinds, `parentRefs`, `backendRefs` with weights, ReferenceGrants, status conditions; fixtures per route kind (HTTP, GRPC, TLS passthrough and terminate, TCP, UDP)
-4. [ ] `kubyl_routeflow`: view, sidebar row, "Show flow" in the details, `:flow`, filters, empty states, settings; the old netflow widgets are reused, not copied
+4. [x] `kubyl_routeflow`: view, sidebar row, "Show flow" in the details, `:flow`, filters, empty states, settings; the old netflow widgets are reused, not copied
 5. [ ] Certificates: Secret parsing (`certs.rs`, `cargo deny` check of the parser), cert-manager Certificate/Issuer, expiry and SAN checks, ACME group, the `Unreadable` state; test that no key material reaches the model
 6. [ ] Stats framework: `StatsAdapter`, `RouteStats`, windows, demand-driven refresh through `kubyl_metrics_core`, tests with a fake Prometheus
 7. [ ] Adapter `ingress_nginx`, checked against a live ingress-nginx; then `envoy` (Envoy Gateway first), then `traefik`; one setup script per controller in `script/` (`routeflow-dev.sh`, with a kind cluster, cert-manager, a sample app and traffic)

@@ -19,6 +19,8 @@ pub enum CertLookup {
     NoCertificate,
     /// `tls.crt` isn't a certificate.
     Invalid(String),
+    /// The Secret isn't of type `kubernetes.io/tls`.
+    WrongType(String),
 }
 
 /// The cached objects of one cluster. Secrets are metadata only; the certificates they hold

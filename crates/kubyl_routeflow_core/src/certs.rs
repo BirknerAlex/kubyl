@@ -11,6 +11,14 @@ use crate::model::CertSummary;
 
 /// What `tls.crt` of a Secret (a full object, with `data`) shows.
 pub fn lookup(secret: &Value) -> CertLookup {
+    // Metadata-only objects have no type; a full Secret has one.
+    if let Some(ty) = secret
+        .pointer("/type")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty() && *t != "kubernetes.io/tls")
+    {
+        return CertLookup::WrongType(ty.to_string());
+    }
     let Some(data) = secret
         .pointer("/data/tls.crt")
         .and_then(Value::as_str)

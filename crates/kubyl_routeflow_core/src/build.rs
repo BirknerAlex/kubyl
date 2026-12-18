@@ -1033,7 +1033,8 @@ impl<'a> Builder<'a> {
         } else {
             if let Some(meta) = meta {
                 let ty = str_at(meta, "/type");
-                if ty != "kubernetes.io/tls" {
+                // Metadata-only objects carry no type: the full read judges it.
+                if !ty.is_empty() && ty != "kubernetes.io/tls" {
                     issues.push((
                         Health::Broken,
                         format!("Secret type is {ty:?}, not kubernetes.io/tls"),
@@ -1095,6 +1096,13 @@ impl<'a> Builder<'a> {
                     issues.push((
                         Health::Broken,
                         format!("tls.crt isn't a certificate: {why}"),
+                    ));
+                }
+                Some(CertLookup::WrongType(ty)) => {
+                    info = "wrong type".into();
+                    issues.push((
+                        Health::Broken,
+                        format!("Secret type is {ty:?}, not kubernetes.io/tls"),
                     ));
                 }
                 Some(CertLookup::Missing) | None => {

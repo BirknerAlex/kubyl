@@ -63,6 +63,7 @@ kubyl_pulses = { path = "crates/kubyl_pulses" }
 kubyl_pulses_core = { path = "crates/kubyl_pulses_core" }
 kubyl_resources = { path = "crates/kubyl_resources" }
 kubyl_resources_core = { path = "crates/kubyl_resources_core" }
+kubyl_routeflow = { path = "crates/kubyl_routeflow" }
 kubyl_routeflow_core = { path = "crates/kubyl_routeflow_core" }
 kubyl_security = { path = "crates/kubyl_security" }
 kubyl_security_core = { path = "crates/kubyl_security_core" }

@@ -333,3 +333,102 @@ impl Graph {
             .fold(Health::Ok, Health::worst)
     }
 }
+
+/// The object a node stands for, to open its page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub group: &'static str,
+    pub resource: &'static str,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+/// API group and plural of a kind the graph shows.
+pub fn api_resource(kind: &str) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        "Ingress" => ("networking.k8s.io", "ingresses"),
+        "Gateway" => ("gateway.networking.k8s.io", "gateways"),
+        "HTTPRoute" => ("gateway.networking.k8s.io", "httproutes"),
+        "GRPCRoute" => ("gateway.networking.k8s.io", "grpcroutes"),
+        "TLSRoute" => ("gateway.networking.k8s.io", "tlsroutes"),
+        "TCPRoute" => ("gateway.networking.k8s.io", "tcproutes"),
+        "UDPRoute" => ("gateway.networking.k8s.io", "udproutes"),
+        "Service" => ("", "services"),
+        "Pod" => ("", "pods"),
+        "Secret" => ("", "secrets"),
+        "Deployment" => ("apps", "deployments"),
+        "ReplicaSet" => ("apps", "replicasets"),
+        "StatefulSet" => ("apps", "statefulsets"),
+        "DaemonSet" => ("apps", "daemonsets"),
+        "Certificate" => ("cert-manager.io", "certificates"),
+        "Issuer" => ("cert-manager.io", "issuers"),
+        "ClusterIssuer" => ("cert-manager.io", "clusterissuers"),
+        "Challenge" => ("acme.cert-manager.io", "challenges"),
+        _ => return None,
+    })
+}
+
+/// The kind a plural names (`httproutes` → `HTTPRoute`), for the kinds a graph can start from.
+pub fn kind_of_resource(plural: &str) -> Option<&'static str> {
+    [
+        "Ingress",
+        "Gateway",
+        "HTTPRoute",
+        "GRPCRoute",
+        "TLSRoute",
+        "TCPRoute",
+        "UDPRoute",
+        "Service",
+        "Pod",
+        "Secret",
+        "Deployment",
+        "ReplicaSet",
+        "StatefulSet",
+        "DaemonSet",
+        "Certificate",
+    ]
+    .into_iter()
+    .find(|k| api_resource(k).is_some_and(|(_, p)| p == plural))
+}
+
+impl Node {
+    /// The object behind the node: a Listener opens its Gateway, a Pod group its first Pod.
+    /// Entries have no page.
+    pub fn target(&self) -> Option<Target> {
+        match self.kind {
+            Kind::Entry => None,
+            Kind::Listener => {
+                // `lis/<namespace>/<gateway>/<listener>`
+                let mut parts = self.id.splitn(4, '/').skip(1);
+                let namespace = parts.next()?.to_string();
+                let gateway = parts.next()?.to_string();
+                let (group, resource) = api_resource("Gateway")?;
+                Some(Target {
+                    group,
+                    resource,
+                    namespace: Some(namespace),
+                    name: gateway,
+                })
+            }
+            Kind::Pods => {
+                let pod = self.pods.first()?;
+                let (group, resource) = api_resource("Pod")?;
+                Some(Target {
+                    group,
+                    resource,
+                    namespace: self.namespace.clone(),
+                    name: pod.name.clone(),
+                })
+            }
+            _ => {
+                let (group, resource) = api_resource(&self.api_kind)?;
+                Some(Target {
+                    group,
+                    resource,
+                    namespace: self.namespace.clone(),
+                    name: self.name.clone(),
+                })
+            }
+        }
+    }
+}
