@@ -69,6 +69,9 @@ pub struct ToolContext {
     /// How the user's `helm` reaches the cluster, for the Helm change tools. `None`: no usable
     /// `helm`.
     pub helm: Option<Arc<crate::helm::HelmAccess>>,
+    /// The image of the short-lived Pods of `dns_check` and `connectivity_check` (the terminal's
+    /// `debug_image` setting). Empty: busybox.
+    pub debug_image: String,
 }
 
 impl std::fmt::Debug for ToolContext {

@@ -5594,6 +5594,7 @@ dependencies = [
  "kubyl_portforward",
  "kubyl_resources",
  "kubyl_settings",
+ "kubyl_terminal_core",
  "kubyl_ui",
  "similar 3.2.0",
 ]
@@ -5626,6 +5627,7 @@ dependencies = [
  "kubyl_yaml_core",
  "parking_lot",
  "rcgen",
+ "regex",
  "rustls",
  "rustls-pki-types",
  "schemars 1.2.2",
@@ -5636,6 +5638,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
 ]
 

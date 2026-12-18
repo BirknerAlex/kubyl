@@ -125,9 +125,9 @@ so don't try to work around the masking. ",
         if self.writes.is_some() {
             text.push_str(
                 "The read tools can't change anything. The change tools (apply_manifest, patch_resource, delete_resource, \
-scale_resource, restart_resource, and http_request with any method but GET, HEAD or OPTIONS) work only while the user \
-allows changes, and each change is shown to them for approval in Kubyl before it happens; if they reject it, don't \
-retry it unchanged.",
+scale_resource, restart_resource, rollback_resource, drain_node, delete_pod, exec_in_pod, helm_rollback, sync…, and \
+http_request with any method but GET, HEAD or OPTIONS) work only while the user allows changes, and each change is shown \
+to them for approval in Kubyl before it happens; if they reject it, don't retry it unchanged.",
             );
         } else {
             text.push_str(

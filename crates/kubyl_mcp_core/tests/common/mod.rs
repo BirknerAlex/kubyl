@@ -365,3 +365,151 @@ pub async fn workload(
 pub fn list_of(kind: &str, items: Vec<Value>) -> Value {
     json!({"kind": format!("{kind}List"), "apiVersion": "v1", "metadata": {}, "items": items})
 }
+
+// ----- a fake exec endpoint -----
+
+/// What a fake `exec` answers.
+#[derive(Clone, Debug, Default)]
+pub struct ExecReply {
+    pub stdout: String,
+    pub stderr: String,
+    /// `0` is success; anything else a non-zero exit.
+    pub exit_code: i32,
+}
+
+/// Every exec request the fake saw: `pod command…` (the query's `command` values, joined).
+pub type ExecLog = Arc<Mutex<Vec<String>>>;
+
+/// Like [`fake_api`], and the API answers `exec` over WebSocket (channel protocol v4) with
+/// `reply(pod, command)`.
+pub async fn fake_api_with_exec(
+    router: Router,
+    reply: impl Fn(&str, &[String]) -> ExecReply + Send + Sync + 'static,
+) -> (kube::Client, Log, ExecLog) {
+    use futures::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Log = Arc::default();
+    let execs: ExecLog = Arc::default();
+    let reply = Arc::new(reply);
+    let (served, exec_log) = (log.clone(), execs.clone());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (log, router, execs, reply) = (
+                served.clone(),
+                router.clone(),
+                exec_log.clone(),
+                reply.clone(),
+            );
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |mut request: http::Request<Incoming>| {
+                        let (log, router, execs, reply) =
+                            (log.clone(), router.clone(), execs.clone(), reply.clone());
+                        async move {
+                            let path = request.uri().path().to_string();
+                            if path.ends_with("/exec")
+                                && request.headers().contains_key("sec-websocket-key")
+                            {
+                                let key = request.headers()["sec-websocket-key"]
+                                    .to_str()
+                                    .unwrap()
+                                    .to_string();
+                                let query = request.uri().query().unwrap_or_default().to_string();
+                                let command: Vec<String> = query
+                                    .split('&')
+                                    .filter_map(|pair| pair.strip_prefix("command="))
+                                    .map(percent_decode)
+                                    .collect();
+                                let pod = path.rsplit('/').nth(1).unwrap_or_default().to_string();
+                                execs.lock().push(format!("{pod} {}", command.join(" ")));
+                                let answer = reply(&pod, &command);
+                                let upgrade = hyper::upgrade::on(&mut request);
+                                tokio::spawn(async move {
+                                    let Ok(upgraded) = upgrade.await else { return };
+                                    let mut ws =
+                                        tokio_tungstenite::WebSocketStream::from_raw_socket(
+                                            TokioIo::new(upgraded),
+                                            Role::Server,
+                                            None,
+                                        )
+                                        .await;
+                                    let send = |channel: u8, data: &[u8]| {
+                                        let mut bytes = vec![channel];
+                                        bytes.extend_from_slice(data);
+                                        Message::Binary(bytes.into())
+                                    };
+                                    if !answer.stdout.is_empty() {
+                                        ws.send(send(1, answer.stdout.as_bytes())).await.ok();
+                                    }
+                                    if !answer.stderr.is_empty() {
+                                        ws.send(send(2, answer.stderr.as_bytes())).await.ok();
+                                    }
+                                    let status = if answer.exit_code == 0 {
+                                        json!({"metadata": {}, "status": "Success"})
+                                    } else {
+                                        json!({"metadata": {}, "status": "Failure", "reason": "NonZeroExitCode",
+                                        "message": format!("command terminated with non-zero exit code: exit status {}", answer.exit_code),
+                                        "details": {"causes": [{"reason": "ExitCode", "message": answer.exit_code.to_string()}]}})
+                                    };
+                                    ws.send(send(3, status.to_string().as_bytes())).await.ok();
+                                    ws.close(None).await.ok();
+                                });
+                                return Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(101)
+                                        .header("upgrade", "websocket")
+                                        .header("connection", "Upgrade")
+                                        .header(
+                                            "sec-websocket-accept",
+                                            derive_accept_key(key.as_bytes()),
+                                        )
+                                        .header("sec-websocket-protocol", "v4.channel.k8s.io")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            Ok(handle(log, router, request).await)
+                        }
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await
+                    .ok();
+            });
+        }
+    });
+    let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+    (kube::Client::try_from(config).unwrap(), log, execs)
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

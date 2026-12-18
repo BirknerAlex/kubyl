@@ -4,6 +4,7 @@
 //!   token and the `kubyl mcp-bridge` stdio relay.
 //! - [`tools`]: the read tools. [`changes`]: the change tools, which only propose; the user
 //!   approves through an [`approval::Approver`].
+//! - [`exec`]: `exec_in_pod` and the in-cluster DNS and connectivity checks.
 //! - [`fixes`]: the small fixing tools (rollback, cordon, remove a Pod, CronJobs).
 //! - [`handler`]: [`handler::ToolsHandler`] puts the tools behind a server, for one cluster (an
 //!   agent thread) or for all of them (outside clients).
@@ -19,6 +20,7 @@
 
 pub mod approval;
 pub mod changes;
+pub mod exec;
 pub mod fixes;
 pub mod gitops;
 pub mod handler;

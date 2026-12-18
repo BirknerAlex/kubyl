@@ -24,6 +24,7 @@ kubyl_metrics.workspace = true
 kubyl_portforward.workspace = true
 kubyl_resources.workspace = true
 kubyl_settings.workspace = true
+kubyl_terminal_core.workspace = true
 kubyl_ui.workspace = true
 similar.workspace = true
 

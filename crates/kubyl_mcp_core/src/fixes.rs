@@ -23,12 +23,12 @@ pub const NAMES: &[&str] = &[
     "rollback_resource",
     "cordon_node",
     "uncordon_node",
+    "drain_node",
     "delete_pod",
     "evict_pod",
     "trigger_cronjob",
     "suspend_cronjob",
     "resume_cronjob",
-    "drain_node",
 ];
 
 /// The tools for `tools/list`.
@@ -598,38 +598,6 @@ fn eviction_outcome(name: &str, result: Result<Value, kube::Error>) -> Result<St
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn api(code: u16, message: &str) -> kube::Error {
-        kube::Error::Api(
-            kube::core::Status::failure(message, "x")
-                .with_code(code)
-                .boxed(),
-        )
-    }
-
-    #[test]
-    fn an_eviction_answer_says_what_happened() {
-        assert_eq!(
-            eviction_outcome("a", Ok(json!({}))),
-            Ok("Evicted a.".into())
-        );
-        assert_eq!(
-            eviction_outcome("a", Err(api(404, "gone"))),
-            Ok("a was already gone.".into())
-        );
-        let blocked = eviction_outcome("a", Err(api(429, "would violate the budget"))).unwrap_err();
-        assert!(
-            blocked.contains("PodDisruptionBudget") && blocked.contains("would violate"),
-            "{blocked}"
-        );
-        let replaced = eviction_outcome("a", Err(api(409, "uid mismatch"))).unwrap_err();
-        assert!(replaced.contains("replaced"), "{replaced}");
-    }
-}
-
 // ----- drain_node -----
 
 /// Whether a label selector (`matchLabels` and `matchExpressions`) selects `labels`.
@@ -792,7 +760,7 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
     proposal.docs.push(ChangeDoc {
         label: format!("node {name}"),
         old: Some(format!("spec:\n  unschedulable: {cordoned}\n")),
-        new: format!("spec:\n  unschedulable: true\n"),
+        new: "spec:\n  unschedulable: true\n".into(),
     });
     proposal.docs.push(ChangeDoc {
         label: format!("Pods evicted ({})", evict_list.len()),
@@ -844,4 +812,36 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
             }
         })),
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(code: u16, message: &str) -> kube::Error {
+        kube::Error::Api(
+            kube::core::Status::failure(message, "x")
+                .with_code(code)
+                .boxed(),
+        )
+    }
+
+    #[test]
+    fn an_eviction_answer_says_what_happened() {
+        assert_eq!(
+            eviction_outcome("a", Ok(json!({}))),
+            Ok("Evicted a.".into())
+        );
+        assert_eq!(
+            eviction_outcome("a", Err(api(404, "gone"))),
+            Ok("a was already gone.".into())
+        );
+        let blocked = eviction_outcome("a", Err(api(429, "would violate the budget"))).unwrap_err();
+        assert!(
+            blocked.contains("PodDisruptionBudget") && blocked.contains("would violate"),
+            "{blocked}"
+        );
+        let replaced = eviction_outcome("a", Err(api(409, "uid mismatch"))).unwrap_err();
+        assert!(replaced.contains("replaced"), "{replaced}");
+    }
 }

@@ -36,6 +36,7 @@ kubyl_resources_core.workspace = true
 kubyl_settings_core.workspace = true
 kubyl_yaml_core.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 schemars.workspace = true
@@ -48,5 +49,6 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true

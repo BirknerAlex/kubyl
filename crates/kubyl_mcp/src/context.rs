@@ -12,6 +12,8 @@ use kubyl_mcp_core::tools::{AlertSummary, ToolContext};
 use kubyl_metrics::MetricsService;
 use kubyl_portforward::manager::PortForwardManager;
 use kubyl_resources::ResourceSelection;
+use kubyl_settings::Settings;
+use kubyl_terminal_core::settings::TerminalSettings;
 
 fn alert_summary(alert: &Alert) -> AlertSummary {
     AlertSummary {
@@ -60,6 +62,11 @@ pub fn tool_context(cluster: &ClusterId, cx: &App) -> ToolContext {
         active: is_active,
         status: manager.state(cluster).label(),
         reach: Some(PortForwardManager::app_reach(cx)),
+        debug_image: if cx.has_global::<Settings>() {
+            Settings::get::<TerminalSettings>(cx).debug_image.clone()
+        } else {
+            String::new()
+        },
         helm: kubyl_helm::cli::HelmCli::info(cx).map(|info| {
             Arc::new(HelmAccess {
                 info,
