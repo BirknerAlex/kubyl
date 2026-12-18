@@ -6,6 +6,7 @@
 //!   approves through an [`approval::Approver`].
 //! - [`handler`]: [`handler::ToolsHandler`] puts the tools behind a server, for one cluster (an
 //!   agent thread) or for all of them (outside clients).
+//! - [`inspect`]: the diagnosing tools (`diagnose_pod`, `related_resources`, rollouts, nodes).
 //! - [`net`]: `http_request` and `list_ports`, HTTP to anything a port-forward reaches.
 //! - [`hub`]: [`hub::McpHub`], the server outside clients such as Claude Code connect to
 //!   (on by default, port 7421), as a service on `kubyl_base::Host`.
@@ -17,6 +18,7 @@ pub mod approval;
 pub mod changes;
 pub mod handler;
 pub mod hub;
+pub mod inspect;
 pub mod net;
 pub mod rpc;
 pub mod server;

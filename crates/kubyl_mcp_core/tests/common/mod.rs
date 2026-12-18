@@ -132,6 +132,28 @@ pub fn discovery() -> Arc<Discovery> {
             info("apps", "v1", "ReplicaSet", "replicasets", &[]),
             info("batch", "v1", "CronJob", "cronjobs", &[]),
             info("batch", "v1", "Job", "jobs", &[]),
+            info(
+                "",
+                "v1",
+                "PersistentVolumeClaim",
+                "persistentvolumeclaims",
+                &[],
+            ),
+            info("networking.k8s.io", "v1", "Ingress", "ingresses", &[]),
+            info(
+                "discovery.k8s.io",
+                "v1",
+                "EndpointSlice",
+                "endpointslices",
+                &[],
+            ),
+            info(
+                "apps",
+                "v1",
+                "ControllerRevision",
+                "controllerrevisions",
+                &[],
+            ),
         ],
         aggregated: true,
     })
@@ -302,4 +324,9 @@ pub async fn workload(
         }
     });
     Workload { port, seen }
+}
+
+/// A `List` answer for `kind` (`PodList`…).
+pub fn list_of(kind: &str, items: Vec<Value>) -> Value {
+    json!({"kind": format!("{kind}List"), "apiVersion": "v1", "metadata": {}, "items": items})
 }
