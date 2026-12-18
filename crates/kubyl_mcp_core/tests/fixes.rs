@@ -565,3 +565,222 @@ async fn the_handler_gates_every_fixing_tool_like_the_other_changes() {
     }
     assert!(writes(&log).is_empty());
 }
+
+fn labeled(mut pod: Value, labels: Value) -> Value {
+    pod["metadata"]["labels"] = labels;
+    pod
+}
+
+fn with_emptydir(mut pod: Value) -> Value {
+    pod["spec"]["volumes"] = json!([{"name": "cache", "emptyDir": {}}]);
+    pod
+}
+
+fn replica_owner(name: &str) -> Value {
+    json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": name, "uid": "rs", "controller": true})
+}
+
+fn node_pods() -> Vec<Value> {
+    vec![
+        labeled(
+            pod("web-1", Some(replica_owner("web-3")), json!({})),
+            json!({"app": "web"}),
+        ),
+        labeled(
+            pod("api-1", Some(replica_owner("api-1")), json!({})),
+            json!({"app": "api"}),
+        ),
+        pod(
+            "agent-x",
+            Some(
+                json!({"apiVersion": "apps/v1", "kind": "DaemonSet", "name": "agent", "uid": "ds", "controller": true}),
+            ),
+            json!({}),
+        ),
+        pod(
+            "static-n1",
+            Some(
+                json!({"apiVersion": "v1", "kind": "Node", "name": "n1", "uid": "n1", "controller": true}),
+            ),
+            json!({"kubernetes.io/config.mirror": "abc"}),
+        ),
+    ]
+}
+
+fn budget(allowed: i64) -> Value {
+    json!({"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+        "metadata": {"name": "api-pdb", "namespace": "shop"},
+        "spec": {"selector": {"matchLabels": {"app": "api"}}},
+        "status": {"disruptionsAllowed": allowed}})
+}
+
+async fn drain_setup(pods: Vec<Value>, node_cordoned: bool, allowed: i64) -> (ToolContext, Log) {
+    let router: Router = Arc::new(move |method, path, _, _| match (method, path) {
+        ("GET", "/api/v1/nodes/n1") => (200, node(node_cordoned)),
+        ("PATCH", "/api/v1/nodes/n1") => (200, node(true)),
+        ("GET", "/api/v1/pods") => (200, list_of("Pod", pods.clone())),
+        ("GET", "/apis/policy/v1/poddisruptionbudgets") => {
+            (200, list_of("PodDisruptionBudget", vec![budget(allowed)]))
+        }
+        ("POST", p) if p.ends_with("/eviction") => (200, ok_status()),
+        _ => (404, status(404, "not found")),
+    });
+    let (client, log) = fake_api(router).await;
+    (context(client), log)
+}
+
+#[tokio::test]
+async fn a_drain_shows_every_pod_that_goes_and_cordons_then_evicts_once_approved() {
+    let (context, log) = drain_setup(node_pods(), false, 1).await;
+    let (out, proposals) = run(
+        &context,
+        Decision::Rejected,
+        "drain_node",
+        json!({"name": "n1"}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("did not approve"),
+        "{}",
+        out.text
+    );
+    assert!(writes(&log).is_empty());
+    let card = &proposals[0];
+    assert_eq!(card.title, "Drain node n1: cordon, evict 2 Pod(s)");
+    let pods = card
+        .docs
+        .iter()
+        .find(|d| d.label.starts_with("Pods evicted"))
+        .unwrap();
+    assert!(
+        pods.new.contains("shop/web-1 (ReplicaSet web-3)") && pods.new.contains("shop/api-1"),
+        "{}",
+        pods.new
+    );
+    assert!(
+        pods.new.contains("stays: shop/agent-x (DaemonSet)")
+            && pods.new.contains("stays: shop/static-n1 (static Pod)"),
+        "{}",
+        pods.new
+    );
+    assert!(
+        card.docs
+            .iter()
+            .any(|d| d.new.contains("unschedulable: true"))
+    );
+
+    let (out, _) = run(
+        &context,
+        Decision::Approved,
+        "drain_node",
+        json!({"name": "n1"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Eviction accepted for 2 Pod(s)"),
+        "{}",
+        out.text
+    );
+    let writes = writes(&log);
+    assert!(
+        writes[0].starts_with("PATCH /api/v1/nodes/n1"),
+        "cordon first: {writes:?}"
+    );
+    let mut evicted: Vec<&String> = writes.iter().filter(|w| w.contains("/eviction")).collect();
+    evicted.sort();
+    assert_eq!(evicted.len(), 2, "{writes:?}");
+    assert!(
+        evicted[0].contains("pods/api-1/eviction") && evicted[1].contains("pods/web-1/eviction")
+    );
+}
+
+#[tokio::test]
+async fn a_budget_that_allows_nothing_is_on_the_card() {
+    let (context, _) = drain_setup(node_pods(), true, 0).await;
+    let (_, proposals) = run(
+        &context,
+        Decision::Rejected,
+        "drain_node",
+        json!({"name": "n1"}),
+    )
+    .await;
+    assert!(
+        proposals[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("api-pdb allows no disruption")),
+        "{:?}",
+        proposals[0].warnings
+    );
+    assert_eq!(
+        proposals[0].title, "Drain node n1: evict 2 Pod(s)",
+        "already cordoned"
+    );
+}
+
+#[tokio::test]
+async fn bare_pods_and_emptydir_data_block_a_drain_unless_forced() {
+    let mut pods = node_pods();
+    pods.push(pod("bare", None, json!({})));
+    pods.push(with_emptydir(pod(
+        "cache-1",
+        Some(replica_owner("cache")),
+        json!({}),
+    )));
+    let (context, log) = drain_setup(pods, false, 1).await;
+    let (out, proposals) = run(
+        &context,
+        Decision::Approved,
+        "drain_node",
+        json!({"name": "n1"}),
+    )
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("shop/bare has no controller")
+            && out.text.contains("shop/cache-1 uses an emptyDir"),
+        "{}",
+        out.text
+    );
+    assert!(proposals.is_empty() && writes(&log).is_empty());
+
+    let (_, proposals) = run(
+        &context,
+        Decision::Rejected,
+        "drain_node",
+        json!({"name": "n1", "force": true, "delete_emptydir_data": true}),
+    )
+    .await;
+    let card = &proposals[0];
+    assert!(
+        card.warnings
+            .iter()
+            .any(|w| w.contains("bare") && w.contains("gone for good"))
+    );
+    assert!(
+        card.warnings
+            .iter()
+            .any(|w| w.contains("cache-1") && w.contains("emptyDir data is lost"))
+    );
+}
+
+#[tokio::test]
+async fn a_drained_node_with_nothing_left_changes_nothing() {
+    let only_kept = vec![node_pods().remove(2), node_pods().remove(3)];
+    let (context, log) = drain_setup(only_kept, true, 1).await;
+    let (out, proposals) = run(
+        &context,
+        Decision::Approved,
+        "drain_node",
+        json!({"name": "n1"}),
+    )
+    .await;
+    assert!(
+        out.text.contains("already cordoned")
+            || out.text.contains("is cordoned and has no Pods to evict"),
+        "{}",
+        out.text
+    );
+    assert!(proposals.is_empty() && writes(&log).is_empty());
+}

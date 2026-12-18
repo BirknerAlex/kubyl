@@ -182,6 +182,13 @@ pub fn discovery() -> Arc<Discovery> {
                 "applications",
                 &[],
             ),
+            info(
+                "policy",
+                "v1",
+                "PodDisruptionBudget",
+                "poddisruptionbudgets",
+                &[],
+            ),
         ],
         aggregated: true,
     })

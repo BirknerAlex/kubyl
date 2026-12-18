@@ -28,6 +28,7 @@ pub const NAMES: &[&str] = &[
     "trigger_cronjob",
     "suspend_cronjob",
     "resume_cronjob",
+    "drain_node",
 ];
 
 /// The tools for `tools/list`.
@@ -77,6 +78,17 @@ pub fn definitions() -> Vec<Value> {
             node,
             &["name"],
             false,
+        ),
+        tool(
+            "drain_node",
+            "Cordon a node and evict its Pods through the eviction API, which respects PodDisruptionBudgets, like `kubectl drain`. DaemonSet and static Pods stay. The user sees every Pod that goes and any budget that would block, and must approve. Refuses Pods that no controller would recreate and Pods with emptyDir data unless you set `force` / `delete_emptydir_data`.",
+            json!({
+                "name": {"type": "string", "description": "Node name."},
+                "force": {"type": "boolean", "description": "Also evict Pods without a controller (they are gone for good)."},
+                "delete_emptydir_data": {"type": "boolean", "description": "Also evict Pods with emptyDir volumes (their data is lost)."},
+            }),
+            &["name"],
+            true,
         ),
         tool(
             "delete_pod",
@@ -130,6 +142,7 @@ pub(crate) async fn check(
         "trigger_cronjob" => check_trigger(context, args).await,
         "suspend_cronjob" => check_suspend(context, args, true).await,
         "resume_cronjob" => check_suspend(context, args, false).await,
+        "drain_node" => check_drain(context, args).await,
         _ => return None,
     })
 }
@@ -385,26 +398,7 @@ async fn check_pod_removal(
     let action = if evict {
         let (namespace, name) = (namespace.to_string(), name.to_string());
         Action::Run(Job::new(move |client| async move {
-            // Built by hand: kube's `evict` names the delete options `delete_options`, which the
-            // API server doesn't read, so the UID precondition would be dropped.
-            let eviction = json!({
-                "apiVersion": "policy/v1",
-                "kind": "Eviction",
-                "metadata": {"name": name, "namespace": namespace},
-                "deleteOptions": uid.map(|uid| json!({"preconditions": {"uid": uid}})),
-            });
-            let request = http::Request::post(format!(
-                "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
-            ))
-            .header("content-type", "application/json")
-            .body(eviction.to_string().into_bytes())
-            .map_err(|e| e.to_string())?;
-            // The client retries a 429 with a backoff, as kubectl does while a budget blocks;
-            // don't make the agent wait for ever.
-            match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
-                Ok(result) => eviction_outcome(&name, result),
-                Err(_) => Err(blocked_message(&name, "it kept being refused")),
-            }
+            evict_pod_now(client, &namespace, &name, uid).await
         }))
     } else {
         Action::Delete {
@@ -552,6 +546,35 @@ async fn check_suspend(
     ))))
 }
 
+/// Evicts one Pod through the eviction API; `uid` is the Pod the user reviewed.
+async fn evict_pod_now(
+    client: kube::Client,
+    namespace: &str,
+    name: &str,
+    uid: Option<String>,
+) -> Result<String, String> {
+    // Built by hand: kube's `evict` names the delete options `delete_options`, which the API
+    // server doesn't read, so the UID precondition would be dropped.
+    let eviction = json!({
+        "apiVersion": "policy/v1",
+        "kind": "Eviction",
+        "metadata": {"name": name, "namespace": namespace},
+        "deleteOptions": uid.map(|uid| json!({"preconditions": {"uid": uid}})),
+    });
+    let request = http::Request::post(format!(
+        "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
+    ))
+    .header("content-type", "application/json")
+    .body(eviction.to_string().into_bytes())
+    .map_err(|e| e.to_string())?;
+    // The client retries a 429 with a backoff, as kubectl does while a budget blocks; don't make
+    // the agent wait for ever.
+    match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
+        Ok(result) => eviction_outcome(name, result),
+        Err(_) => Err(blocked_message(name, "it kept being refused")),
+    }
+}
+
 fn blocked_message(name: &str, detail: &str) -> String {
     format!(
         "The eviction of {name} was refused: a PodDisruptionBudget doesn't allow it right now ({detail}). Nothing was changed."
@@ -605,4 +628,220 @@ mod tests {
         let replaced = eviction_outcome("a", Err(api(409, "uid mismatch"))).unwrap_err();
         assert!(replaced.contains("replaced"), "{replaced}");
     }
+}
+
+// ----- drain_node -----
+
+/// Whether a label selector (`matchLabels` and `matchExpressions`) selects `labels`.
+fn selector_matches(selector: &Value, labels: &Value) -> bool {
+    let Some(selector) = selector.as_object() else {
+        return false;
+    };
+    let wanted = selector.get("matchLabels").and_then(Value::as_object);
+    let expressions = selector.get("matchExpressions").and_then(Value::as_array);
+    if wanted.is_none_or(|m| m.is_empty()) && expressions.is_none_or(|e| e.is_empty()) {
+        // An empty selector selects everything in the namespace for a budget.
+        return true;
+    }
+    if !wanted
+        .into_iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k) == Some(v))
+    {
+        return false;
+    }
+    expressions.into_iter().flatten().all(|expression| {
+        let key = s(expression, "/key");
+        let value = labels.get(key).and_then(Value::as_str);
+        let values: Vec<&str> = format::array_at(expression, "/values")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        match s(expression, "/operator") {
+            "In" => value.is_some_and(|v| values.contains(&v)),
+            "NotIn" => value.is_none_or(|v| !values.contains(&v)),
+            "Exists" => value.is_some(),
+            "DoesNotExist" => value.is_none(),
+            _ => false,
+        }
+    })
+}
+
+async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, String> {
+    let name = required(args, "name")?;
+    let force = crate::tools::bool_arg(args, "force");
+    let emptydir = crate::tools::bool_arg(args, "delete_emptydir_data");
+    let info = resolve(context, "nodes")?;
+    let live = api_for(client(context)?, info, None)
+        .get(name)
+        .await
+        .map_err(kube_error)?;
+    let cordoned = live
+        .data
+        .pointer("/spec/unschedulable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pods = list(
+        context,
+        "pods",
+        None,
+        kube::api::ListParams::default().fields(&format!("spec.nodeName={name}")),
+    )
+    .await;
+    let budgets = list(
+        context,
+        "poddisruptionbudgets.policy",
+        None,
+        Default::default(),
+    )
+    .await;
+    let (mut evict_list, mut kept, mut blockers, mut warnings) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for pod in &pods {
+        let label = format!(
+            "{}/{}",
+            format::namespace(pod).unwrap_or_default(),
+            format::name(pod)
+        );
+        let phase = s(pod, "/status/phase");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let owners = format::array_at(pod, "/metadata/ownerReferences");
+        let controller = owners
+            .iter()
+            .find(|o| o["controller"].as_bool().unwrap_or(false));
+        if pod["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string() {
+            kept.push(format!("{label} (static Pod)"));
+            continue;
+        }
+        if controller.is_some_and(|c| s(c, "/kind") == "DaemonSet") {
+            kept.push(format!("{label} (DaemonSet)"));
+            continue;
+        }
+        if controller.is_none() && !force {
+            blockers.push(format!("{label} has no controller: evicting it would delete it for good (set `force` to do it anyway)"));
+            continue;
+        }
+        let has_emptydir = format::array_at(pod, "/spec/volumes")
+            .iter()
+            .any(|v| v.get("emptyDir").is_some());
+        if has_emptydir && !emptydir {
+            blockers.push(format!("{label} uses an emptyDir volume: its data would be lost (set `delete_emptydir_data` to do it anyway)"));
+            continue;
+        }
+        if controller.is_none() {
+            warnings.push(format!("{label} has no controller and is gone for good."));
+        }
+        if has_emptydir {
+            warnings.push(format!("{label}: its emptyDir data is lost."));
+        }
+        let labels = &pod["metadata"]["labels"];
+        for budget in budgets
+            .iter()
+            .filter(|b| format::namespace(b) == format::namespace(pod))
+        {
+            if selector_matches(&budget["spec"]["selector"], labels)
+                && budget["status"]["disruptionsAllowed"].as_i64().unwrap_or(1) <= 0
+            {
+                warnings.push(format!(
+                    "PodDisruptionBudget {} allows no disruption right now: evicting {label} will wait or fail.",
+                    format::name(budget)
+                ));
+            }
+        }
+        let owner = controller.map_or("no controller".to_string(), |c| {
+            format!("{} {}", s(c, "/kind"), s(c, "/name"))
+        });
+        evict_list.push((
+            format::namespace(pod).unwrap_or_default().to_string(),
+            format::name(pod).to_string(),
+            pod["metadata"]["uid"].as_str().map(String::from),
+            format!("{label} ({owner})"),
+        ));
+    }
+    if !blockers.is_empty() {
+        return Err(format!(
+            "Node {name} can't be drained as asked:\n- {}",
+            blockers.join("\n- ")
+        ));
+    }
+    if evict_list.is_empty() && cordoned {
+        return Ok(Checked::Nothing(format!(
+            "Nothing would change: node {name} is cordoned and has no Pods to evict ({} stay).",
+            kept.len()
+        )));
+    }
+    let mut proposal = proposal(
+        context,
+        format!(
+            "Drain node {name}: {}evict {} Pod(s)",
+            if cordoned { "" } else { "cordon, " },
+            evict_list.len()
+        ),
+    )?;
+    proposal.warnings.push("The evicted Pods are recreated on other nodes by their controllers; their workloads may be briefly degraded.".into());
+    proposal.warnings.extend(warnings);
+    let mut listing = String::new();
+    for (_, _, _, line) in &evict_list {
+        listing.push_str(&format!("- {line}\n"));
+    }
+    for line in &kept {
+        listing.push_str(&format!("  stays: {line}\n"));
+    }
+    proposal.docs.push(ChangeDoc {
+        label: format!("node {name}"),
+        old: Some(format!("spec:\n  unschedulable: {cordoned}\n")),
+        new: format!("spec:\n  unschedulable: true\n"),
+    });
+    proposal.docs.push(ChangeDoc {
+        label: format!("Pods evicted ({})", evict_list.len()),
+        old: Some(String::new()),
+        new: listing,
+    });
+    let (resource, node) = (store::api_resource(info), name.to_string());
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Run(Job::new(move |client| async move {
+            if !cordoned {
+                let api: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
+                api.patch(
+                    &node,
+                    &kube::api::PatchParams::default(),
+                    &kube::api::Patch::Merge(json!({"spec": {"unschedulable": true}})),
+                )
+                .await
+                .map_err(|e| format!("Cordoning {node} failed: {}", kube_error(e)))?;
+            }
+            // All at once: each waits at most EVICTION_WAIT for its budget.
+            let results = futures::future::join_all(evict_list.into_iter().map(
+                |(namespace, pod, uid, _)| {
+                    let client = client.clone();
+                    async move {
+                        let outcome = evict_pod_now(client, &namespace, &pod, uid).await;
+                        (format!("{namespace}/{pod}"), outcome)
+                    }
+                },
+            ))
+            .await;
+            let (mut done, mut failed) = (0, Vec::new());
+            for (pod, outcome) in results {
+                match outcome {
+                    Ok(_) => done += 1,
+                    Err(message) => failed.push(format!("{pod}: {message}")),
+                }
+            }
+            let summary = format!(
+                "Node {node} is cordoned. Eviction accepted for {done} Pod(s); they terminate and are recreated elsewhere (node_status shows what is left)."
+            );
+            if failed.is_empty() {
+                Ok(summary)
+            } else {
+                Err(format!(
+                    "{summary}\nNot evicted:\n- {}",
+                    failed.join("\n- ")
+                ))
+            }
+        })),
+    ))))
 }
