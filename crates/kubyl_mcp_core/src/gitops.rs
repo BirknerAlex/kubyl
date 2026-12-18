@@ -207,7 +207,7 @@ async fn gitops_status(context: &ToolContext, args: &Value) -> Result<String, St
                 s(&app, "/status/sync/status"),
                 s(&app, "/status/health/status"),
             );
-            let problem = sync != "Synced" || !matches!(health, "Healthy" | "");
+            let problem = sync != "Synced" || !matches!(health, "Healthy" | "Progressing" | "");
             rows.push((
                 problem,
                 format!(

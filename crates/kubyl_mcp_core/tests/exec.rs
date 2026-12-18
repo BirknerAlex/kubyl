@@ -156,7 +156,8 @@ async fn a_failing_command_is_a_result_with_its_exit_code_and_stderr() {
 #[tokio::test]
 async fn credential_like_lines_of_an_environment_dump_are_masked() {
     let (context, _) = setup(|_, _| ExecReply {
-        stdout: "PATH=/usr/bin\nDB_PASSWORD=hunter2\nAPI_TOKEN=abc123\nREGION=eu\n".into(),
+        stdout: "PATH=/usr/bin\nPWD=/app\nDB_PASSWORD=hunter2\nAPI_TOKEN=abc123\nREGION=eu\n"
+            .into(),
         ..ExecReply::default()
     })
     .await;

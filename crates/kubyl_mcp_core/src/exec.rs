@@ -295,6 +295,8 @@ fn mask_env_lines(text: &str) -> String {
             Some((name, value))
                 if !value.is_empty()
                     && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && name != "PWD"
+                    && name != "OLDPWD"
                     && redact::is_credential_name(name) =>
             {
                 format!("{name}={}", redact::MASK)

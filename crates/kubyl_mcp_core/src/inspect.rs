@@ -415,7 +415,7 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                     findings.push(format!("{cname} was killed (exit 137: SIGKILL, often the OOM killer or a failed liveness probe)."));
                 } else if code != 0 {
                     findings.push(format!(
-                        "{cname} last exited with code {code} ({reason}); the previous logs below say why."
+                        "{cname} last exited with code {code} ({reason}); the previous logs above say why."
                     ));
                 }
             }
