@@ -70,6 +70,11 @@ async fn rig() -> Rig {
             vec![("content-type".into(), "image/png".into())],
             vec![0xff, 0xd8, 0x00],
         ),
+        "/metrics" => (
+            200,
+            vec![("content-type".into(), "text/plain".into())],
+            metrics().into_bytes(),
+        ),
         "/cookie" => (
             200,
             vec![("set-cookie".into(), "session=hunter2".into())],
@@ -475,4 +480,124 @@ async fn a_pod_with_a_self_signed_certificate_is_reached_without_verification() 
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.contains("secure hello"), "{}", out.text);
     assert!(reach.asked.lock()[0].https);
+}
+
+/// What an exporter's `/metrics` looks like: thousands of lines.
+fn metrics() -> String {
+    (0..12000)
+        .map(|i| format!("metric_{i}{{pod=\"web-{}\"}} {i}\n", i % 7))
+        .collect()
+}
+
+/// The body of one answer: after the headers, before the page footer.
+fn page_body(answer: &str) -> &str {
+    let body = answer
+        .split_once("\n\n")
+        .expect("headers, a blank line, the body")
+        .1;
+    body.split("\n[bytes ").next().unwrap()
+}
+
+fn next_offset(answer: &str) -> Option<usize> {
+    let rest = answer.split("offset=").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[tokio::test]
+async fn a_long_answer_comes_in_pages_that_add_up_to_the_whole_body() {
+    let rig = rig().await;
+    let mut context = rig.context.clone();
+    context.max_output = 16 * 1024;
+    let expected = metrics();
+    assert!(expected.len() > 200_000, "a body far over one page");
+
+    let (mut offset, mut collected, mut pages) = (0usize, String::new(), 0);
+    loop {
+        let out = tools::call(
+            &context,
+            "http_request",
+            &request(json!({"port": 8080, "path": "/metrics", "offset": offset})),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.len() <= 16 * 1024,
+            "a page fits the limit: {} bytes",
+            out.text.len()
+        );
+        assert!(
+            !out.text.contains("more bytes not shown"),
+            "the generic cut never kicks in: {}",
+            &out.text[out.text.len() - 200..]
+        );
+        collected.push_str(page_body(&out.text));
+        pages += 1;
+        match next_offset(&out.text) {
+            Some(next) => {
+                assert!(next > offset, "every page moves on");
+                offset = next;
+            }
+            None => break,
+        }
+        assert!(pages < 100);
+    }
+    assert!(pages > 10, "{pages} pages");
+    assert_eq!(collected, expected, "no byte lost or repeated");
+}
+
+#[tokio::test]
+async fn grep_keeps_only_the_matching_lines_and_pages_what_remains() {
+    let rig = rig().await;
+    let mut context = rig.context.clone();
+    context.max_output = 16 * 1024;
+    let out = tools::call(
+        &context,
+        "http_request",
+        &request(json!({"port": 8080, "path": "/metrics", "grep": "^METRIC_(7|42|11999)\\{"})),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("[grep: 3 of 12000 lines match]"),
+        "{}",
+        out.text
+    );
+    let body = page_body(&out.text).split_once("lines match]\n").unwrap().1;
+    assert_eq!(body.lines().count(), 3, "{body}");
+    assert!(body.contains("metric_11999{pod=\"web-1\"} 11999"), "{body}");
+    assert!(
+        !out.text.contains("next page"),
+        "everything fitted: {}",
+        out.text
+    );
+
+    // A grep that still matches a lot pages, and the footer says to keep the grep.
+    let out = tools::call(
+        &context,
+        "http_request",
+        &request(json!({"port": 8080, "path": "/metrics", "grep": "web-3"})),
+    )
+    .await;
+    assert!(
+        out.text.contains("next page: offset=") && out.text.contains("with the same grep"),
+        "{}",
+        &out.text[out.text.len() - 200..]
+    );
+}
+
+#[tokio::test]
+async fn a_bad_grep_or_offset_is_refused_before_a_forward_opens() {
+    let rig = rig().await;
+    for args in [
+        request(json!({"port": 8080, "grep": "(unclosed"})),
+        request(json!({"port": 8080, "offset": -1})),
+        request(json!({"port": 8080, "offset": "far"})),
+    ] {
+        let out = tools::call(&rig.context, "http_request", &args).await;
+        assert!(out.is_error, "{args}: {}", out.text);
+    }
+    assert!(rig.reach.asked.lock().is_empty());
 }

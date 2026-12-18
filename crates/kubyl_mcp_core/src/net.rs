@@ -33,8 +33,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::approval::{ChangeDoc, Proposal};
 use crate::tools::{ToolContext, client, required, str_arg};
 
-/// Most response bytes read; the rest is dropped and the answer says so.
-pub const MAX_RESPONSE: usize = 1 << 20;
+/// Most response bytes read; the rest is dropped and the answer says so. A page of it goes back
+/// to the agent (see [`View`]); `grep` and `offset` reach the rest.
+pub const MAX_RESPONSE: usize = 8 << 20;
 /// Most request body bytes.
 pub const MAX_REQUEST: usize = 256 << 10;
 /// How long one request may take once the forward listens.
@@ -102,6 +103,8 @@ pub fn definitions() -> Vec<Value> {
                     "path": {"type": "string", "description": "Path and query, starting with `/`. Default `/`."},
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Request headers."},
                     "body": {"type": "string", "description": "Request body (at most 256 KiB)."},
+                    "grep": {"type": "string", "description": "Only the body lines that match this regular expression (case-insensitive), e.g. `^kube_pod_status_phase|^up\\b`. Use it on big answers such as /metrics."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Skip this many bytes of the (filtered) body: the next page of a long answer."},
                     "scheme": {"type": "string", "enum": ["http", "https"], "description": "Default: guessed from the port."},
                 },
                 "required": ["kind", "name"],
@@ -186,6 +189,48 @@ pub(crate) struct Prepared {
     https: bool,
     /// The name sent to the server as the TLS server name (SNI).
     tls_name: String,
+    /// Which part of the body goes back.
+    view: View,
+}
+
+/// Which part of the response body the agent gets. An answer can be far bigger than a tool
+/// result may be (a Prometheus exporter's `/metrics` is easily 1 MB), so the body is filtered
+/// with `grep` and cut into pages of `budget` bytes, and the answer says where the next page
+/// starts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct View {
+    grep: Option<regex::Regex>,
+    offset: usize,
+    /// About how many bytes one answer may have, headers included.
+    budget: usize,
+}
+
+impl View {
+    pub(crate) fn parse(args: &Value, max_output: usize) -> Result<Self, String> {
+        let grep = match str_arg(args, "grep") {
+            Some(pattern) => Some(
+                regex::RegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| format!("`grep` isn't a valid regular expression: {e}"))?,
+            ),
+            None => None,
+        };
+        let offset = match args.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("`offset` is a number of bytes (0 or more).")?,
+        };
+        Ok(Self {
+            grep,
+            offset,
+            budget: max_output.max(1024),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +363,7 @@ fn pick_port(
 
 pub(crate) async fn prepare(context: &ToolContext, args: &Value) -> Result<Prepared, String> {
     let request = parse_request(args)?;
+    let view = View::parse(args, context.max_output)?;
     let (resource, namespace, name) = target_of(context, args)?;
     let reach = context
         .reach
@@ -396,6 +442,7 @@ pub(crate) async fn prepare(context: &ToolContext, args: &Value) -> Result<Prepa
         label,
         https,
         tls_name,
+        view,
     })
 }
 
@@ -464,7 +511,7 @@ impl Prepared {
                 )
             })?
             .map_err(|e| format!("The request to {} failed: {e}", self.label))?;
-        Ok(response.render(self.request.method == Method::HEAD))
+        Ok(response.render(self.request.method == Method::HEAD, &self.view))
     }
 }
 
@@ -490,7 +537,7 @@ pub(crate) struct Response {
 }
 
 impl Response {
-    fn render(&self, head: bool) -> String {
+    fn render(&self, head: bool, view: &View) -> String {
         let mut out = format!("HTTP {} {}\n", self.status, self.reason);
         for (name, value) in &self.headers {
             if HIDDEN_RESPONSE_HEADERS.contains(&name.as_str()) {
@@ -507,8 +554,12 @@ impl Response {
             out.push_str("[empty body]\n");
             return out;
         }
-        match std::str::from_utf8(&self.body) {
-            Ok(text) => out.push_str(text),
+        // A body cut at the read limit may end inside a character.
+        let text = match std::str::from_utf8(&self.body) {
+            Ok(text) => text,
+            Err(err) if self.truncated && err.error_len().is_none() => {
+                std::str::from_utf8(&self.body[..err.valid_up_to()]).unwrap_or_default()
+            }
             Err(_) => {
                 let kind = self
                     .headers
@@ -516,12 +567,66 @@ impl Response {
                     .find(|(n, _)| n == "content-type")
                     .map_or("unknown type", |(_, v)| v.as_str());
                 write!(out, "[binary body, {} bytes, {kind}]", self.body.len()).ok();
+                return out;
             }
+        };
+        let filtered;
+        let mut note = String::new();
+        let text = match &view.grep {
+            Some(pattern) => {
+                let total = text.lines().count();
+                let kept: Vec<&str> = text.lines().filter(|line| pattern.is_match(line)).collect();
+                note = format!("[grep: {} of {total} lines match]\n", kept.len());
+                filtered = kept.join("\n");
+                filtered.as_str()
+            }
+            None => text,
+        };
+        // One page: what fits the budget, cut at a line end when there is one.
+        let room = view
+            .budget
+            .saturating_sub(out.len() + note.len() + 320)
+            .max(512);
+        let mut start = view.offset.min(text.len());
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = (start + room).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < text.len()
+            && let Some(newline) = text[start..end].rfind('\n')
+            && newline > 0
+        {
+            end = start + newline + 1;
+        }
+        out.push_str(&note);
+        out.push_str(&text[start..end]);
+        if end < text.len() || start > 0 {
+            write!(
+                out,
+                "\n[bytes {start}-{end} of {}{}]",
+                text.len(),
+                if end < text.len() {
+                    format!(
+                        "; the next page: offset={end}{}; or narrow it with `grep`",
+                        if view.grep.is_some() {
+                            " with the same grep"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    String::new()
+                }
+            )
+            .ok();
         }
         if self.truncated {
             write!(
                 out,
-                "\n[more than {MAX_RESPONSE} bytes; the rest was dropped]"
+                "\n[the answer was read only up to {MAX_RESPONSE} bytes; the rest was dropped]"
             )
             .ok();
         }
@@ -767,7 +872,7 @@ mod tests {
             body: vec![0xff, 0xfe],
             truncated: false,
         };
-        let text = response.render(false);
+        let text = response.render(false, &View::default());
         assert!(text.contains("set-cookie: [hidden]"), "{text}");
         assert!(!text.contains("abc"));
         assert!(text.contains("[binary body, 2 bytes, application/octet-stream]"));
