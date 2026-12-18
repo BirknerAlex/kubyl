@@ -31,7 +31,7 @@ Today's tools read objects and make five kinds of change. Agents (threads and ou
   - Every other method (`POST`, `PUT`, `PATCH`, `DELETE`, …) needs the writes switch on *and* the user's approval of that request; refused on read-only clusters.
   - The gate works on the method and doesn't judge endpoints. A `GET` that changes state (e.g. Prometheus `/-/reload`) is a defect of the target, not of Kubyl (decided).
 - **Approval card** shows method, full URL (cluster, target, port, path, query), headers and body **unmasked**; the response goes back masked.
-- **Output:** status line, selected response headers, body as text; binary bodies summarised (type, size). Limits: 8 MiB read, 256 KiB request, 30 s; the answer comes in pages of the tool-output limit (`offset`), and `grep` keeps only matching lines.
+- **Output:** status line, selected response headers, body as text; binary bodies summarised (type, size). Limits: 8 MiB read, 256 KiB request, 30 s; the answer comes in pages of the tool-output limit (`offset`), and `grep` keeps only matching lines; `duplicates` (series occurring twice), `count_by` (a ranked count per regex match), `head` and `tail` answer questions about the whole body without paging.
 - **TLS:** `scheme` argument (`http`/`https`), default from `resolve::http_kind`. Certificates are **never verified** (decided): the connection runs through the API server's authenticated port-forward to a workload inside the cluster, where certificates are self-signed or private and rarely match `127.0.0.1` or a Pod IP.
 - **Pods vs Services:** a Pod forward bypasses the Service and reaches admin and debug ports (pprof, Envoy admin, JMX). That's intended; reads are free, everything else is approved.
 

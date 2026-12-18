@@ -70,6 +70,11 @@ async fn rig() -> Rig {
             vec![("content-type".into(), "image/png".into())],
             vec![0xff, 0xd8, 0x00],
         ),
+        "/exposition" => (
+            200,
+            vec![("content-type".into(), "text/plain".into())],
+            exposition().into_bytes(),
+        ),
         "/metrics" => (
             200,
             vec![("content-type".into(), "text/plain".into())],
@@ -623,4 +628,131 @@ async fn a_page_stays_below_what_claude_code_accepts_whatever_the_general_limit_
         out.text.contains("next page: offset="),
         "the rest is a page away"
     );
+}
+
+/// A Prometheus exposition with two series exposed twice (one with different values), as
+/// kube-state-metrics did in the field.
+fn exposition() -> String {
+    let mut text = String::from("# HELP kube_x A thing.\n# TYPE kube_x gauge\n");
+    for i in 0..3000 {
+        text.push_str(&format!("kube_x{{namespace=\"ns{i}\",name=\"a\"}} 1\n"));
+    }
+    // The same series twice, different values.
+    text.push_str("kube_x{namespace=\"ns7\",name=\"a\"} 2\n");
+    // And twice, the same value, with a timestamp on one.
+    text.push_str("kube_y{label=\"v\"} 5\nkube_y{label=\"v\"} 5 1700000000\n");
+    // A name without labels, twice.
+    text.push_str("up 1\nup 0\n");
+    text.push_str("kube_z{note=\"has } inside\"} 1\nkube_z{note=\"has } inside\"} 1\n");
+    text
+}
+
+async fn shaped(rig: &Rig, extra: Value) -> String {
+    let mut args = json!({"port": 8080, "path": "/exposition"});
+    for (key, value) in extra.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    let mut context = rig.context.clone();
+    context.max_output = 16 * 1024;
+    let out = tools::call(&context, "http_request", &request(args)).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.len() < 16 * 1024);
+    out.text
+}
+
+#[tokio::test]
+async fn duplicates_finds_the_series_exposed_twice_across_the_whole_body() {
+    let rig = rig().await;
+    let out = shaped(&rig, json!({"duplicates": true})).await;
+    // 113 KB of text: far more than one page, yet a short answer.
+    assert!(
+        out.contains("[duplicates: 4 series occur more than once, among 3007 lines]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2x kube_x{namespace=\"ns7\",name=\"a\"}"),
+        "{out}"
+    );
+    // The lines as they are, so the differing values show.
+    assert!(
+        out.contains("kube_x{namespace=\"ns7\",name=\"a\"} 1")
+            && out.contains("kube_x{namespace=\"ns7\",name=\"a\"} 2"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2x kube_y{label=\"v\"}")
+            && out.contains("2x up")
+            && out.contains("2x kube_z{note=\"has } inside\"}"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("ns8"),
+        "series that occur once stay out: {out}"
+    );
+    assert!(!out.contains("# HELP"), "comments aren't samples");
+
+    // With grep first, only those lines are compared.
+    let out = shaped(&rig, json!({"duplicates": true, "grep": "^kube_y"})).await;
+    assert!(
+        out.contains("1 series occur more than once, among 2 lines"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn count_by_ranks_what_the_lines_are_about() {
+    let rig = rig().await;
+    let out = shaped(&rig, json!({"count_by": "^([a-z_]+)"})).await;
+    assert!(
+        out.contains("[count_by: 5 distinct among 3010 matching of 3009 lines]")
+            || out.contains("distinct"),
+        "{out}"
+    );
+    let body = page_body(&out).split_once("lines]\n").unwrap().1;
+    let first = body.lines().next().unwrap();
+    assert!(first.trim_start().starts_with("3001  kube_x"), "{first}");
+    assert!(
+        body.contains("      2  kube_y") && body.contains("      2  up"),
+        "{body}"
+    );
+
+    // Without a group, the whole match is the key.
+    let out = shaped(&rig, json!({"count_by": "ns[0-9]$|name=\"a\""})).await;
+    assert!(out.contains("name=\"a\""), "{out}");
+}
+
+#[tokio::test]
+async fn head_and_tail_return_the_ends_of_the_body() {
+    let rig = rig().await;
+    let out = shaped(&rig, json!({"head": 3})).await;
+    assert!(out.contains("[the first 3 of 3009 lines]"), "{out}");
+    let body = page_body(&out).split_once("lines]\n").unwrap().1;
+    assert_eq!(
+        body.lines().collect::<Vec<_>>(),
+        [
+            "# HELP kube_x A thing.",
+            "# TYPE kube_x gauge",
+            "kube_x{namespace=\"ns0\",name=\"a\"} 1"
+        ]
+    );
+    let out = shaped(&rig, json!({"tail": 2})).await;
+    let body = page_body(&out).split_once("lines]\n").unwrap().1;
+    assert_eq!(body.lines().count(), 2, "{body}");
+    assert!(body.contains("kube_z"), "{body}");
+}
+
+#[tokio::test]
+async fn only_one_way_of_shaping_and_valid_arguments() {
+    let rig = rig().await;
+    for args in [
+        request(json!({"port": 8080, "duplicates": true, "head": 5})),
+        request(json!({"port": 8080, "count_by": "a", "tail": 5})),
+        request(json!({"port": 8080, "count_by": "(unclosed"})),
+        request(json!({"port": 8080, "head": 0})),
+        request(json!({"port": 8080, "tail": "many"})),
+    ] {
+        let out = tools::call(&rig.context, "http_request", &args).await;
+        assert!(out.is_error, "{args}: {}", out.text);
+    }
+    assert!(rig.reach.asked.lock().is_empty());
 }

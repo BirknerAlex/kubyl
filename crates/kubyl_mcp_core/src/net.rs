@@ -106,6 +106,10 @@ pub fn definitions() -> Vec<Value> {
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Request headers."},
                     "body": {"type": "string", "description": "Request body (at most 256 KiB)."},
                     "grep": {"type": "string", "description": "Only the body lines that match this regular expression (case-insensitive), e.g. `^kube_pod_status_phase|^up\\b`. Use it on big answers such as /metrics."},
+                    "duplicates": {"type": "boolean", "description": "Only the lines that occur more than once (Prometheus samples count as the same when all but the value is), with how often. For finding a series exposed twice."},
+                    "count_by": {"type": "string", "description": "Count the lines per match of this regular expression (its first group, else the whole match), most frequent first, e.g. `^([a-z_]+)` for series per metric name."},
+                    "head": {"type": "integer", "minimum": 1, "description": "Only the first lines."},
+                    "tail": {"type": "integer", "minimum": 1, "description": "Only the last lines."},
                     "offset": {"type": "integer", "minimum": 0, "description": "Skip this many bytes of the (filtered) body: the next page of a long answer."},
                     "scheme": {"type": "string", "enum": ["http", "https"], "description": "Default: guessed from the port."},
                 },
@@ -205,6 +209,23 @@ pub(crate) struct View {
     offset: usize,
     /// About how many bytes one answer may have, headers included.
     budget: usize,
+    /// What to do with the lines after `grep`, instead of returning them.
+    shape: Shape,
+}
+
+/// A way to reduce a long body to what the agent asked about, on Kubyl's side, where the whole
+/// body is at hand (pages of it can't be compared with each other).
+#[derive(Clone, Debug, Default)]
+enum Shape {
+    #[default]
+    Lines,
+    /// Only the lines that occur more than once; a Prometheus sample line is the same series
+    /// when everything but its value (and timestamp) is.
+    Duplicates,
+    /// How often each match occurs, most frequent first.
+    CountBy(regex::Regex),
+    Head(usize),
+    Tail(usize),
 }
 
 impl View {
@@ -227,7 +248,52 @@ impl View {
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or("`offset` is a number of bytes (0 or more).")?,
         };
+        let regex = |key: &str| -> Result<Option<regex::Regex>, String> {
+            match str_arg(args, key) {
+                Some(pattern) => regex::RegexBuilder::new(pattern)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map(Some)
+                    .map_err(|e| format!("`{key}` isn't a valid regular expression: {e}")),
+                None => Ok(None),
+            }
+        };
+        let lines = |key: &str| -> Result<Option<usize>, String> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                    .filter(|n| *n > 0)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(Some)
+                    .ok_or_else(|| format!("`{key}` is a number of lines (1 or more).")),
+            }
+        };
+        let duplicates = args
+            .get("duplicates")
+            .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_str() == Some("true"));
+        let (count_by, head, tail) = (regex("count_by")?, lines("head")?, lines("tail")?);
+        let chosen = usize::from(duplicates)
+            + usize::from(count_by.is_some())
+            + usize::from(head.is_some())
+            + usize::from(tail.is_some());
+        if chosen > 1 {
+            return Err("Use only one of `duplicates`, `count_by`, `head` and `tail`.".into());
+        }
+        let shape = if duplicates {
+            Shape::Duplicates
+        } else if let Some(pattern) = count_by {
+            Shape::CountBy(pattern)
+        } else if let Some(n) = head {
+            Shape::Head(n)
+        } else if let Some(n) = tail {
+            Shape::Tail(n)
+        } else {
+            Shape::Lines
+        };
         Ok(Self {
+            shape,
             grep,
             offset,
             // Claude Code refuses an MCP answer over about 25k tokens and saves it to a file
@@ -587,6 +653,14 @@ impl Response {
             }
             None => text,
         };
+        let shaped;
+        let text = match shape(text, &view.shape, &mut note) {
+            Some(result) => {
+                shaped = result;
+                shaped.as_str()
+            }
+            None => text,
+        };
         // One page: what fits the budget, cut at a line end when there is one.
         let room = view
             .budget
@@ -636,6 +710,120 @@ impl Response {
             .ok();
         }
         out
+    }
+}
+
+/// The key two sample lines share when they are the same series: everything up to the closing
+/// brace of the labels (`name{a="1"}`), or the name alone; any other line is its own key.
+fn series_key(line: &str) -> &str {
+    let trimmed = line.trim_end();
+    let name_end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(trimmed.len());
+    if name_end == 0 {
+        return trimmed;
+    }
+    let rest = &trimmed[name_end..];
+    if rest.starts_with('{') {
+        // The labels can hold `}` inside a quoted value; the sample's value follows the last one.
+        return match trimmed.rfind('}') {
+            Some(close) if trimmed[close + 1..].trim_start().split_whitespace().count() <= 2 => {
+                &trimmed[..=close]
+            }
+            _ => trimmed,
+        };
+    }
+    // `name value [timestamp]`
+    if rest.starts_with(char::is_whitespace) && rest.split_whitespace().count() <= 2 {
+        return &trimmed[..name_end];
+    }
+    trimmed
+}
+
+/// `text` reduced as `shape` says, or `None` for all of it. Adds a line about what was done to
+/// `note`.
+fn shape(text: &str, shape: &Shape, note: &mut String) -> Option<String> {
+    use std::collections::HashMap;
+    let lines = || text.lines();
+    match shape {
+        Shape::Lines => None,
+        Shape::Head(n) => {
+            note.push_str(&format!("[the first {n} of {} lines]\n", lines().count()));
+            Some(lines().take(*n).collect::<Vec<_>>().join("\n"))
+        }
+        Shape::Tail(n) => {
+            let total = lines().count();
+            note.push_str(&format!("[the last {n} of {total} lines]\n"));
+            Some(
+                lines()
+                    .skip(total.saturating_sub(*n))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        Shape::Duplicates => {
+            let mut order: Vec<&str> = Vec::new();
+            let mut seen: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut counted = 0;
+            for line in lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+                counted += 1;
+                let entry = seen.entry(series_key(line)).or_default();
+                if entry.is_empty() {
+                    order.push(series_key(line));
+                }
+                entry.push(line);
+            }
+            let mut groups: Vec<(&str, &Vec<&str>)> = order
+                .iter()
+                .filter_map(|key| seen.get(key).filter(|v| v.len() > 1).map(|v| (*key, v)))
+                .collect();
+            groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+            note.push_str(&format!(
+                "[duplicates: {} series occur more than once, among {counted} lines]\n",
+                groups.len()
+            ));
+            let mut out = String::new();
+            for (key, same) in groups.iter().take(200) {
+                writeln!(out, "{}x {key}", same.len()).ok();
+                // The lines as they are, so differing values show.
+                for line in same.iter().take(4) {
+                    writeln!(out, "    {line}").ok();
+                }
+            }
+            if groups.len() > 200 {
+                writeln!(out, "[{} more groups not shown]", groups.len() - 200).ok();
+            }
+            Some(out)
+        }
+        Shape::CountBy(pattern) => {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let (mut matched, mut total) = (0, 0);
+            for line in lines() {
+                total += 1;
+                if let Some(found) = pattern.captures(line) {
+                    matched += 1;
+                    let key = found
+                        .get(1)
+                        .or_else(|| found.get(0))
+                        .map_or("", |m| m.as_str());
+                    *counts.entry(key.to_string()).or_default() += 1;
+                }
+            }
+            let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            note.push_str(&format!(
+                "[count_by: {} distinct among {matched} matching of {total} lines]\n",
+                ranked.len()
+            ));
+            let mut out = String::new();
+            for (key, count) in ranked.iter().take(200) {
+                writeln!(out, "{count:>7}  {key}").ok();
+            }
+            if ranked.len() > 200 {
+                writeln!(out, "[{} more not shown]", ranked.len() - 200).ok();
+            }
+            Some(out)
+        }
     }
 }
 
@@ -863,6 +1051,25 @@ mod tests {
         assert!(pick(Some(json!("nope")), "pods").is_err());
         assert!(pick(Some(json!(0)), "pods").is_err());
         assert!(pick_port(&[], None, "pods", "x").is_err());
+    }
+
+    #[test]
+    fn series_are_the_same_when_all_but_the_value_is() {
+        assert_eq!(series_key("kube_x{a=\"1\"} 5"), "kube_x{a=\"1\"}");
+        assert_eq!(
+            series_key("kube_x{a=\"1\"} 5 1700000000"),
+            "kube_x{a=\"1\"}"
+        );
+        assert_eq!(series_key("up 1"), "up");
+        assert_eq!(series_key("up 1 1700000000"), "up");
+        assert_eq!(
+            series_key("kube_z{note=\"has } inside\"} 1"),
+            "kube_z{note=\"has } inside\"}"
+        );
+        // Not a sample line: the line itself.
+        assert_eq!(series_key("some free text here"), "some free text here");
+        assert_eq!(series_key("{just: json}"), "{just: json}");
+        assert_eq!(series_key("plain"), "plain");
     }
 
     #[test]
