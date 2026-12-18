@@ -177,10 +177,15 @@ pub(crate) enum Action {
     Run(Job),
 }
 
+type JobRun =
+    Box<dyn FnOnce(Option<kube::Client>) -> BoxFuture<'static, Result<String, String>> + Send>;
+
 /// What an approved change does, for tools that bring their own action.
 pub struct Job(
-    Box<dyn FnOnce(kube::Client) -> BoxFuture<'static, Result<String, String>> + Send>,
+    JobRun,
     Option<Duration>,
+    /// Needs no cluster connection (an application setting).
+    bool,
 );
 
 impl Job {
@@ -190,7 +195,20 @@ impl Job {
         F: FnOnce(kube::Client) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        Self(Box::new(move |client| Box::pin(run(client))), Some(limit))
+        Self(
+            Box::new(move |client| Box::pin(with_client(client, run))),
+            Some(limit),
+            false,
+        )
+    }
+
+    /// An action that doesn't touch the cluster, so it runs even without a connection.
+    pub fn local<F, Fut>(run: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(Box::new(move |_| Box::pin(run())), None, true)
     }
 
     pub fn new<F, Fut>(run: F) -> Self
@@ -198,7 +216,22 @@ impl Job {
         F: FnOnce(kube::Client) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        Self(Box::new(move |client| Box::pin(run(client))), None)
+        Self(
+            Box::new(move |client| Box::pin(with_client(client, run))),
+            None,
+            false,
+        )
+    }
+}
+
+async fn with_client<F, Fut>(client: Option<kube::Client>, run: F) -> Result<String, String>
+where
+    F: FnOnce(kube::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    match client {
+        Some(client) => run(client).await,
+        None => Err("The cluster isn't connected in Kubyl.".into()),
     }
 }
 
@@ -272,9 +305,14 @@ async fn change(
         }
     }
     recheck()?;
-    let client = client(context)?;
+    let local = matches!(&action, Action::Run(Job(_, _, true)));
+    let client = if local {
+        client(context).ok()
+    } else {
+        Some(client(context)?)
+    };
     let limit = match &action {
-        Action::Run(Job(_, Some(limit))) => *limit,
+        Action::Run(Job(_, Some(limit), _)) => *limit,
         _ => STEP_TIMEOUT,
     };
     tokio::time::timeout(limit, execute(client, action))
@@ -836,9 +874,14 @@ async fn check_restart(context: &ToolContext, args: &Value) -> Result<Checked, S
 
 // ----- acting -----
 
-async fn execute(client: kube::Client, action: Action) -> Result<String, String> {
+async fn execute(client: Option<kube::Client>, action: Action) -> Result<String, String> {
+    let action = match action {
+        Action::Run(job) => return (job.0)(client).await,
+        other => other,
+    };
+    let client = client.ok_or("The cluster isn't connected in Kubyl.")?;
     match action {
-        Action::Run(job) => (job.0)(client).await,
+        Action::Run(_) => unreachable!("a job returned above"),
         Action::Apply(docs) => {
             let mut lines = Vec::new();
             let mut failed = false;

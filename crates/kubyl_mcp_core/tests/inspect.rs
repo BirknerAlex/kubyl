@@ -191,7 +191,7 @@ fn router() -> Router {
                 "EndpointSlice",
                 vec![json!({
                 "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "metadata": {"name": "web-x", "namespace": "shop"},
-                "endpoints": [{"conditions": {"ready": true}}, {"conditions": {"ready": false}}]})],
+                "endpoints": [{"conditions": {"ready": true}}, {"conditions": {"ready": false}, "targetRef": {"kind": "Pod", "name": "web-abc-1"}}]})],
             )),
             "/api/v1/namespaces/shop/events" if !query.contains("pod-uid") => {
                 answer(list_of("Event", vec![]))
@@ -359,7 +359,11 @@ async fn related_resources_follow_services_endpoints_and_ingresses() {
         text.contains("Services selecting it: service web (ClusterIP), ingress web"),
         "{text}"
     );
-    assert!(text.contains("the Pod isn't Running"), "{text}");
+    // Membership comes from the EndpointSlices, whatever the Pod's own status says.
+    assert!(
+        text.contains("Endpoint membership: web: endpoint, not ready"),
+        "{text}"
+    );
 
     let text = call(
         &context,
@@ -430,4 +434,26 @@ async fn a_node_shows_pressure_cordon_taints_and_what_its_pods_request() {
     assert!(text.contains("CPU requests are above 90%"), "{text}");
     assert!(text.contains("Memory requests are above 90%"), "{text}");
     assert!(text.contains("NodeHasInsufficientMemory"), "{text}");
+}
+
+#[tokio::test]
+async fn a_denied_list_is_reported_instead_of_shown_as_empty() {
+    let inner = router();
+    let denied: Router = Arc::new(move |method, path, query, body| {
+        if path.ends_with("/events") {
+            (403, status(403, "events is forbidden"))
+        } else {
+            inner(method, path, query, body)
+        }
+    });
+    let (client, _log) = fake_api(denied).await;
+    let context = context(client);
+    let text = call(
+        &context,
+        "diagnose_pod",
+        json!({"name": "web-abc-1", "namespace": "shop"}),
+    )
+    .await;
+    assert!(text.contains("Couldn't read everything"), "{text}");
+    assert!(text.contains("events couldn't be listed"), "{text}");
 }

@@ -47,7 +47,17 @@ pub fn serve_settings(cx: &mut App) {
                     reply.send(Settings::catalog(cx)).ok();
                 }
                 SettingsRequest::Set { path, value, reply } => {
-                    reply.send(Settings::set_value(cx, &path, value)).ok();
+                    // Answer once the file is written, not when memory changed.
+                    match Settings::set_value_saved(cx, &path, value) {
+                        Ok(saved) => cx
+                            .spawn(async move |_| {
+                                reply.send(saved.await).ok();
+                            })
+                            .detach(),
+                        Err(message) => {
+                            reply.send(Err(message)).ok();
+                        }
+                    }
                 }
             });
         }

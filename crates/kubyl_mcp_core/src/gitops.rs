@@ -91,7 +91,7 @@ pub(crate) async fn call(
     args: &Value,
 ) -> Option<Result<String, String>> {
     match name {
-        "gitops_status" => Some(gitops_status(context, args).await),
+        "gitops_status" => Some(crate::inspect::with_gaps(gitops_status(context, args)).await),
         _ => None,
     }
 }

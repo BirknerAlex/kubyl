@@ -370,7 +370,7 @@ async fn check_set(context: &ToolContext, args: &Value) -> Result<Checked, Strin
     let (path, key) = (item.path.clone(), key.to_string());
     Ok(Checked::Change(Box::new((
         proposal,
-        Action::Run(Job::new(move |_| async move {
+        Action::Run(Job::local(move || async move {
             access
                 .set(path, new.clone())
                 .await

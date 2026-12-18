@@ -299,7 +299,7 @@ pub fn values_yaml(values: &Value) -> String {
 
 /// The values diff (old → new user-supplied values).
 pub fn values_diff(old: &Value, new: &Value) -> LineDiff {
-    diff::diff(&values_yaml(old), &values_yaml(new), 3)
+    diff::diff_all(&values_yaml(old), &values_yaml(new), 3)
 }
 
 /// A values line with its scalar masked (`password: hunter2` → `password: ••••••••`): values

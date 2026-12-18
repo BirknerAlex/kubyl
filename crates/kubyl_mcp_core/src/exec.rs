@@ -559,9 +559,13 @@ fn check_pod(
     let namespace = namespace.to_string();
     Ok(Checked::Change(Box::new((
         proposal,
-        Action::Run(Job::new(move |client| async move {
-            run_check_pod(client, resource, &namespace, &pod_name, pod).await
-        })),
+        // Longer than the wait for the Pod, so its cleanup always gets to run.
+        Action::Run(Job::with_timeout(
+            CHECK_TIMEOUT + Duration::from_secs(30),
+            move |client| async move {
+                run_check_pod(client, resource, &namespace, &pod_name, pod).await
+            },
+        )),
     ))))
 }
 

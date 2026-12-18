@@ -622,6 +622,12 @@ async fn drain_setup(pods: Vec<Value>, node_cordoned: bool, allowed: i64) -> (To
         ("GET", "/apis/policy/v1/poddisruptionbudgets") => {
             (200, list_of("PodDisruptionBudget", vec![budget(allowed)]))
         }
+        ("GET", p) if p.starts_with("/api/v1/namespaces/shop/pods/") => {
+            let name = p.trim_start_matches("/api/v1/namespaces/shop/pods/");
+            pods.iter()
+                .find(|pod| pod["metadata"]["name"] == name)
+                .map_or((404, status(404, "not found")), |pod| (200, pod.clone()))
+        }
         ("POST", p) if p.ends_with("/eviction") => (200, ok_status()),
         _ => (404, status(404, "not found")),
     });
@@ -783,4 +789,36 @@ async fn a_drained_node_with_nothing_left_changes_nothing() {
         out.text
     );
     assert!(proposals.is_empty() && writes(&log).is_empty());
+}
+
+#[tokio::test]
+async fn a_pod_orphaned_while_the_approval_was_open_is_not_removed() {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let router: Router = Arc::new(move |method, path, _, _| match (method, path) {
+        ("GET", "/api/v1/namespaces/shop/pods/web-1") => {
+            let owned = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let owner = owned.then(|| {
+                json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-3", "uid": "rs-3", "controller": true})
+            });
+            (200, pod("web-1", owner, json!({})))
+        }
+        ("DELETE", _) | ("POST", _) => (200, ok_status()),
+        _ => (404, status(404, "not found")),
+    });
+    let (client, log) = fake_api(router).await;
+    let context = context(client);
+    let (out, _) = run(
+        &context,
+        Decision::Approved,
+        "delete_pod",
+        json!({"name": "web-1", "namespace": "shop"}),
+    )
+    .await;
+    // The first read is the review; the second, after approval, finds no owner.
+    assert!(
+        out.is_error && out.text.contains("changed owners"),
+        "{}",
+        out.text
+    );
+    assert!(writes(&log).is_empty(), "{:?}", writes(&log));
 }

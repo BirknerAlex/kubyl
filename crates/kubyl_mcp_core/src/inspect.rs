@@ -80,14 +80,59 @@ pub(crate) async fn call(
     name: &str,
     args: &Value,
 ) -> Option<Result<String, String>> {
-    Some(match name {
-        "diagnose_pod" => diagnose_pod(context, args).await,
-        "related_resources" => related_resources(context, args).await,
-        "rollout_status" => rollout_status(context, args).await,
-        "rollout_history" => rollout_history(context, args).await,
-        "node_status" => node_status(context, args).await,
-        _ => return None,
+    if !NAMES.contains(&name) {
+        return None;
+    }
+    Some(
+        with_gaps(async {
+            match name {
+                "diagnose_pod" => diagnose_pod(context, args).await,
+                "related_resources" => related_resources(context, args).await,
+                "rollout_status" => rollout_status(context, args).await,
+                "rollout_history" => rollout_history(context, args).await,
+                _ => node_status(context, args).await,
+            }
+        })
+        .await,
+    )
+}
+
+tokio::task_local! {
+    /// What a report couldn't read (a denied or cut-off list), so it says so instead of
+    /// presenting an empty section as a fact.
+    static GAPS: std::cell::RefCell<Vec<String>>;
+}
+
+/// Runs a report and adds what it couldn't read to its text.
+pub(crate) async fn with_gaps(
+    report: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let (result, gaps) = GAPS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let result = report.await;
+            (result, GAPS.with(|g| g.borrow().clone()))
+        })
+        .await;
+    result.map(|mut text| {
+        if !gaps.is_empty() {
+            text.push_str("\nCouldn't read everything, so the sections above may be incomplete:\n");
+            for gap in gaps {
+                text.push_str(&format!("- {gap}\n"));
+            }
+        }
+        text
     })
+}
+
+/// Records that part of a report is missing.
+pub(crate) fn gap(note: String) {
+    GAPS.try_with(|g| {
+        let mut g = g.borrow_mut();
+        if !g.contains(&note) {
+            g.push(note);
+        }
+    })
+    .ok();
 }
 
 // ----- reading -----
@@ -116,14 +161,16 @@ pub(crate) async fn fetch(
     }
 }
 
-/// A list of objects as JSON; empty when the cluster doesn't serve the kind or refuses the
-/// list (the caller says what it couldn't see).
+/// A list of objects as JSON, following continuation tokens (up to a limit). Empty when the
+/// cluster doesn't serve the kind; a refused or cut-off list is recorded with [`gap`] for the
+/// report to mention.
 pub(crate) async fn list(
     context: &ToolContext,
     kind: &str,
     namespace: Option<&str>,
     params: ListParams,
 ) -> Vec<Value> {
+    const MAX_PAGES: usize = 10;
     let (Some(info), Ok(client)) = (
         context.discovery.as_ref().and_then(|d| d.resolve(kind)),
         client(context),
@@ -131,14 +178,32 @@ pub(crate) async fn list(
         return Vec::new();
     };
     let api = crate::tools::api_for(client, info, namespace);
-    match api.list(&params.limit(MAX_LISTED)).await {
-        Ok(list) => list
-            .items
-            .iter()
-            .filter_map(|o| typed_json(o, info))
-            .collect(),
-        Err(_) => Vec::new(),
+    let mut out = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut page = params.clone().limit(MAX_LISTED);
+        if let Some(token) = &token {
+            page = page.continue_token(token);
+        }
+        match api.list(&page).await {
+            Ok(list) => {
+                out.extend(list.items.iter().filter_map(|o| typed_json(o, info)));
+                match list.metadata.continue_.filter(|t| !t.is_empty()) {
+                    Some(next) => token = Some(next),
+                    None => return out,
+                }
+            }
+            Err(err) => {
+                gap(format!("{kind} couldn't be listed: {}", kube_error(err)));
+                return out;
+            }
+        }
     }
+    gap(format!(
+        "{kind}: only the first {} were read",
+        MAX_PAGES * MAX_LISTED as usize
+    ));
+    out
 }
 
 /// Every object of a kind, following continuation tokens. A failed read is an error, not an
@@ -730,6 +795,65 @@ fn pod_ready(pod: &Value) -> bool {
         .any(|c| s(c, "/type") == "Ready" && s(c, "/status") == "True")
 }
 
+/// The Pods a workload really owns (its label selector can also match Pods of another
+/// controller). A Deployment's are those of its newest ReplicaSet: the new revision.
+async fn workload_pods(
+    context: &ToolContext,
+    object: &Value,
+    namespace: &str,
+    selector: &str,
+    newest_only: bool,
+) -> Vec<Value> {
+    let pods = pods_of(context, namespace, selector).await;
+    let uid = s(object, "/metadata/uid");
+    if uid.is_empty() {
+        return pods;
+    }
+    let controller_uid = |pod: &Value| {
+        items(pod, "/metadata/ownerReferences")
+            .iter()
+            .find(|o| o["controller"].as_bool().unwrap_or(false))
+            .map(|o| s(o, "/uid").to_string())
+    };
+    let wanted: Vec<String> = if s(object, "/kind") == "Deployment" {
+        let sets = list(
+            context,
+            "replicasets",
+            Some(namespace),
+            ListParams::default(),
+        )
+        .await;
+        let owned = sets.iter().filter(|set| {
+            items(set, "/metadata/ownerReferences")
+                .iter()
+                .any(|o| s(o, "/uid") == uid)
+        });
+        if newest_only {
+            owned
+                .max_by_key(|set| {
+                    s(
+                        set,
+                        "/metadata/annotations/deployment.kubernetes.io~1revision",
+                    )
+                    .parse::<i64>()
+                    .unwrap_or(0)
+                })
+                .map(|set| s(set, "/metadata/uid").to_string())
+                .into_iter()
+                .collect()
+        } else {
+            owned
+                .map(|set| s(set, "/metadata/uid").to_string())
+                .collect()
+        }
+    } else {
+        vec![uid.to_string()]
+    };
+    pods.into_iter()
+        .filter(|pod| controller_uid(pod).is_some_and(|c| wanted.contains(&c)))
+        .collect()
+}
+
 async fn related_resources(context: &ToolContext, args: &Value) -> Result<String, String> {
     let info = crate::tools::resolve(context, required(args, "kind")?)?.clone();
     let name = required(args, "name")?;
@@ -768,6 +892,8 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
             let labels = object["metadata"]["labels"].clone();
             let services = list(context, "services", Some(ns), ListParams::default()).await;
             let mut matching = Vec::new();
+            let mut membership = Vec::new();
+            let pod_name = format::name(&object).to_string();
             let all_ingresses = list(
                 context,
                 "ingresses.networking.k8s.io",
@@ -784,15 +910,44 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
                     ));
                     let ingresses = ingresses_for(&all_ingresses, format::name(service));
                     matching.extend(ingresses);
+                    // Membership is what the EndpointSlices say, not whether the Pod looks healthy.
+                    let slices = list(
+                        context,
+                        "endpointslices.discovery.k8s.io",
+                        Some(ns),
+                        ListParams::default().labels(&format!(
+                            "kubernetes.io/service-name={}",
+                            format::name(service)
+                        )),
+                    )
+                    .await;
+                    let endpoint = slices
+                        .iter()
+                        .flat_map(|slice| items(slice, "/endpoints"))
+                        .find(|e| {
+                            s(e, "/targetRef/kind") == "Pod" && s(e, "/targetRef/name") == pod_name
+                        });
+                    membership.push(match endpoint {
+                        Some(e)
+                            if e.pointer("/conditions/ready").and_then(Value::as_bool)
+                                != Some(false) =>
+                        {
+                            format!("{}: endpoint, ready", format::name(service))
+                        }
+                        Some(_) => format!("{}: endpoint, not ready", format::name(service)),
+                        None if slices.is_empty() => {
+                            format!(
+                                "{}: unknown (no EndpointSlices read)",
+                                format::name(service)
+                            )
+                        }
+                        None => format!("{}: not an endpoint", format::name(service)),
+                    });
                 }
             }
             writeln!(out, "Services selecting it: {}", list_or_none(&matching)).ok();
-            if !matching.is_empty() && !status::pod_status(&object).reason.eq("Running") {
-                writeln!(
-                    out,
-                    "  (the Pod isn't Running, so it normally gets no traffic; only a Service that publishes not-ready addresses sends it any)"
-                )
-                .ok();
+            if !membership.is_empty() {
+                writeln!(out, "Endpoint membership: {}", membership.join("; ")).ok();
             }
             // Volumes.
             for volume in items(&object, "/spec/volumes") {
@@ -923,11 +1078,15 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
             backends.sort();
             backends.dedup();
             for backend in &backends {
-                match fetch(context, "services", Some(ns), backend)
-                    .await
-                    .ok()
-                    .flatten()
-                {
+                let fetched = match fetch(context, "services", Some(ns), backend).await {
+                    Ok(found) => found,
+                    Err(why) => {
+                        gap(format!("Service {backend} couldn't be read: {why}"));
+                        writeln!(out, "Backend service {backend}: couldn't be read").ok();
+                        continue;
+                    }
+                };
+                match fetched {
                     Some(service) => {
                         let pods = match selector_of(&service, "/spec/selector") {
                             Some(selector) => pods_of(context, ns, &selector).await,
@@ -1001,7 +1160,7 @@ async fn related_resources(context: &ToolContext, args: &Value) -> Result<String
                 }
             }
             if let Some(selector) = selector {
-                let pods = pods_of(context, ns, &selector).await;
+                let pods = workload_pods(context, &object, ns, &selector, false).await;
                 writeln!(out, "Pods ({}):", pods.len()).ok();
                 for pod in &pods {
                     writeln!(out, "  - {}", pod_line(pod)).ok();
@@ -1189,7 +1348,7 @@ async fn rollout_status(context: &ToolContext, args: &Value) -> Result<String, S
     if verdict != "complete"
         && let Some(selector) = full_selector(&object)
     {
-        let pods = pods_of(context, &namespace, &selector).await;
+        let pods = workload_pods(context, &object, &namespace, &selector, true).await;
         let mut problems = Vec::new();
         for pod in pods.iter().filter(|p| status::pod_status(p).is_degraded()) {
             let mut line = pod_line(pod);

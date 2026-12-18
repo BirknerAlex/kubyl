@@ -405,21 +405,18 @@ async fn check_pod_removal(
         )),
         new: String::new(),
     });
-    let uid = pod["metadata"]["uid"].as_str().map(String::from);
-    let resource = store::api_resource(info);
-    let action = if evict {
-        let (namespace, name) = (namespace.to_string(), name.to_string());
-        Action::Run(Job::new(move |client| async move {
-            evict_pod_now(client, &namespace, &name, uid).await
-        }))
-    } else {
-        Action::Delete {
-            resource,
-            namespace: Some(namespace.to_string()),
-            name: name.to_string(),
-            uid,
-        }
+    let reviewed = Reviewed {
+        uid: pod["metadata"]["uid"].as_str().map(String::from),
+        controller: controller["uid"].as_str().map(String::from),
     };
+    let (namespace, name) = (namespace.to_string(), name.to_string());
+    let action = Action::Run(Job::new(move |client| async move {
+        if evict {
+            evict_pod_now(client, &namespace, &name, &reviewed).await
+        } else {
+            delete_pod_now(client, &namespace, &name, &reviewed).await
+        }
+    }));
     Ok(Checked::Change(Box::new((proposal, action))))
 }
 
@@ -551,37 +548,126 @@ async fn check_suspend(
     ))))
 }
 
-/// Evicts one Pod through the eviction API; `uid` is the Pod the user reviewed.
+/// What the user reviewed about a Pod: which Pod, and who controlled it.
+struct Reviewed {
+    uid: Option<String>,
+    /// UID of the controller; `None` for a Pod without one (only drain with `force`).
+    controller: Option<String>,
+}
+
+/// The Pod as it is now, if it is still the one the user reviewed and still has the same
+/// owner (an orphaning delete keeps the UID but drops the owner). `Ok(None)`: already gone.
+async fn still_reviewed(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    reviewed: &Reviewed,
+) -> Result<Option<k8s_openapi::api::core::v1::Pod>, String> {
+    let api: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(client.clone(), namespace);
+    let pod = match api.get_opt(name).await {
+        Ok(Some(pod)) => pod,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(kube_error(e)),
+    };
+    if reviewed.uid.is_some() && pod.metadata.uid != reviewed.uid {
+        return Err(format!(
+            "{name} was replaced after the user reviewed it, so nothing was removed."
+        ));
+    }
+    let controller = pod
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .find(|o| o.controller.unwrap_or(false))
+        .map(|o| o.uid.clone());
+    if controller != reviewed.controller {
+        return Err(format!(
+            "{name} changed owners after the user reviewed it (a controller may have been deleted or orphaned it), so nothing was removed."
+        ));
+    }
+    Ok(Some(pod))
+}
+
+/// Deletes the reviewed Pod, only at the resource version just checked.
+async fn delete_pod_now(
+    client: kube::Client,
+    namespace: &str,
+    name: &str,
+    reviewed: &Reviewed,
+) -> Result<String, String> {
+    let api: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(client.clone(), namespace);
+    for _ in 0..3 {
+        let Some(pod) = still_reviewed(&client, namespace, name, reviewed).await? else {
+            return Ok(format!("{name} was already gone."));
+        };
+        let params = kube::api::DeleteParams {
+            preconditions: Some(kube::api::Preconditions {
+                uid: pod.metadata.uid.clone(),
+                resource_version: pod.metadata.resource_version.clone(),
+            }),
+            ..Default::default()
+        };
+        match api.delete(name, &params).await {
+            Ok(_) => return Ok(format!("Deleted pod {namespace}/{name}.")),
+            Err(kube::Error::Api(status)) if status.code == 404 => {
+                return Ok(format!("{name} was already gone."));
+            }
+            // Changed between the check and the delete (a status update, or its owner): look again.
+            Err(kube::Error::Api(status)) if status.code == 409 => continue,
+            Err(e) => return Err(kube_error(e)),
+        }
+    }
+    Err(format!(
+        "{name} kept changing while it was being deleted; nothing was removed. Ask again."
+    ))
+}
+
+/// Evicts one Pod through the eviction API, if it is still the one the user reviewed.
 async fn evict_pod_now(
     client: kube::Client,
     namespace: &str,
     name: &str,
-    uid: Option<String>,
+    reviewed: &Reviewed,
 ) -> Result<String, String> {
-    // Built by hand: kube's `evict` names the delete options `delete_options`, which the API
-    // server doesn't read, so the UID precondition would be dropped.
-    let eviction = json!({
-        "apiVersion": "policy/v1",
-        "kind": "Eviction",
-        "metadata": {"name": name, "namespace": namespace},
-        "deleteOptions": uid.map(|uid| json!({"preconditions": {"uid": uid}})),
-    });
-    let request = http::Request::post(format!(
-        "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
-    ))
-    .header("content-type", "application/json")
-    .body(eviction.to_string().into_bytes())
-    .map_err(|e| e.to_string())?;
-    // The client retries a 429 with a backoff, as kubectl does while a budget blocks; don't make
-    // the agent wait for ever.
-    match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
-        Ok(result) => eviction_outcome(name, result),
-        // A client timeout doesn't say whether the API server accepted it.
-        Err(_) => Err(format!(
-            "The eviction of {name} got no answer within {}s: it may or may not have been accepted (a PodDisruptionBudget may be holding it back). Check the Pod with get_resource before asking again.",
-            EVICTION_WAIT.as_secs()
-        )),
+    for _ in 0..3 {
+        let Some(pod) = still_reviewed(&client, namespace, name, reviewed).await? else {
+            return Ok(format!("{name} was already gone."));
+        };
+        let uid = pod.metadata.uid.clone().or_else(|| reviewed.uid.clone());
+        let resource_version = pod.metadata.resource_version.clone();
+        // Built by hand: kube's `evict` names the delete options `delete_options`, which the API
+        // server doesn't read, so the preconditions would be dropped.
+        let eviction = json!({
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": {"name": name, "namespace": namespace},
+            "deleteOptions": {"preconditions": {"uid": uid, "resourceVersion": resource_version}},
+        });
+        let request = http::Request::post(format!(
+            "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
+        ))
+        .header("content-type", "application/json")
+        .body(eviction.to_string().into_bytes())
+        .map_err(|e| e.to_string())?;
+        // The client retries a 429 with a backoff, as kubectl does while a budget blocks; don't
+        // make the agent wait for ever.
+        match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
+            // The Pod changed between the check and the eviction (often just a status update).
+            Ok(Err(kube::Error::Api(status))) if status.code == 409 => continue,
+            Ok(result) => return eviction_outcome(name, result),
+            // A client timeout doesn't say whether the API server accepted it.
+            Err(_) => {
+                return Err(format!(
+                    "The eviction of {name} got no answer within {}s: it may or may not have been accepted (a PodDisruptionBudget may be holding it back). Check the Pod with get_resource before asking again.",
+                    EVICTION_WAIT.as_secs()
+                ));
+            }
+        }
     }
+    Err(format!(
+        "{name} kept changing while it was being evicted, so it was not evicted. Ask again."
+    ))
 }
 
 fn blocked_message(name: &str, detail: &str) -> String {
@@ -738,7 +824,10 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
         evict_list.push((
             format::namespace(pod).unwrap_or_default().to_string(),
             format::name(pod).to_string(),
-            pod["metadata"]["uid"].as_str().map(String::from),
+            Reviewed {
+                uid: pod["metadata"]["uid"].as_str().map(String::from),
+                controller: controller.and_then(|c| c["uid"].as_str().map(String::from)),
+            },
             format!("{label} ({owner})"),
         ));
     }
@@ -787,25 +876,70 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
         new: listing,
     });
     let (resource, node) = (store::api_resource(info), name.to_string());
+    let node_uid = live.metadata.uid.clone();
     Ok(Checked::Change(Box::new((
         proposal,
         Action::Run(Job::new(move |client| async move {
-            if !cordoned {
-                let api: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
-                api.patch(
-                    &node,
-                    &kube::api::PatchParams::default(),
-                    &kube::api::Patch::Merge(json!({"spec": {"unschedulable": true}})),
-                )
-                .await
-                .map_err(|e| format!("Cordoning {node} failed: {}", kube_error(e)))?;
+            // The Node the user reviewed, in the state they reviewed.
+            let api: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
+            let mut cordon_done = false;
+            for _ in 0..3 {
+                let live = api
+                    .get(&node)
+                    .await
+                    .map_err(|e| format!("Couldn't read node {node}: {}", kube_error(e)))?;
+                if node_uid.is_some() && live.metadata.uid != node_uid {
+                    return Err(format!(
+                        "Node {node} was replaced after the user reviewed it; nothing was changed. Ask again."
+                    ));
+                }
+                let now = live
+                    .data
+                    .pointer("/spec/unschedulable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if now != cordoned {
+                    return Err(format!(
+                        "Node {node} was {} after the user reviewed it; nothing was changed. Ask again.",
+                        if now { "cordoned" } else { "uncordoned" }
+                    ));
+                }
+                if cordoned {
+                    cordon_done = true;
+                    break;
+                }
+                // Only at the version just read, so a replacement or another change can't slip in.
+                let patch = json!({
+                    "metadata": {"resourceVersion": live.metadata.resource_version},
+                    "spec": {"unschedulable": true},
+                });
+                match api
+                    .patch(
+                        &node,
+                        &kube::api::PatchParams::default(),
+                        &kube::api::Patch::Merge(patch),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        cordon_done = true;
+                        break;
+                    }
+                    Err(kube::Error::Api(status)) if status.code == 409 => continue,
+                    Err(e) => return Err(format!("Cordoning {node} failed: {}", kube_error(e))),
+                }
+            }
+            if !cordon_done {
+                return Err(format!(
+                    "Node {node} kept changing while it was being cordoned; nothing was evicted."
+                ));
             }
             // All at once: each waits at most EVICTION_WAIT for its budget.
             let results = futures::future::join_all(evict_list.into_iter().map(
-                |(namespace, pod, uid, _)| {
+                |(namespace, pod, reviewed, _)| {
                     let client = client.clone();
                     async move {
-                        let outcome = evict_pod_now(client, &namespace, &pod, uid).await;
+                        let outcome = evict_pod_now(client, &namespace, &pod, &reviewed).await;
                         (format!("{namespace}/{pod}"), outcome)
                     }
                 },
