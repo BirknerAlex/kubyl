@@ -225,6 +225,7 @@ pub fn definitions() -> Vec<Value> {
     defs.extend(crate::net::definitions());
     defs.extend(crate::inspect::definitions());
     defs.extend(crate::helm::read_definitions());
+    defs.extend(crate::gitops::read_definitions());
     defs
 }
 
@@ -274,6 +275,8 @@ async fn dispatch(context: &ToolContext, name: &str, args: &Value) -> Result<Str
             if let Some(result) = crate::inspect::call(context, other, args).await {
                 result
             } else if let Some(result) = crate::helm::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::gitops::call(context, other, args).await {
                 result
             } else {
                 Err(format!("Kubyl has no tool named `{other}`."))

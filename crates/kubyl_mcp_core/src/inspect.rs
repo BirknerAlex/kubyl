@@ -194,7 +194,7 @@ async fn owners(context: &ToolContext, object: &Value) -> Vec<Value> {
     chain
 }
 
-fn event_lines(events: &mut [Value], limit: usize, now: Timestamp) -> Vec<String> {
+pub(crate) fn event_lines(events: &mut [Value], limit: usize, now: Timestamp) -> Vec<String> {
     events.sort_by_key(|e| std::cmp::Reverse(status::event_time(e)));
     events
         .iter()
@@ -217,7 +217,7 @@ fn event_lines(events: &mut [Value], limit: usize, now: Timestamp) -> Vec<String
         .collect()
 }
 
-async fn events_of(context: &ToolContext, object: &Value) -> Vec<Value> {
+pub(crate) async fn events_of(context: &ToolContext, object: &Value) -> Vec<Value> {
     let (Some(namespace), Some(uid)) = (
         format::namespace(object),
         object["metadata"]["uid"].as_str(),

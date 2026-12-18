@@ -45,6 +45,7 @@ pub fn is_change_tool(name: &str) -> bool {
     CHANGE_TOOLS.contains(&name)
         || crate::fixes::NAMES.contains(&name)
         || crate::helm::CHANGE_NAMES.contains(&name)
+        || crate::gitops::CHANGE_NAMES.contains(&name)
 }
 
 /// Whether this call is a change: a change tool, or an `http_request` that isn't a read.
@@ -57,6 +58,7 @@ pub fn definitions() -> Vec<Value> {
     let mut defs = base_definitions();
     defs.extend(crate::fixes::definitions());
     defs.extend(crate::helm::change_definitions());
+    defs.extend(crate::gitops::change_definitions());
     defs
 }
 
@@ -277,6 +279,8 @@ async fn check(context: &ToolContext, name: &str, args: &Value) -> Result<Checke
             if let Some(result) = crate::fixes::check(context, other, args).await {
                 result
             } else if let Some(result) = crate::helm::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::gitops::check(context, other, args).await {
                 result
             } else {
                 Err(format!("Kubyl has no change tool named `{other}`."))
@@ -1003,6 +1007,7 @@ mod tests {
             .iter()
             .chain(crate::fixes::NAMES)
             .chain(crate::helm::CHANGE_NAMES)
+            .chain(crate::gitops::CHANGE_NAMES)
             .copied()
             .collect();
         assert_eq!(names, expected);
