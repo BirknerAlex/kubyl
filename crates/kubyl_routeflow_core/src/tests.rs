@@ -1,0 +1,659 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::*;
+
+/// A self-signed certificate for `shop.example.com` and `*.example.org`, valid from 2026-12-18
+/// to 2036-12-15 (its key is not kept anywhere).
+const CERT_B64: &str = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJsakNDQVR5Z0F3SUJBZ0lVQ1ZPY0N3VkFiNzliVjBlUzFhNFRWaENSQnpVd0NnWUlLb1pJemowRUF3SXcKR3pFWk1CY0dBMVVFQXd3UWMyaHZjQzVsZUdGdGNHeGxMbU52YlRBZUZ3MHlOakV5TVRneU16RTVORFZhRncwegpOakV5TVRVeU16RTVORFZhTUJzeEdUQVhCZ05WQkFNTUVITm9iM0F1WlhoaGJYQnNaUzVqYjIwd1dUQVRCZ2NxCmhrak9QUUlCQmdncWhrak9QUU1CQndOQ0FBVGNsaGoyWkludXNvRjN2OEZDZUVGNG9SRE5CTExVSFhOcHNhMm4KRWJRV3E3OUY0QkZtenI0SU5jMGhCT0VOYkFlNGFzOWpkUjlUUnlJaXp4Ni95V003bzE0d1hEQWRCZ05WSFE0RQpGZ1FVbnRzWUxjYWhpNTRIV1NuUXZ5czZoN1RxWFVjd0R3WURWUjBUQVFIL0JBVXdBd0VCL3pBcUJnTlZIUkVFCkl6QWhnaEJ6YUc5d0xtVjRZVzF3YkdVdVkyOXRnZzBxTG1WNFlXMXdiR1V1YjNKbk1Bb0dDQ3FHU000OUJBTUMKQTBnQU1FVUNJUUR1b1AzbVZlTXhWbGlTUHRsNmNRdUxscERuTTBpZjAweEFSTDBqeTJxaFl3SWdNR1QyNmlaawpBUW9JM0xid2NlOTVYMyttRzI3OXdyandKSzFpcE5LTkRwMD0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=";
+
+fn now() -> i64 {
+    "2027-01-01T00:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second()
+}
+
+fn options() -> Options {
+    Options {
+        cert_warn_days: 14,
+        now: now(),
+    }
+}
+
+fn arc(v: Value) -> Arc<Value> {
+    Arc::new(v)
+}
+
+fn service(ns: &str, name: &str, port: i64, selector: Value) -> Arc<Value> {
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"type": "ClusterIP", "clusterIP": "10.0.0.1",
+                 "selector": selector, "ports": [{"name": "http", "port": port, "targetPort": 8080}]}
+    }))
+}
+
+fn pod(ns: &str, name: &str, app: &str, owner_rs: &str, ready: bool) -> Arc<Value> {
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name, "labels": {"app": app},
+                     "ownerReferences": [{"kind": "ReplicaSet", "name": owner_rs, "controller": true}]},
+        "status": {"phase": "Running",
+                   "conditions": [{"type": "Ready", "status": if ready {"True"} else {"False"}}],
+                   "containerStatuses": if ready { json!([]) } else {
+                       json!([{"state": {"waiting": {"reason": "CrashLoopBackOff"}}}]) }}
+    }))
+}
+
+fn workloads(ns: &str, app: &str, ready: usize, total: usize) -> Inputs {
+    let rs = format!("{app}-7d9");
+    Inputs {
+        deployments: vec![arc(json!({
+            "metadata": {"namespace": ns, "name": app},
+            "spec": {"replicas": total},
+            "status": {"readyReplicas": ready}
+        }))],
+        replica_sets: vec![arc(json!({
+            "metadata": {"namespace": ns, "name": rs,
+                         "ownerReferences": [{"kind": "Deployment", "name": app, "controller": true}]},
+            "spec": {"replicas": total}, "status": {"readyReplicas": ready}
+        }))],
+        pods: (0..total)
+            .map(|i| pod(ns, &format!("{app}-{i}"), app, &rs, i < ready))
+            .collect(),
+        services: vec![service(ns, app, 80, json!({"app": app}))],
+        ..Inputs::default()
+    }
+}
+
+fn ingress(ns: &str, name: &str, host: &str, service: &str, port: i64) -> Arc<Value> {
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"ingressClassName": "nginx",
+                 "rules": [{"host": host, "http": {"paths": [
+                     {"path": "/", "pathType": "Prefix",
+                      "backend": {"service": {"name": service, "port": {"number": port}}}}]}}]},
+        "status": {"loadBalancer": {"ingress": [{"ip": "203.0.113.5"}]}}
+    }))
+}
+
+fn nginx_class() -> Arc<Value> {
+    arc(json!({"metadata": {"name": "nginx"}, "spec": {"controller": "k8s.io/ingress-nginx"}}))
+}
+
+fn tls_secret_meta(ns: &str, name: &str) -> Arc<Value> {
+    arc(json!({"metadata": {"namespace": ns, "name": name}, "type": "kubernetes.io/tls"}))
+}
+
+fn found(g: &Graph, id: &str) -> Node {
+    g.node(id)
+        .unwrap_or_else(|| panic!("no node {id} in {:?}", g.nodes.keys().collect::<Vec<_>>()))
+        .clone()
+}
+
+fn has_edge(g: &Graph, from: &str, to: &str) -> bool {
+    g.edges.iter().any(|e| e.from == from && e.to == to)
+}
+
+#[test]
+fn ingress_flows_to_the_pods() {
+    let mut inputs = workloads("shop", "web", 3, 3);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(&inputs, &Start::Namespace(Some("shop".into())), &options());
+
+    assert!(has_edge(&g, "entry/shop.example.com", "ing/shop/web"));
+    assert!(has_edge(&g, "ing/shop/web", "svc/shop/web"));
+    assert!(has_edge(&g, "svc/shop/web", "wl/shop/Deployment/web"));
+    assert!(has_edge(&g, "wl/shop/Deployment/web", "rs/shop/web-7d9"));
+    assert!(has_edge(&g, "rs/shop/web-7d9", "pods/shop/web-7d9"));
+    let pods = found(&g, "pods/shop/web-7d9");
+    assert_eq!(pods.info, "3/3 ready");
+    assert_eq!(pods.pods.len(), 3);
+    assert_eq!(g.health(), Health::Ok, "{}", to_text(&g));
+    assert_eq!(
+        found(&g, "ing/shop/web").controller.as_deref(),
+        Some("k8s.io/ingress-nginx")
+    );
+}
+
+#[test]
+fn a_service_without_ready_pods_is_broken() {
+    let mut inputs = workloads("shop", "web", 0, 2);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let svc = found(&g, "svc/shop/web");
+    assert_eq!(svc.health(), Health::Broken);
+    assert!(svc.issues[0].message.contains("No ready endpoints"));
+    let pods = found(&g, "pods/shop/web-7d9");
+    assert!(
+        pods.issues[0].message.contains("CrashLoopBackOff"),
+        "{pods:?}"
+    );
+    assert_eq!(found(&g, "wl/shop/Deployment/web").health(), Health::Broken);
+    assert!(g.problems().len() >= 3);
+}
+
+#[test]
+fn a_missing_service_and_a_wrong_port() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.ingresses = vec![
+        ingress("shop", "gone", "a.example.com", "nope", 80),
+        ingress("shop", "web", "b.example.com", "web", 9999),
+    ];
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(found(&g, "svc/shop/nope").health(), Health::Broken);
+    let edge = g
+        .edges
+        .iter()
+        .find(|e| e.from == "ing/shop/web" && e.to == "svc/shop/web")
+        .unwrap();
+    assert_eq!(edge.health, Health::Broken);
+    assert!(edge.problem.as_deref().unwrap().contains("9999"));
+}
+
+#[test]
+fn an_unknown_class_is_a_warning() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    let mut ing = ingress("shop", "web", "shop.example.com", "web", 80);
+    Arc::make_mut(&mut ing)["spec"]["ingressClassName"] = json!("missing");
+    inputs.ingresses = vec![ing];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let node = found(&g, "ing/shop/web");
+    assert_eq!(node.health(), Health::Warn);
+    assert!(node.issues.iter().any(|i| i.message.contains("missing")));
+}
+
+fn gateway(ns: &str, name: &str, listeners: Value) -> Arc<Value> {
+    let statuses: Vec<Value> = listeners
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            json!({"name": l["name"], "attachedRoutes": 1,
+                   "conditions": [{"type": "Accepted", "status": "True"}, {"type": "Programmed", "status": "True"}]})
+        })
+        .collect();
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"gatewayClassName": "envoy", "listeners": listeners},
+        "status": {"addresses": [{"value": "198.51.100.7"}], "listeners": statuses,
+                   "conditions": [{"type": "Accepted", "status": "True"}, {"type": "Programmed", "status": "True"}]}
+    }))
+}
+
+fn envoy_class() -> Arc<Value> {
+    arc(json!({"metadata": {"name": "envoy"},
+               "spec": {"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+               "status": {"conditions": [{"type": "Accepted", "status": "True"}]}}))
+}
+
+fn http_route(ns: &str, name: &str, gw: &str, gw_ns: &str, backends: Value) -> Arc<Value> {
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"parentRefs": [{"name": gw, "namespace": gw_ns}],
+                 "hostnames": ["shop.example.com"],
+                 "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+                            "backendRefs": backends}]},
+        "status": {"parents": [{"parentRef": {"name": gw, "namespace": gw_ns},
+                                "conditions": [{"type": "Accepted", "status": "True"},
+                                               {"type": "ResolvedRefs", "status": "True"}]}]}
+    }))
+}
+
+#[test]
+fn gateway_route_splits_traffic() {
+    let mut inputs = workloads("shop", "web", 2, 2);
+    let canary = workloads("shop", "web-canary", 1, 1);
+    inputs.services.extend(canary.services);
+    inputs.pods.extend(canary.pods);
+    inputs.deployments.extend(canary.deployments);
+    inputs.replica_sets.extend(canary.replica_sets);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    )];
+    inputs.routes = vec![(
+        "HTTPRoute".into(),
+        http_route(
+            "shop",
+            "web",
+            "edge",
+            "infra",
+            json!([{"name": "web", "port": 80, "weight": 90}, {"name": "web-canary", "port": 80, "weight": 10}]),
+        ),
+    )];
+    let g = build(&inputs, &Start::Namespace(Some("shop".into())), &options());
+    assert!(has_edge(&g, "entry/198.51.100.7", "gw/infra/edge"));
+    assert!(has_edge(&g, "gw/infra/edge", "lis/infra/edge/http"));
+    assert!(has_edge(
+        &g,
+        "lis/infra/edge/http",
+        "route/HTTPRoute/shop/web"
+    ));
+    let weights: Vec<u8> = g
+        .edges
+        .iter()
+        .filter(|e| e.from == "route/HTTPRoute/shop/web" && e.to.starts_with("svc/"))
+        .map(|e| e.weight.unwrap().share)
+        .collect();
+    assert_eq!(weights.len(), 2);
+    assert!(weights.contains(&90) && weights.contains(&10));
+    assert_eq!(
+        found(&g, "gw/infra/edge").controller.as_deref(),
+        Some("gateway.envoyproxy.io/gatewayclass-controller")
+    );
+    assert_eq!(g.health(), Health::Ok, "{}", to_text(&g));
+}
+
+#[test]
+fn a_backend_in_another_namespace_needs_a_reference_grant() {
+    let mut inputs = workloads("backend", "api", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "shop",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80}]),
+    )];
+    let mut route = http_route(
+        "shop",
+        "api",
+        "edge",
+        "shop",
+        json!([{"name": "api", "namespace": "backend", "port": 80}]),
+    );
+    inputs.routes = vec![("HTTPRoute".into(), route.clone())];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let edge = g.edges.iter().find(|e| e.to == "svc/backend/api").unwrap();
+    assert_eq!(edge.health, Health::Broken);
+    assert!(edge.problem.as_deref().unwrap().contains("ReferenceGrant"));
+
+    inputs.reference_grants = vec![arc(json!({
+        "metadata": {"namespace": "backend", "name": "from-shop"},
+        "spec": {"from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "shop"}],
+                 "to": [{"group": "", "kind": "Service"}]}
+    }))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let edge = g.edges.iter().find(|e| e.to == "svc/backend/api").unwrap();
+    assert_eq!(edge.health, Health::Ok);
+    let _ = Arc::make_mut(&mut route);
+}
+
+#[test]
+fn a_route_with_a_missing_gateway_or_listener_is_broken() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.routes = vec![(
+        "HTTPRoute".into(),
+        http_route(
+            "shop",
+            "web",
+            "nowhere",
+            "shop",
+            json!([{"name": "web", "port": 80}]),
+        ),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(found(&g, "gw/shop/nowhere").health(), Health::Broken);
+
+    inputs.gateways = vec![gateway(
+        "shop",
+        "nowhere",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80}]),
+    )];
+    // A TCP-only gateway takes no HTTPRoute.
+    inputs.gateways = vec![gateway(
+        "shop",
+        "nowhere",
+        json!([{"name": "tcp", "protocol": "TCP", "port": 9000}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert!(
+        found(&g, "route/HTTPRoute/shop/web")
+            .issues
+            .iter()
+            .any(|i| i.message.contains("No listener"))
+    );
+}
+
+#[test]
+fn every_route_kind_finds_its_listener() {
+    let listeners = json!([
+        {"name": "http", "protocol": "HTTP", "port": 80},
+        {"name": "https", "protocol": "HTTPS", "port": 443, "hostname": "shop.example.com",
+         "tls": {"mode": "Terminate", "certificateRefs": [{"name": "shop-tls"}]}},
+        {"name": "pass", "protocol": "TLS", "port": 8443, "tls": {"mode": "Passthrough"}},
+        {"name": "tcp", "protocol": "TCP", "port": 5432},
+        {"name": "udp", "protocol": "UDP", "port": 53},
+    ]);
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway("shop", "edge", listeners)];
+    inputs.secrets = vec![tls_secret_meta("shop", "shop-tls")];
+    inputs.secrets_loaded = true;
+    let mut routes = Vec::new();
+    for kind in ["HTTPRoute", "GRPCRoute", "TLSRoute", "TCPRoute", "UDPRoute"] {
+        routes.push((
+            kind.to_string(),
+            arc(json!({
+                "metadata": {"namespace": "shop", "name": kind.to_lowercase()},
+                "spec": {"parentRefs": [{"name": "edge"}],
+                         "rules": [{"backendRefs": [{"name": "web", "port": 80}]}]},
+            })),
+        ));
+    }
+    inputs.routes = routes;
+    let g = build(&inputs, &Start::Namespace(Some("shop".into())), &options());
+    // HTTP and GRPC on both HTTP listeners; TLS only on the passthrough listener; TCP on TCP.
+    for (route, listener) in [
+        ("httproute", "http"),
+        ("httproute", "https"),
+        ("grpcroute", "http"),
+        ("tlsroute", "pass"),
+        ("tcproute", "tcp"),
+        ("udproute", "udp"),
+    ] {
+        let kind = match route {
+            "httproute" => "HTTPRoute".to_string(),
+            "grpcroute" => "GRPCRoute".to_string(),
+            "tlsroute" => "TLSRoute".to_string(),
+            "tcproute" => "TCPRoute".to_string(),
+            _ => "UDPRoute".to_string(),
+        };
+        assert!(
+            has_edge(
+                &g,
+                &format!("lis/shop/edge/{listener}"),
+                &format!("route/{kind}/shop/{route}")
+            ),
+            "{route} on {listener}\n{}",
+            to_text(&g)
+        );
+    }
+    assert!(!has_edge(
+        &g,
+        "lis/shop/edge/tcp",
+        "route/HTTPRoute/shop/httproute"
+    ));
+    // The terminating listener has a Secret, the passthrough listener has none.
+    assert!(has_edge(&g, "lis/shop/edge/https", "secret/shop/shop-tls"));
+    assert!(
+        g.edges
+            .iter()
+            .all(|e| !(e.from == "lis/shop/edge/pass" && e.kind == EdgeKind::TerminatesTls))
+    );
+    assert!(
+        found(&g, "lis/shop/edge/pass")
+            .facts
+            .iter()
+            .any(|(k, v)| k == "TLS" && v.contains("passthrough"))
+    );
+}
+
+#[test]
+fn a_listener_certificate_in_another_namespace_needs_a_grant() {
+    let mut inputs = Inputs {
+        gateway_classes: vec![envoy_class()],
+        gateways: vec![gateway(
+            "infra",
+            "edge",
+            json!([{"name": "https", "protocol": "HTTPS", "port": 443,
+                    "tls": {"certificateRefs": [{"name": "wild", "namespace": "certs"}]}}]),
+        )],
+        secrets: vec![tls_secret_meta("certs", "wild")],
+        secrets_loaded: true,
+        ..Inputs::default()
+    };
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let edge = g
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::TerminatesTls)
+        .unwrap();
+    assert_eq!(edge.health, Health::Broken);
+
+    inputs.reference_grants = vec![arc(json!({
+        "metadata": {"namespace": "certs", "name": "gw"},
+        "spec": {"from": [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": "infra"}],
+                 "to": [{"group": "", "kind": "Secret", "name": "wild"}]}
+    }))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let edge = g
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::TerminatesTls)
+        .unwrap();
+    assert_eq!(edge.health, Health::Ok);
+}
+
+fn tls_ingress_inputs() -> Inputs {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    let mut ing = ingress("shop", "web", "shop.example.com", "web", 80);
+    Arc::make_mut(&mut ing)["spec"]["tls"] =
+        json!([{"hosts": ["shop.example.com", "api.example.com"], "secretName": "shop-tls"}]);
+    inputs.ingresses = vec![ing];
+    inputs.ingress_classes = vec![nginx_class()];
+    inputs.secrets = vec![tls_secret_meta("shop", "shop-tls")];
+    inputs.secrets_loaded = true;
+    inputs
+}
+
+fn found_cert() -> CertLookup {
+    let secret = json!({"data": {"tls.crt": CERT_B64, "tls.key": "U0VDUkVULUtFWS1NQVRFUklBTA=="}});
+    certs::lookup(&secret)
+}
+
+#[test]
+fn a_certificate_shows_derived_fields_and_host_coverage() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let secret = found(&g, "secret/shop/shop-tls");
+    let cert = secret.cert.clone().expect("certificate");
+    assert_eq!(cert.subject, "shop.example.com");
+    assert!(cert.names.contains(&"*.example.org".to_string()));
+    assert!(secret.info.starts_with("expires in"));
+    // api.example.com isn't in the certificate.
+    assert_eq!(secret.health(), Health::Warn);
+    assert!(
+        secret.issues[0].message.contains("api.example.com"),
+        "{secret:?}"
+    );
+    assert!(!secret.issues[0].message.contains("shop.example.com,"));
+    assert!(has_edge(&g, "ing/shop/web", "secret/shop/shop-tls"));
+}
+
+#[test]
+fn no_key_material_enters_the_graph() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let text = format!("{g:?}{}", to_text(&g));
+    assert!(!text.contains("U0VDUkVULUtFWS1NQVRFUklBTA"));
+    assert!(!text.contains("SECRET-KEY-MATERIAL"));
+    assert!(!text.contains("BEGIN CERTIFICATE"));
+    assert!(!text.contains(&CERT_B64[..40]));
+}
+
+#[test]
+fn expired_and_expiring_certificates() {
+    let not_after = "2036-12-15T23:19:45Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let mut o = options();
+    o.now = not_after - 5 * 86_400;
+    let g = build(&inputs, &Start::Namespace(None), &o);
+    let secret = found(&g, "secret/shop/shop-tls");
+    assert!(
+        secret
+            .issues
+            .iter()
+            .any(|i| i.message.contains("expires on"))
+    );
+    o.now = not_after + 3 * 86_400;
+    let g = build(&inputs, &Start::Namespace(None), &o);
+    let secret = found(&g, "secret/shop/shop-tls");
+    assert_eq!(secret.health(), Health::Broken);
+    assert!(secret.info.contains("expired"));
+}
+
+#[test]
+fn an_unreadable_secret_is_grey_and_a_missing_one_is_broken() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), CertLookup::Unreadable);
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(
+        found(&g, "secret/shop/shop-tls").health(),
+        Health::Unreadable
+    );
+    // The rest of the graph is untouched.
+    assert_eq!(found(&g, "svc/shop/web").health(), Health::Ok);
+
+    inputs.certs.clear();
+    inputs.secrets.clear();
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(found(&g, "secret/shop/shop-tls").health(), Health::Broken);
+
+    // Secrets not listed (no permission): we can't say it is missing.
+    inputs.secrets_loaded = false;
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(found(&g, "secret/shop/shop-tls").health(), Health::Ok);
+}
+
+#[test]
+fn cert_manager_certificate_and_issuer_hang_off_the_secret() {
+    let mut inputs = tls_ingress_inputs();
+    inputs.secrets.clear();
+    inputs.certificates = vec![arc(json!({
+        "metadata": {"namespace": "shop", "name": "shop-tls"},
+        "spec": {"secretName": "shop-tls", "dnsNames": ["shop.example.com"],
+                 "issuerRef": {"name": "letsencrypt", "kind": "ClusterIssuer", "group": "cert-manager.io"}},
+        "status": {"conditions": [{"type": "Ready", "status": "False", "message": "Issuing certificate as Secret does not exist"}]}
+    }))];
+    inputs.issuers = vec![arc(json!({
+        "metadata": {"name": "letsencrypt"}, "spec": {"acme": {}},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+    }))];
+    inputs.challenges = vec![arc(json!({
+        "metadata": {"namespace": "shop", "name": "shop-tls-1-0"},
+        "spec": {"dnsName": "shop.example.com", "type": "HTTP-01"},
+        "status": {"state": "pending", "reason": "Waiting for HTTP-01 challenge propagation"}
+    }))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert!(has_edge(&g, "secret/shop/shop-tls", "cert/shop/shop-tls"));
+    assert!(has_edge(
+        &g,
+        "cert/shop/shop-tls",
+        "issuer//ClusterIssuer/letsencrypt"
+    ));
+    assert!(has_edge(
+        &g,
+        "cert/shop/shop-tls",
+        "challenge/shop/shop-tls-1-0"
+    ));
+    let secret = found(&g, "secret/shop/shop-tls");
+    assert_eq!(secret.health(), Health::Broken);
+    assert!(secret.issues[0].message.contains("Issuing certificate"));
+    assert_eq!(found(&g, "cert/shop/shop-tls").health(), Health::Broken);
+    assert_eq!(
+        found(&g, "issuer//ClusterIssuer/letsencrypt").health(),
+        Health::Ok
+    );
+}
+
+#[test]
+fn starting_from_a_service_shows_what_points_at_it() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs
+        .ingresses
+        .push(ingress("shop", "other", "o.example.com", "elsewhere", 80));
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(
+        &inputs,
+        &Start::Object {
+            kind: "Service".into(),
+            namespace: Some("shop".into()),
+            name: "web".into(),
+        },
+        &options(),
+    );
+    assert!(g.node("ing/shop/web").is_some());
+    assert!(g.node("ing/shop/other").is_none());
+    // A Service nobody routes to still shows its Pods.
+    let lonely = build(
+        &workloads("x", "solo", 1, 1),
+        &Start::Object {
+            kind: "Deployment".into(),
+            namespace: Some("x".into()),
+            name: "solo".into(),
+        },
+        &options(),
+    );
+    assert!(lonely.node("svc/x/solo").is_some());
+    assert!(lonely.node("pods/x/solo-7d9").is_some());
+    // And a Pod finds its group.
+    let by_pod = build(
+        &inputs,
+        &Start::Object {
+            kind: "Pod".into(),
+            namespace: Some("shop".into()),
+            name: "web-0".into(),
+        },
+        &options(),
+    );
+    assert!(by_pod.node("ing/shop/web").is_some());
+}
+
+#[test]
+fn layout_puts_the_flow_left_to_right_and_the_certificates_below() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let l = layout(&g);
+    let x = |id: &str| l.positions[id][0];
+    let y = |id: &str| l.positions[id][1];
+    assert!(x("entry/shop.example.com") < x("ing/shop/web"));
+    assert!(x("ing/shop/web") < x("svc/shop/web"));
+    assert!(x("svc/shop/web") < x("wl/shop/Deployment/web"));
+    assert!(x("wl/shop/Deployment/web") < x("pods/shop/web-7d9"));
+    // The certificate lane is under the flow.
+    assert!(y("secret/shop/shop-tls") > y("svc/shop/web") + layout::NODE_H);
+    assert!(l.lane_top.is_some());
+    // No two nodes overlap.
+    let nodes: Vec<_> = l.positions.values().collect();
+    for (i, a) in nodes.iter().enumerate() {
+        for b in &nodes[i + 1..] {
+            let apart =
+                (a[0] - b[0]).abs() >= layout::NODE_W || (a[1] - b[1]).abs() >= layout::NODE_H;
+            assert!(apart, "{a:?} overlaps {b:?}");
+        }
+    }
+}
+
+#[test]
+fn text_lists_nodes_flow_and_problems() {
+    let mut inputs = workloads("shop", "web", 0, 1);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs.ingress_classes = vec![nginx_class()];
+    let text = to_text(&build(&inputs, &Start::Namespace(None), &options()));
+    assert!(text.contains("Ingress shop/web"));
+    assert!(text.contains("shop/web -> shop/web"));
+    assert!(text.contains("Problems:"));
+}

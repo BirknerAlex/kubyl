@@ -6059,6 +6059,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubyl_routeflow_core"
+version = "0.14.0"
+dependencies = [
+ "jiff 0.2.38",
+ "kubyl_base",
+ "kubyl_kubeconfig_core",
+ "kubyl_resources_core",
+ "serde_json",
+]
+
+[[package]]
 name = "kubyl_security"
 version = "0.14.0"
 dependencies = [
