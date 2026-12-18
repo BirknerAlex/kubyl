@@ -1,18 +1,16 @@
 //! How a proposed change looks: its summary, warnings and diffs, and the dialog that asks the
-//! user (for changes from outside clients, and for production clusters).
+//! user (for changes from outside clients).
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, FocusHandle, Focusable, FontWeight, IntoElement,
+    Render, SharedString, Window, div, prelude::*, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_mcp_core::approval::{ChangeDoc, Decision, Proposal};
 use kubyl_ui::{
-    ActiveColors as _, Button, Colors, Icon, IconButton, IconName, ProdBadge, fonts, h_flex, u,
-    v_flex,
+    ActiveColors as _, Button, Colors, Icon, IconName, ProdBadge, fonts, h_flex, u, v_flex,
 };
 
 fn small(text: impl Into<SharedString>, color: gpui::Hsla) -> impl IntoElement {
@@ -147,8 +145,7 @@ pub fn proposal_body(proposal: &Proposal, colors: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-/// Whether the cluster is flagged PROD now. A cluster can be flagged while a change waits, and
-/// the typed confirmation is owed then too.
+/// Whether the cluster is flagged PROD now (it can be flagged while a change waits).
 pub fn is_production(proposal: &Proposal, cx: &App) -> bool {
     proposal.production
         || kubyl_kube::ConnectionManager::try_global(cx)
@@ -158,8 +155,9 @@ pub fn is_production(proposal: &Proposal, cx: &App) -> bool {
 type OnDecision = Rc<dyn Fn(Decision, &mut Window, &mut App)>;
 
 /// Opens the dialog that asks whether `proposal` may happen. `on_decision` runs once, with
-/// the user's choice. A production cluster needs its name typed before "Apply" works.
-/// The dialog can only be closed by choosing.
+/// the user's choice. A production cluster gets the same question (with a PROD badge and a red
+/// button): allowing changes was the user's decision, and typing a name isn't asked for. The
+/// dialog can only be closed by choosing.
 pub fn ask(
     proposal: Proposal,
     source: impl Into<SharedString>,
@@ -195,10 +193,8 @@ pub fn ask(
 struct AskDialog {
     proposal: Proposal,
     source: SharedString,
-    typed: Entity<InputState>,
     on_decision: OnDecision,
     focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl AskDialog {
@@ -206,27 +202,14 @@ impl AskDialog {
         proposal: Proposal,
         source: SharedString,
         on_decision: OnDecision,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let typed =
-            cx.new(|cx| InputState::new(window, cx).placeholder(proposal.cluster_name.clone()));
-        let subscription = cx.subscribe_in(
-            &typed,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.decide(Decision::Approved, window, cx),
-                _ => {}
-            },
-        );
         Self {
             proposal,
             source,
-            typed,
             on_decision,
             focus: cx.focus_handle(),
-            _subscriptions: vec![subscription],
         }
     }
 
@@ -235,14 +218,12 @@ impl AskDialog {
         is_production(&self.proposal, cx)
     }
 
-    fn approvable(&self, cx: &App) -> bool {
+    fn approvable(&self) -> bool {
         !is_truncated(&self.proposal)
-            && (!self.production(cx)
-                || self.typed.read(cx).value().trim() == self.proposal.cluster_name)
     }
 
     fn decide(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
-        if decision == Decision::Approved && !self.approvable(cx) {
+        if decision == Decision::Approved && !self.approvable() {
             return;
         }
         window.close_dialog(cx);
@@ -260,8 +241,7 @@ impl Render for AskDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let production = self.production(cx);
-        let approvable = self.approvable(cx);
-        let name = self.proposal.cluster_name.clone();
+        let approvable = self.approvable();
         v_flex()
             .child(
                 v_flex()
@@ -279,7 +259,7 @@ impl Render for AskDialog {
                     )
                     .child(small(
                         format!(
-                            "{} wants to change a cluster. Nothing happens until you apply it.",
+                            "{} wants to make a change. Nothing happens until you apply it.",
                             self.source
                         ),
                         colors.text_dim,
@@ -295,49 +275,14 @@ impl Render for AskDialog {
             )
             .when(production, |this| {
                 this.child(
-                    v_flex()
+                    h_flex()
                         .gap(u(6.0))
                         .px(u(16.0))
                         .pb(u(12.0))
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap(u(6.0))
-                                .text_size(u(12.0))
-                                .text_color(colors.text_muted)
-                                .child(ProdBadge)
-                                .child("This is a production cluster. Type")
-                                .child(
-                                    div()
-                                        .font_family(fonts::MONO)
-                                        .text_color(colors.text)
-                                        .child(name.clone()),
-                                )
-                                .child(
-                                    IconButton::new("mcp-typed-copy", IconName::Copy)
-                                        .icon_size(11.0)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                name.clone(),
-                                            ))
-                                        }),
-                                )
-                                .child("to apply."),
-                        )
-                        .child(
-                            div()
-                                .h(u(28.0))
-                                .px(u(8.0))
-                                .flex()
-                                .items_center()
-                                .rounded(u(5.0))
-                                .bg(colors.input_background)
-                                .border_1()
-                                .border_color(colors.border)
-                                .font_family(fonts::MONO)
-                                .text_size(u(12.5))
-                                .child(Input::new(&self.typed).appearance(false)),
-                        ),
+                        .text_size(u(12.0))
+                        .text_color(colors.text_muted)
+                        .child(ProdBadge)
+                        .child("This is a production cluster."),
                 )
             })
             .child(
@@ -358,11 +303,7 @@ impl Render for AskDialog {
                     )
                     .child({
                         let button = Button::new("mcp-apply")
-                            .label(if production {
-                                "Apply to production"
-                            } else {
-                                "Apply"
-                            })
+                            .label("Apply")
                             .disabled(!approvable)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.decide(Decision::Approved, window, cx)
