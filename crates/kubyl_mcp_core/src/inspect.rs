@@ -99,7 +99,7 @@ fn namespace_of<'a>(context: &'a ToolContext, args: &'a Value) -> Result<&'a str
 }
 
 /// One object as JSON; `None` when it doesn't exist or the cluster doesn't serve the kind.
-async fn fetch(
+pub(crate) async fn fetch(
     context: &ToolContext,
     kind: &str,
     namespace: Option<&str>,
@@ -118,7 +118,7 @@ async fn fetch(
 
 /// A list of objects as JSON; empty when the cluster doesn't serve the kind or refuses the
 /// list (the caller says what it couldn't see).
-async fn list(
+pub(crate) async fn list(
     context: &ToolContext,
     kind: &str,
     namespace: Option<&str>,

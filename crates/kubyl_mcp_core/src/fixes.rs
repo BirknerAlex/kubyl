@@ -1,0 +1,608 @@
+//! The fixing tools: the small, usual changes as tools of their own, so the card says what they
+//! do. Rolling back, cordoning, removing a Pod and running or pausing a CronJob.
+//!
+//! They are change tools like the ones in [`crate::changes`]: checked against the live object,
+//! shown to the user as a proposal, and only carried out once they approve. Everything else
+//! (the writes switch, read-only clusters, the re-check after approval) is the handler's.
+
+use kube::api::{Api, DynamicObject, PostParams};
+use kubyl_resources_core::{format, store};
+use serde_json::{Value, json};
+
+use crate::approval::ChangeDoc;
+use crate::changes::{Action, Checked, Job, label, masked_yaml, proposal, refuse_secret, target};
+use crate::inspect::{fetch, list};
+use crate::tools::{
+    ToolContext, api_for, client, int_arg, kube_error, required, resolve, str_arg, typed_json,
+};
+
+/// How long an eviction may be refused before it is given up on.
+const EVICTION_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const NAMES: &[&str] = &[
+    "rollback_resource",
+    "cordon_node",
+    "uncordon_node",
+    "delete_pod",
+    "evict_pod",
+    "trigger_cronjob",
+    "suspend_cronjob",
+    "resume_cronjob",
+];
+
+/// The tools for `tools/list`.
+pub fn definitions() -> Vec<Value> {
+    let tool = |name: &str,
+                description: &str,
+                properties: Value,
+                required: &[&str],
+                destructive: bool| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": destructive, "openWorldHint": false },
+        })
+    };
+    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let name = json!({"type": "string", "description": "Object name."});
+    let node = json!({"name": {"type": "string", "description": "Node name."}});
+    vec![
+        tool(
+            "rollback_resource",
+            "Roll a Deployment, StatefulSet or DaemonSet back to an earlier revision (see rollout_history), like `kubectl rollout undo`. Without `revision` it goes back to the one before the current. The user sees what changes in the Pod template and must approve.",
+            json!({
+                "kind": {"type": "string", "description": "`deployment`, `statefulset` or `daemonset`."},
+                "name": name, "namespace": namespace,
+                "revision": {"type": "integer", "minimum": 1, "description": "Default: the previous revision."},
+            }),
+            &["kind", "name"],
+            false,
+        ),
+        tool(
+            "cordon_node",
+            "Mark a node unschedulable, so no new Pods land on it; running Pods stay. The user must approve.",
+            node.clone(),
+            &["name"],
+            false,
+        ),
+        tool(
+            "uncordon_node",
+            "Make a cordoned node schedulable again. The user must approve.",
+            node,
+            &["name"],
+            false,
+        ),
+        tool(
+            "delete_pod",
+            "Delete a Pod that a controller manages (Deployment, StatefulSet, Job…), which then creates a replacement. Refuses bare Pods and static Pods, since nothing would recreate them. The user must approve.",
+            json!({"name": name, "namespace": namespace}),
+            &["name"],
+            true,
+        ),
+        tool(
+            "evict_pod",
+            "Evict a Pod through the eviction API, which respects PodDisruptionBudgets (a blocked eviction says so). Same rules as delete_pod. The user must approve.",
+            json!({"name": name, "namespace": namespace}),
+            &["name"],
+            true,
+        ),
+        tool(
+            "trigger_cronjob",
+            "Run a CronJob now by creating a Job from its template, like `kubectl create job --from=cronjob/…`. The user must approve.",
+            json!({"name": name, "namespace": namespace}),
+            &["name"],
+            false,
+        ),
+        tool(
+            "suspend_cronjob",
+            "Pause a CronJob (`spec.suspend: true`): no new Jobs start; running ones continue. The user must approve.",
+            json!({"name": name, "namespace": namespace}),
+            &["name"],
+            false,
+        ),
+        tool(
+            "resume_cronjob",
+            "Resume a paused CronJob. The user must approve.",
+            json!({"name": name, "namespace": namespace}),
+            &["name"],
+            false,
+        ),
+    ]
+}
+
+pub(crate) async fn check(
+    context: &ToolContext,
+    name: &str,
+    args: &Value,
+) -> Option<Result<Checked, String>> {
+    Some(match name {
+        "rollback_resource" => check_rollback(context, args).await,
+        "cordon_node" => check_cordon(context, args, true).await,
+        "uncordon_node" => check_cordon(context, args, false).await,
+        "delete_pod" => check_pod_removal(context, args, false).await,
+        "evict_pod" => check_pod_removal(context, args, true).await,
+        "trigger_cronjob" => check_trigger(context, args).await,
+        "suspend_cronjob" => check_suspend(context, args, true).await,
+        "resume_cronjob" => check_suspend(context, args, false).await,
+        _ => return None,
+    })
+}
+
+fn s<'a>(object: &'a Value, pointer: &str) -> &'a str {
+    format::str_at(object, pointer)
+}
+
+fn owned_by(object: &Value, uid: &str) -> bool {
+    format::array_at(object, "/metadata/ownerReferences")
+        .iter()
+        .any(|o| s(o, "/uid") == uid)
+}
+
+// ----- rollback_resource -----
+
+/// `(revision, Pod template)` of a workload's history, newest first.
+async fn revisions(
+    context: &ToolContext,
+    kind: &str,
+    namespace: &str,
+    uid: &str,
+) -> Vec<(i64, Value)> {
+    let mut found = Vec::new();
+    if kind == "Deployment" {
+        for set in list(context, "replicasets", Some(namespace), Default::default()).await {
+            if !owned_by(&set, uid) {
+                continue;
+            }
+            let revision = s(
+                &set,
+                "/metadata/annotations/deployment.kubernetes.io~1revision",
+            )
+            .parse::<i64>()
+            .unwrap_or(0);
+            let mut template = set["spec"]["template"].clone();
+            // The ReplicaSet's own label; a Deployment's template doesn't carry it.
+            if let Some(labels) = template
+                .pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.remove("pod-template-hash");
+            }
+            found.push((revision, template));
+        }
+    } else {
+        for revision in list(
+            context,
+            "controllerrevisions.apps",
+            Some(namespace),
+            Default::default(),
+        )
+        .await
+        {
+            if owned_by(&revision, uid) {
+                found.push((
+                    revision["revision"].as_i64().unwrap_or(0),
+                    revision["data"]["spec"]["template"].clone(),
+                ));
+            }
+        }
+    }
+    found.retain(|(revision, template)| *revision > 0 && template.is_object());
+    found.sort_by_key(|(revision, _)| std::cmp::Reverse(*revision));
+    found
+}
+
+async fn check_rollback(context: &ToolContext, args: &Value) -> Result<Checked, String> {
+    let (info, namespace, name) = target(context, args)?;
+    let kind = info.gvk.kind.as_str();
+    if !(info.gvk.group == "apps" && matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")) {
+        return Err(
+            "Only Deployments, StatefulSets and DaemonSets have revisions to roll back to.".into(),
+        );
+    }
+    let namespace = namespace.ok_or("`namespace` is required.")?;
+    let api = api_for(client(context)?, info, Some(namespace));
+    let live = api.get(name).await.map_err(kube_error)?;
+    let live_json = typed_json(&live, info).ok_or("The object couldn't be read.")?;
+    let uid = s(&live_json, "/metadata/uid").to_string();
+    let history = revisions(context, kind, namespace, &uid).await;
+    let what = label(info, Some(namespace), name);
+    let current = if kind == "Deployment" {
+        s(
+            &live_json,
+            "/metadata/annotations/deployment.kubernetes.io~1revision",
+        )
+        .parse::<i64>()
+        .ok()
+        .or_else(|| history.first().map(|(r, _)| *r))
+    } else {
+        history.first().map(|(r, _)| *r)
+    }
+    .ok_or_else(|| format!("{what} has no revision history to roll back to."))?;
+    let wanted = match int_arg(args, "revision") {
+        Some(revision) => revision,
+        None => history
+            .iter()
+            .map(|(r, _)| *r)
+            .find(|r| *r < current)
+            .ok_or_else(|| format!("{what} has no revision before {current}."))?,
+    };
+    if wanted == current {
+        return Ok(Checked::Nothing(format!(
+            "Nothing would change: {what} is already at revision {current}."
+        )));
+    }
+    let Some((_, template)) = history.iter().find(|(r, _)| *r == wanted) else {
+        let known: Vec<String> = history.iter().map(|(r, _)| r.to_string()).collect();
+        return Err(format!(
+            "{what} has no revision {wanted} (it has: {}).",
+            known.join(", ")
+        ));
+    };
+    let old = json!({"spec": {"template": live_json["spec"]["template"]}});
+    let new = json!({"spec": {"template": template}});
+    let mut proposal = proposal(
+        context,
+        format!("Roll back {what} from revision {current} to {wanted}"),
+    )?;
+    proposal.docs.push(ChangeDoc {
+        label: what,
+        old: Some(masked_yaml(old)),
+        new: masked_yaml(new),
+    });
+    proposal.warnings.push(
+        "Its pods are replaced one by one with the old template; the workload may be briefly degraded."
+            .into(),
+    );
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Patch {
+            resource: store::api_resource(info),
+            namespace: Some(namespace.to_string()),
+            name: name.to_string(),
+            patch_type: "json".into(),
+            patch: json!([{"op": "replace", "path": "/spec/template", "value": template}]),
+            resource_version: live.metadata.resource_version.clone(),
+        },
+    ))))
+}
+
+// ----- cordon_node, uncordon_node -----
+
+async fn check_cordon(
+    context: &ToolContext,
+    args: &Value,
+    cordon: bool,
+) -> Result<Checked, String> {
+    let name = required(args, "name")?;
+    let info = resolve(context, "nodes")?;
+    let api = api_for(client(context)?, info, None);
+    let live = api.get(name).await.map_err(kube_error)?;
+    let current = live
+        .data
+        .pointer("/spec/unschedulable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if current == cordon {
+        return Ok(Checked::Nothing(format!(
+            "Nothing would change: node {name} is already {}.",
+            if cordon { "cordoned" } else { "schedulable" }
+        )));
+    }
+    let mut proposal = proposal(
+        context,
+        format!("{} node {name}", if cordon { "Cordon" } else { "Uncordon" }),
+    )?;
+    if cordon {
+        proposal
+            .warnings
+            .push("Running Pods stay; no new Pods are scheduled on the node.".into());
+    }
+    proposal.docs.push(ChangeDoc {
+        label: format!("node {name}"),
+        old: Some(format!("spec:\n  unschedulable: {current}\n")),
+        new: format!("spec:\n  unschedulable: {cordon}\n"),
+    });
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Patch {
+            resource: store::api_resource(info),
+            namespace: None,
+            name: name.to_string(),
+            patch_type: "merge".into(),
+            patch: json!({"spec": {"unschedulable": cordon}}),
+            resource_version: live.metadata.resource_version.clone(),
+        },
+    ))))
+}
+
+// ----- delete_pod, evict_pod -----
+
+async fn check_pod_removal(
+    context: &ToolContext,
+    args: &Value,
+    evict: bool,
+) -> Result<Checked, String> {
+    let name = required(args, "name")?;
+    let namespace = str_arg(args, "namespace")
+        .or(context.namespace.as_deref())
+        .ok_or("`namespace` is required.")?;
+    let info = resolve(context, "pods")?;
+    refuse_secret(info, "remove")?;
+    let pod = fetch(context, "pods", Some(namespace), name)
+        .await?
+        .ok_or_else(|| format!("Pod {namespace}/{name} doesn't exist."))?;
+    let owners = format::array_at(&pod, "/metadata/ownerReferences");
+    let controller = owners
+        .iter()
+        .find(|o| o["controller"].as_bool().unwrap_or(false));
+    if pod["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string() {
+        return Err(format!(
+            "Pod {namespace}/{name} is a static Pod mirrored from a node's manifest; deleting it does nothing (the kubelet recreates it from the file)."
+        ));
+    }
+    let Some(controller) = controller else {
+        return Err(format!(
+            "Pod {namespace}/{name} has no controller, so nothing would recreate it and it would be gone for good. Use delete_resource if that is what the user wants."
+        ));
+    };
+    let what = format!("pod {namespace}/{name}");
+    let verb = if evict { "Evict" } else { "Delete" };
+    let mut proposal = proposal(context, format!("{verb} {what}"))?;
+    let owner_kind = s(controller, "/kind");
+    proposal.warnings.push(format!(
+        "{owner_kind} {} will create a replacement.",
+        s(controller, "/name")
+    ));
+    match owner_kind {
+        "StatefulSet" => proposal.warnings.push(
+            "A StatefulSet recreates the Pod with the same name; it is down until the new one is ready.".into(),
+        ),
+        "Job" => proposal
+            .warnings
+            .push("A Job may count this as a failed attempt.".into()),
+        _ => {}
+    }
+    let st = kubyl_resources_core::status::pod_status(&pod);
+    proposal.docs.push(ChangeDoc {
+        label: what,
+        old: Some(format!(
+            "status: {}\nready: {}\nnode: {}\nrestarts: {}\n",
+            st.reason,
+            st.ready_label(),
+            s(&pod, "/spec/nodeName"),
+            st.restarts
+        )),
+        new: String::new(),
+    });
+    let uid = pod["metadata"]["uid"].as_str().map(String::from);
+    let resource = store::api_resource(info);
+    let action = if evict {
+        let (namespace, name) = (namespace.to_string(), name.to_string());
+        Action::Run(Job::new(move |client| async move {
+            // Built by hand: kube's `evict` names the delete options `delete_options`, which the
+            // API server doesn't read, so the UID precondition would be dropped.
+            let eviction = json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": {"name": name, "namespace": namespace},
+                "deleteOptions": uid.map(|uid| json!({"preconditions": {"uid": uid}})),
+            });
+            let request = http::Request::post(format!(
+                "/api/v1/namespaces/{namespace}/pods/{name}/eviction"
+            ))
+            .header("content-type", "application/json")
+            .body(eviction.to_string().into_bytes())
+            .map_err(|e| e.to_string())?;
+            // The client retries a 429 with a backoff, as kubectl does while a budget blocks;
+            // don't make the agent wait for ever.
+            match tokio::time::timeout(EVICTION_WAIT, client.request::<Value>(request)).await {
+                Ok(result) => eviction_outcome(&name, result),
+                Err(_) => Err(blocked_message(&name, "it kept being refused")),
+            }
+        }))
+    } else {
+        Action::Delete {
+            resource,
+            namespace: Some(namespace.to_string()),
+            name: name.to_string(),
+            uid,
+        }
+    };
+    Ok(Checked::Change(Box::new((proposal, action))))
+}
+
+// ----- trigger_cronjob, suspend_cronjob, resume_cronjob -----
+
+async fn cronjob(context: &ToolContext, args: &Value) -> Result<(Value, String, String), String> {
+    let name = required(args, "name")?.to_string();
+    let namespace = str_arg(args, "namespace")
+        .or(context.namespace.as_deref())
+        .ok_or("`namespace` is required.")?
+        .to_string();
+    let cron = fetch(context, "cronjobs", Some(&namespace), &name)
+        .await?
+        .ok_or_else(|| format!("CronJob {namespace}/{name} doesn't exist."))?;
+    Ok((cron, namespace, name))
+}
+
+async fn check_trigger(context: &ToolContext, args: &Value) -> Result<Checked, String> {
+    let (cron, namespace, name) = cronjob(context, args).await?;
+    let jobs = resolve(context, "jobs")?;
+    let suffix = {
+        // Five base-36 digits of the clock: unique enough, and short.
+        let mut n = jiff::Timestamp::now().as_second().unsigned_abs() % 36u64.pow(5);
+        let mut out = String::new();
+        for _ in 0..5 {
+            out.insert(0, char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+            n /= 36;
+        }
+        out
+    };
+    let short: String = name.chars().take(40).collect();
+    let job_name = format!("{short}-manual-{suffix}");
+    let template = &cron["spec"]["jobTemplate"];
+    let mut annotations = template["metadata"]["annotations"].clone();
+    if !annotations.is_object() {
+        annotations = json!({});
+    }
+    annotations["cronjob.kubernetes.io/instantiate"] = json!("manual");
+    let mut metadata = json!({
+        "name": job_name,
+        "namespace": namespace,
+        "annotations": annotations,
+        "ownerReferences": [{
+            "apiVersion": "batch/v1", "kind": "CronJob", "name": name,
+            "uid": s(&cron, "/metadata/uid"), "controller": true, "blockOwnerDeletion": true,
+        }],
+    });
+    if template["metadata"]["labels"].is_object() {
+        metadata["labels"] = template["metadata"]["labels"].clone();
+    }
+    let job = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": template["spec"]});
+    let mut proposal = proposal(
+        context,
+        format!("Run cronjob {namespace}/{name} now as job {job_name}"),
+    )?;
+    if cron["spec"]["suspend"].as_bool().unwrap_or(false) {
+        proposal
+            .warnings
+            .push("The CronJob is suspended; this still runs one Job.".into());
+    }
+    if s(&cron, "/spec/concurrencyPolicy") == "Forbid" {
+        proposal.warnings.push(
+            "Its concurrency policy is Forbid, but a manual Job isn't held back by it: it may run next to a scheduled one.".into(),
+        );
+    }
+    proposal.docs.push(ChangeDoc {
+        label: format!("job {namespace}/{job_name}"),
+        old: None,
+        new: masked_yaml(job.clone()),
+    });
+    let resource = store::api_resource(jobs);
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Run(Job::new(move |client| async move {
+            let api: Api<DynamicObject> = Api::namespaced_with(client, &namespace, &resource);
+            let object: DynamicObject = serde_json::from_value(job).map_err(|e| e.to_string())?;
+            let params = PostParams {
+                field_manager: Some(kubyl_resources_core::ops::FIELD_MANAGER.into()),
+                ..Default::default()
+            };
+            api.create(&params, &object)
+                .await
+                .map_err(|e| format!("Creating the Job failed: {}", kube_error(e)))?;
+            Ok(format!("Created job {job_name} from cronjob {name}."))
+        })),
+    ))))
+}
+
+async fn check_suspend(
+    context: &ToolContext,
+    args: &Value,
+    suspend: bool,
+) -> Result<Checked, String> {
+    let (cron, namespace, name) = cronjob(context, args).await?;
+    let info = resolve(context, "cronjobs")?;
+    let current = cron["spec"]["suspend"].as_bool().unwrap_or(false);
+    if current == suspend {
+        return Ok(Checked::Nothing(format!(
+            "Nothing would change: cronjob {namespace}/{name} is already {}.",
+            if suspend {
+                "suspended"
+            } else {
+                "running on its schedule"
+            }
+        )));
+    }
+    let mut proposal = proposal(
+        context,
+        format!(
+            "{} cronjob {namespace}/{name}",
+            if suspend { "Suspend" } else { "Resume" }
+        ),
+    )?;
+    if suspend {
+        proposal
+            .warnings
+            .push("No new Jobs start while it is suspended; running ones continue.".into());
+    }
+    proposal.docs.push(ChangeDoc {
+        label: format!("cronjob {namespace}/{name}"),
+        old: Some(format!("spec:\n  suspend: {current}\n")),
+        new: format!("spec:\n  suspend: {suspend}\n"),
+    });
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Patch {
+            resource: store::api_resource(info),
+            namespace: Some(namespace),
+            name,
+            patch_type: "merge".into(),
+            patch: json!({"spec": {"suspend": suspend}}),
+            resource_version: cron["metadata"]["resourceVersion"]
+                .as_str()
+                .map(String::from),
+        },
+    ))))
+}
+
+fn blocked_message(name: &str, detail: &str) -> String {
+    format!(
+        "The eviction of {name} was refused: a PodDisruptionBudget doesn't allow it right now ({detail}). Nothing was changed."
+    )
+}
+
+/// What an eviction request's answer means for the agent.
+fn eviction_outcome(name: &str, result: Result<Value, kube::Error>) -> Result<String, String> {
+    match result {
+        Ok(_) => Ok(format!("Evicted {name}.")),
+        Err(kube::Error::Api(status)) if status.code == 404 => {
+            Ok(format!("{name} was already gone."))
+        }
+        Err(kube::Error::Api(status)) if status.code == 429 => {
+            Err(blocked_message(name, &status.message))
+        }
+        Err(kube::Error::Api(status)) if status.code == 409 => Err(format!(
+            "{name} was replaced after the user reviewed it, so it was not evicted."
+        )),
+        Err(err) => Err(kube_error(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(code: u16, message: &str) -> kube::Error {
+        kube::Error::Api(
+            kube::core::Status::failure(message, "x")
+                .with_code(code)
+                .boxed(),
+        )
+    }
+
+    #[test]
+    fn an_eviction_answer_says_what_happened() {
+        assert_eq!(
+            eviction_outcome("a", Ok(json!({}))),
+            Ok("Evicted a.".into())
+        );
+        assert_eq!(
+            eviction_outcome("a", Err(api(404, "gone"))),
+            Ok("a was already gone.".into())
+        );
+        let blocked = eviction_outcome("a", Err(api(429, "would violate the budget"))).unwrap_err();
+        assert!(
+            blocked.contains("PodDisruptionBudget") && blocked.contains("would violate"),
+            "{blocked}"
+        );
+        let replaced = eviction_outcome("a", Err(api(409, "uid mismatch"))).unwrap_err();
+        assert!(replaced.contains("replaced"), "{replaced}");
+    }
+}

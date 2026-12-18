@@ -42,7 +42,7 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOCS: usize = 20;
 
 pub fn is_change_tool(name: &str) -> bool {
-    CHANGE_TOOLS.contains(&name)
+    CHANGE_TOOLS.contains(&name) || crate::fixes::NAMES.contains(&name)
 }
 
 /// Whether this call is a change: a change tool, or an `http_request` that isn't a read.
@@ -52,6 +52,12 @@ pub fn needs_approval(name: &str, args: &Value) -> bool {
 
 /// The change tools for `tools/list`.
 pub fn definitions() -> Vec<Value> {
+    let mut defs = base_definitions();
+    defs.extend(crate::fixes::definitions());
+    defs
+}
+
+fn base_definitions() -> Vec<Value> {
     let tool = |name: &str,
                 description: &str,
                 properties: Value,
@@ -123,7 +129,7 @@ pub fn definitions() -> Vec<Value> {
 
 /// What a checked change will do once approved.
 #[derive(Debug)]
-enum Action {
+pub(crate) enum Action {
     /// Each document, and whether the object existed when the user reviewed it. One that did
     /// not is created (and fails if someone created it meanwhile) instead of merged into.
     Apply(Vec<(Prepared, bool)>),
@@ -181,7 +187,7 @@ impl std::fmt::Debug for Job {
     }
 }
 
-enum Checked {
+pub(crate) enum Checked {
     /// Nothing would change.
     Nothing(String),
     Change(Box<(Proposal, Action)>),
@@ -264,11 +270,14 @@ async fn check(context: &ToolContext, name: &str, args: &Value) -> Result<Checke
         "scale_resource" => check_scale(context, args).await,
         "restart_resource" => check_restart(context, args).await,
         "http_request" => check_request(context, args).await,
-        other => Err(format!("Kubyl has no change tool named `{other}`.")),
+        other => match crate::fixes::check(context, other, args).await {
+            Some(result) => result,
+            None => Err(format!("Kubyl has no change tool named `{other}`.")),
+        },
     }
 }
 
-fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
+pub(crate) fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
     let cluster = context
         .cluster
         .clone()
@@ -284,7 +293,7 @@ fn proposal(context: &ToolContext, title: String) -> Result<Proposal, String> {
 }
 
 /// `deployment shop/web`.
-fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String {
+pub(crate) fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String {
     let kind = info.gvk.kind.to_lowercase();
     match namespace {
         Some(ns) => format!("{kind} {ns}/{name}"),
@@ -292,7 +301,7 @@ fn label(info: &ApiResourceInfo, namespace: Option<&str>, name: &str) -> String 
     }
 }
 
-fn target<'a>(
+pub(crate) fn target<'a>(
     context: &'a ToolContext,
     args: &'a Value,
 ) -> Result<(&'a ApiResourceInfo, Option<&'a str>, &'a str), String> {
@@ -310,7 +319,7 @@ fn target<'a>(
     Ok((info, namespace, name))
 }
 
-fn refuse_secret(info: &ApiResourceInfo, what: &str) -> Result<(), String> {
+pub(crate) fn refuse_secret(info: &ApiResourceInfo, what: &str) -> Result<(), String> {
     if info.gvk.group.is_empty() && info.gvk.kind == "Secret" {
         return Err(format!(
             "Kubyl doesn't {what} Secrets for agents: values would have to pass through the agent. Ask the user to do it in Kubyl or with kubectl."
@@ -332,7 +341,7 @@ fn comparable(mut object: Value, info_kind: (&str, &str)) -> Value {
 }
 
 /// A comparable object as masked YAML.
-fn masked_yaml(mut object: Value) -> String {
+pub(crate) fn masked_yaml(mut object: Value) -> String {
     redact::mask_object(&mut object);
     format::to_yaml(&object)
 }
@@ -982,7 +991,12 @@ mod tests {
     fn every_change_tool_has_a_definition_and_is_not_read_only() {
         let defs = definitions();
         let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
-        assert_eq!(names, CHANGE_TOOLS);
+        let expected: Vec<&str> = CHANGE_TOOLS
+            .iter()
+            .chain(crate::fixes::NAMES)
+            .copied()
+            .collect();
+        assert_eq!(names, expected);
         for def in &defs {
             assert_eq!(def["annotations"]["readOnlyHint"], false);
         }
