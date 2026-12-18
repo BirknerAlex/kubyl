@@ -574,7 +574,10 @@ mod tests {
             &token,
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         ));
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(
+            tools["result"]["tools"].as_array().unwrap().len(),
+            crate::tools::definitions().len() + crate::changes::definitions().len() + 1
+        );
         let refused = runtime.block_on(post(
             &url,
             &token,

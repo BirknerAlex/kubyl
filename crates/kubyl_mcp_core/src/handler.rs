@@ -125,8 +125,9 @@ so don't try to work around the masking. ",
         if self.writes.is_some() {
             text.push_str(
                 "The read tools can't change anything. The change tools (apply_manifest, patch_resource, delete_resource, \
-scale_resource, restart_resource) work only while the user allows changes, and each change is shown to them \
-for approval in Kubyl before it happens; if they reject it, don't retry it unchanged.",
+scale_resource, restart_resource, and http_request with any method but GET, HEAD or OPTIONS) work only while the user \
+allows changes, and each change is shown to them for approval in Kubyl before it happens; if they reject it, don't \
+retry it unchanged.",
             );
         } else {
             text.push_str(
@@ -177,7 +178,7 @@ for approval in Kubyl before it happens; if they reject it, don't retry it uncha
                     }
                 }
             };
-            if changes::is_change_tool(name) {
+            if changes::needs_approval(name, &arguments) {
                 self.change(&context, name, &arguments).await
             } else {
                 tools::call(&context, name, &arguments).await
@@ -348,7 +349,7 @@ mod tests {
     async fn a_thread_server_offers_changes_only_with_a_gate_and_refuses_them_while_off() {
         let (_tx, context) = watch::channel(cluster("kind-dev", true, true));
         let read_only = ToolsHandler::new(Scope::Cluster(context.clone()), None);
-        assert_eq!(read_only.tools().len(), 11);
+        assert_eq!(read_only.tools().len(), tools::definitions().len());
         assert!(read_only.instructions().contains("can't change"));
 
         let (enabled_tx, enabled) = watch::channel(false);
@@ -365,7 +366,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(
+            names.len(),
+            tools::definitions().len() + changes::definitions().len()
+        );
         assert!(names.contains(&"scale_resource".to_string()));
         assert!(handler.instructions().contains("approval"));
 

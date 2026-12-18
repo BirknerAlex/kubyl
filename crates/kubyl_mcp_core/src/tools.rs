@@ -118,7 +118,7 @@ pub fn definitions() -> Vec<Value> {
     let kind = json!({"type": "string", "description": "Kind, plural or short name, optionally with the group: `pods`, `deploy`, `Deployment`, `certificates.cert-manager.io`."});
     let namespace = json!({"type": "string", "description": "Namespace. Omit for cluster-scoped kinds or (lists) all namespaces."});
     let name = json!({"type": "string", "description": "Object name."});
-    vec![
+    let mut defs = vec![
         tool(
             "cluster_info",
             "The cluster this conversation is about: name, Kubernetes version, flags (production, read-only), what it serves (OpenShift, metrics, Prometheus, alerts) and what the user has open in Kubyl. Call this first.",
@@ -218,7 +218,9 @@ pub fn definitions() -> Vec<Value> {
             json!({ "filter": {"type": "string", "description": "Only kinds whose name or group contains this."} }),
             &[],
         ),
-    ]
+    ];
+    defs.extend(crate::net::definitions());
+    defs
 }
 
 /// Runs tool `name` with `args`. Never panics on bad input; errors come back as text.
@@ -261,6 +263,8 @@ async fn dispatch(context: &ToolContext, name: &str, args: &Value) -> Result<Str
         "alerts" => alerts(context, args),
         "can_i" => can_i(context, args).await,
         "api_resources" => api_resources(context, args),
+        "list_ports" => crate::net::list_ports(context, args).await,
+        "http_request" => crate::net::http_request(context, args).await,
         other => Err(format!("Kubyl has no tool named `{other}`.")),
     }
 }
@@ -1021,7 +1025,8 @@ mod tests {
             .iter()
             .map(|d| d["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), definitions().len());
+        assert!(names.contains(&"http_request".to_string()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let context = ToolContext {
             cluster_name: "kind-dev".into(),

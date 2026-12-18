@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
+
 use kube::api::{Api, DeleteParams, DynamicObject, Patch, PatchParams, Preconditions};
 use kube::discovery::ApiResource;
 use kubyl_kube_core::discovery::ApiResourceInfo;
@@ -41,6 +43,11 @@ const MAX_DOCS: usize = 20;
 
 pub fn is_change_tool(name: &str) -> bool {
     CHANGE_TOOLS.contains(&name)
+}
+
+/// Whether this call is a change: a change tool, or an `http_request` that isn't a read.
+pub fn needs_approval(name: &str, args: &Value) -> bool {
+    is_change_tool(name) || (name == "http_request" && crate::net::needs_approval(args))
 }
 
 /// The change tools for `tools/list`.
@@ -151,6 +158,27 @@ enum Action {
         /// The version the user reviewed (a conflict if the object moved on).
         resource_version: Option<String>,
     },
+    /// Anything else (a request, a node operation…): runs once approved.
+    Run(Job),
+}
+
+/// What an approved change does, for tools that bring their own action.
+pub struct Job(Box<dyn FnOnce(kube::Client) -> BoxFuture<'static, Result<String, String>> + Send>);
+
+impl Job {
+    pub fn new<F, Fut>(run: F) -> Self
+    where
+        F: FnOnce(kube::Client) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        Self(Box::new(move |client| Box::pin(run(client))))
+    }
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job")
+    }
 }
 
 enum Checked {
@@ -235,6 +263,7 @@ async fn check(context: &ToolContext, name: &str, args: &Value) -> Result<Checke
         "delete_resource" => check_delete(context, args).await,
         "scale_resource" => check_scale(context, args).await,
         "restart_resource" => check_restart(context, args).await,
+        "http_request" => check_request(context, args).await,
         other => Err(format!("Kubyl has no change tool named `{other}`.")),
     }
 }
@@ -338,6 +367,17 @@ fn kind_warnings(kind: &str, action: &str, out: &mut Vec<String>) {
         _ => return,
     };
     out.push(warning.to_string());
+}
+
+// ----- http_request (every method but the read ones) -----
+
+async fn check_request(context: &ToolContext, args: &Value) -> Result<Checked, String> {
+    let prepared = crate::net::prepare(context, args).await?;
+    let proposal = prepared.proposal(proposal(context, String::new())?);
+    Ok(Checked::Change(Box::new((
+        proposal,
+        Action::Run(Job::new(move |_| prepared.send())),
+    ))))
 }
 
 // ----- apply_manifest -----
@@ -753,6 +793,7 @@ async fn check_restart(context: &ToolContext, args: &Value) -> Result<Checked, S
 
 async fn execute(client: kube::Client, action: Action) -> Result<String, String> {
     match action {
+        Action::Run(job) => (job.0)(client).await,
         Action::Apply(docs) => {
             let mut lines = Vec::new();
             let mut failed = false;

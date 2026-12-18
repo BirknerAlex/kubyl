@@ -946,7 +946,10 @@ mod reach_tests {
             }
         );
         assert_eq!(forward.port, RemotePort::Container(Some(6060)));
-        assert_eq!(forward.ephemeral.as_deref(), Some("Agent · pod/web-1 :6060"));
+        assert_eq!(
+            forward.ephemeral.as_deref(),
+            Some("Agent · pod/web-1 :6060")
+        );
         assert!(core.active().is_empty(), "temporary forwards aren't listed");
 
         core.forwards.get_mut(&id).unwrap().state = ForwardState::Starting;
