@@ -50,13 +50,13 @@ pub fn definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": destructive, "openWorldHint": false },
         })
     };
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
     let name = json!({"type": "string", "description": "Object name."});
     let node = json!({"name": {"type": "string", "description": "Node name."}});
     vec![
         tool(
             "rollback_resource",
-            "Roll a Deployment, StatefulSet or DaemonSet back to an earlier revision (see rollout_history), like `kubectl rollout undo`. Without `revision` it goes back to the one before the current. The user sees what changes in the Pod template and must approve.",
+            "Roll a Deployment, StatefulSet or DaemonSet back to an earlier revision (default: the previous one), like `kubectl rollout undo`. The user approves the template diff.",
             json!({
                 "kind": {"type": "string", "description": "`deployment`, `statefulset` or `daemonset`."},
                 "name": name, "namespace": namespace,
@@ -81,7 +81,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "drain_node",
-            "Cordon a node and evict its Pods through the eviction API, which respects PodDisruptionBudgets, like `kubectl drain`. DaemonSet and static Pods stay. The user sees every Pod that goes and any budget that would block, and must approve. Refuses Pods that no controller would recreate and Pods with emptyDir data unless you set `force` / `delete_emptydir_data`.",
+            "Cordon a node and evict its Pods through the eviction API (budgets respected), like `kubectl drain`. DaemonSet and static Pods stay. Refuses Pods without a controller or with emptyDir data unless `force` / `delete_emptydir_data`. The user approves.",
             json!({
                 "name": {"type": "string", "description": "Node name."},
                 "force": {"type": "boolean", "description": "Also evict Pods without a controller (they are gone for good)."},
@@ -92,14 +92,14 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "delete_pod",
-            "Delete a Pod that a controller manages (Deployment, StatefulSet, Job…), which then creates a replacement. Refuses bare Pods and static Pods, since nothing would recreate them. The user must approve.",
+            "Delete a Pod that a controller recreates (refuses bare and static Pods). The user approves.",
             json!({"name": name, "namespace": namespace}),
             &["name"],
             true,
         ),
         tool(
             "evict_pod",
-            "Evict a Pod through the eviction API, which respects PodDisruptionBudgets (a blocked eviction says so). Same rules as delete_pod. The user must approve.",
+            "Like delete_pod, through the eviction API, which respects PodDisruptionBudgets.",
             json!({"name": name, "namespace": namespace}),
             &["name"],
             true,

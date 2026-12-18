@@ -33,7 +33,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_DEBUG_IMAGE: &str = "busybox:1.37";
 
 pub fn definitions() -> Vec<Value> {
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
     let tool = |name: &str,
                 description: &str,
                 properties: Value,
@@ -52,7 +52,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "exec_in_pod",
-            "Run a command inside a running Pod's container and get its output (no terminal, no input; 30 s; output capped). It runs with the workload's permissions and can change files and processes, so the user sees the exact command line and must approve. Pass the program and arguments as `command` (an array), or a shell line as `shell` (run as `sh -c`). Variables whose names look like credentials are masked in the output.",
+            "Run a command in a running container (no terminal or input, 30 s, output capped) with the workload's permissions. Pass `command` (argv) or `shell` (run as `sh -c`). The user approves the exact line; credential-like variables are masked in the output.",
             json!({
                 "name": {"type": "string", "description": "Pod name."}, "namespace": namespace,
                 "container": {"type": "string", "description": "Required when the Pod has several containers."},
@@ -64,14 +64,14 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "dns_check",
-            "Resolve a name from inside the cluster, with the cluster's DNS, from a short-lived Pod in the namespace (`nslookup`). Creates and deletes a Pod, so the user must approve.",
+            "Resolve a name from inside the cluster (`nslookup` in a short-lived Pod). The user approves.",
             json!({"host": {"type": "string", "description": "e.g. `api.shop.svc.cluster.local`, or `example.com`."}, "namespace": namespace}),
             &["host"],
             false,
         ),
         tool(
             "connectivity_check",
-            "Test whether a TCP connection from inside the cluster works (a short-lived Pod in the namespace runs `nc -z`): to a Service name, a Pod IP or any host and port, so network policies and DNS apply as for a workload. Creates and deletes a Pod, so the user must approve.",
+            "Test a TCP connection from inside the cluster (`nc -z` in a short-lived Pod), so DNS and network policies apply. The user approves.",
             json!({"host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "namespace": namespace}),
             &["host", "port"],
             false,

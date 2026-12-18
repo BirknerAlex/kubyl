@@ -31,36 +31,36 @@ pub fn definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         })
     };
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
-    let kind = json!({"type": "string", "description": "Kind, plural or short name: `deploy`, `svc`, `Ingress`."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
+    let kind = json!({"type": "string", "description": "Kind, plural or short name (`deploy`)."});
     vec![
         tool(
             "diagnose_pod",
-            "Why a Pod isn't running or ready, in one call: status, every container's state and last termination (reason, exit code, OOM), conditions, probes, recent events, and the tail of the previous logs of containers that restarted. Ends with findings in plain words.",
+            "Why a Pod isn't running or ready, in one call: status, container states and terminations (OOM, exit codes), probes, events, previous logs, and findings.",
             json!({"name": {"type": "string", "description": "Pod name."}, "namespace": namespace}),
             &["name"],
         ),
         tool(
             "related_resources",
-            "What an object is connected to: owners (Pod → ReplicaSet → Deployment), children (a workload's Pods), Services and their endpoints, Ingresses, volumes and claims, the node. Works best for Pods, Services, Ingresses, PersistentVolumeClaims, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs.",
+            "What an object connects to: owners, children, Services and endpoints, Ingresses, volumes, node. Best for Pods, Services, Ingresses, PVCs and workloads.",
             json!({"kind": kind, "name": {"type": "string"}, "namespace": namespace}),
             &["kind", "name"],
         ),
         tool(
             "rollout_status",
-            "Whether a Deployment, StatefulSet or DaemonSet rollout is complete, in progress or stuck, and why: replica counts, conditions, and the problems of the new Pods.",
+            "Whether a Deployment, StatefulSet or DaemonSet rollout is complete, in progress or stuck, and why.",
             json!({"kind": kind, "name": {"type": "string"}, "namespace": namespace}),
             &["kind", "name"],
         ),
         tool(
             "rollout_history",
-            "The revisions of a Deployment, StatefulSet or DaemonSet: revision number, images, change cause and age, newest first, like `kubectl rollout history`.",
+            "Revisions of a Deployment, StatefulSet or DaemonSet: number, images, change cause, age.",
             json!({"kind": kind, "name": {"type": "string"}, "namespace": namespace}),
             &["kind", "name"],
         ),
         tool(
             "node_status",
-            "A node's health: conditions, taints, cordon state, capacity vs allocatable vs what its Pods request, the Pods that aren't healthy, and its recent events.",
+            "A node's conditions, taints, cordon state, requested vs allocatable resources, unhealthy Pods and events.",
             json!({"name": {"type": "string", "description": "Node name."}}),
             &["name"],
         ),

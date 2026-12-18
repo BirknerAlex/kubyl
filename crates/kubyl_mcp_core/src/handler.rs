@@ -42,6 +42,23 @@ pub async fn serve_cluster(
     .await
 }
 
+/// The tools an agent reaches for in nearly every conversation, flagged `anthropic/alwaysLoad`
+/// so Claude Code keeps their schemas in the prompt. Past a size it defers the tools of an MCP
+/// server behind a search, and a model that calls a deferred tool blind guesses its arguments and
+/// fails once. The rest of the (many) tools stay deferrable: the agent finds them when it needs
+/// them. What is here is what starts and drives most investigations: look at the cluster, read
+/// objects, events and logs, and ask why a Pod isn't running.
+pub const ALWAYS_LOADED: &[&str] = &[
+    "list_clusters",
+    "cluster_info",
+    "list_resources",
+    "get_resource",
+    "describe",
+    "events",
+    "logs",
+    "diagnose_pod",
+];
+
 pub struct ToolsHandler {
     scope: Scope,
     writes: Option<Writes>,
@@ -169,6 +186,14 @@ to them for approval in Kubyl before it happens; if they reject it, don't retry 
                     "annotations": { "readOnlyHint": true, "openWorldHint": false },
                 }),
             );
+        }
+        for def in &mut defs {
+            if def["name"]
+                .as_str()
+                .is_some_and(|name| ALWAYS_LOADED.contains(&name))
+            {
+                def["_meta"] = json!({ "anthropic/alwaysLoad": true });
+            }
         }
         defs
     }
@@ -353,6 +378,40 @@ mod tests {
         );
         assert!(text.contains("kind-dev: not connected"));
         assert!(list_clusters(&[]).contains("no clusters"));
+    }
+
+    #[tokio::test]
+    async fn only_the_core_tools_ask_to_stay_in_the_prompt() {
+        let (_tx, context) = watch::channel(cluster("kind-dev", true, true));
+        let handler = ToolsHandler::new(Scope::Cluster(context), None);
+        let flagged: Vec<String> = handler
+            .tools()
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true)
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            flagged,
+            [
+                "cluster_info",
+                "list_resources",
+                "get_resource",
+                "describe",
+                "events",
+                "logs",
+                "diagnose_pod"
+            ]
+        );
+        // Every name on the list is a tool Kubyl has (a typo would silently flag nothing).
+        let all = ToolsHandler::new(Scope::Clusters(watch::channel(Arc::new(vec![])).1), None);
+        let names: Vec<String> = all
+            .tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        for name in ALWAYS_LOADED {
+            assert!(names.contains(&name.to_string()), "{name}");
+        }
     }
 
     #[tokio::test]

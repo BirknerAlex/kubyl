@@ -137,7 +137,7 @@ fn offered_items(pages: &[Page]) -> Vec<(&Page, &Item)> {
 pub fn read_definitions() -> Vec<Value> {
     vec![json!({
         "name": "get_settings",
-        "description": "The Kubyl settings you may change with set_setting (toggles, numbers and fixed choices; never paths, URLs, commands, credentials, the MCP server or the agents' own settings): key, current value, default and what it does.",
+        "description": "Kubyl settings you may change with set_setting (toggles, numbers, fixed choices): key, value, default, meaning.",
         "inputSchema": {
             "type": "object",
             "properties": {"filter": {"type": "string", "description": "Only settings whose key, title or description contains these words."}},
@@ -151,7 +151,7 @@ pub fn read_definitions() -> Vec<Value> {
 pub fn change_definitions() -> Vec<Value> {
     vec![json!({
         "name": "set_setting",
-        "description": "Change one Kubyl setting from get_settings, saved to settings.json. The user sees the old and new value and must approve. `value: null` resets it to the default.",
+        "description": "Change one setting from get_settings. The user approves; `value: null` resets it.",
         "inputSchema": {
             "type": "object",
             "properties": {

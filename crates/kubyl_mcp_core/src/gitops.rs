@@ -32,11 +32,11 @@ const MAX_ROWS: usize = 150;
 pub fn read_definitions() -> Vec<Value> {
     vec![json!({
         "name": "gitops_status",
-        "description": "What Flux and Argo CD report. Without `name`: every Flux object (Kustomizations, HelmReleases, sources) and Argo CD Application, problems first, with state, revision and message. With `kind` and `name`: that object in detail: conditions, revision, source, dependencies' state, and warning events (Argo CD: sync and health, the last operation, resources that are out of sync or unhealthy).",
+        "description": "Flux and Argo CD state. Without `name`: every Flux object and Argo CD Application, problems first. With `kind` and `name`: conditions, revision, source, dependencies, warnings (Argo CD: sync, health, out-of-sync resources).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "description": "`kustomization`, `helmrelease`, `gitrepository`, `application`…"},
+                "kind": {"type": "string", "description": "`kustomization`, `helmrelease`, `application`…"},
                 "name": {"type": "string"},
                 "namespace": {"type": "string"},
             },
@@ -59,13 +59,13 @@ pub fn change_definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         })
     };
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
     vec![
         tool(
             "reconcile",
-            "Ask Flux to reconcile an object now (like `flux reconcile`), or Argo CD to refresh an Application (compare it with Git again; `hard` skips the cache). `with_source` reconciles a Flux object's source first and waits for it. Doesn't suspend or change anything else. The user must approve.",
+            "Ask Flux to reconcile an object now (`with_source`: its source first), or Argo CD to refresh an Application (`hard`: skip the cache). The user approves.",
             json!({
-                "kind": {"type": "string", "description": "`kustomization`, `helmrelease`, `gitrepository`, `application`…"},
+                "kind": {"type": "string", "description": "`kustomization`, `helmrelease`, `application`…"},
                 "name": {"type": "string"}, "namespace": namespace,
                 "with_source": {"type": "boolean", "description": "Flux: reconcile the source first."},
                 "hard": {"type": "boolean", "description": "Argo CD: hard refresh."},
@@ -74,7 +74,7 @@ pub fn change_definitions() -> Vec<Value> {
         ),
         tool(
             "sync",
-            "Sync an Argo CD Application to its target revision, like the Sync button: Kubyl builds the operation as Argo CD does and shows the user what is out of sync before they approve. `prune` also deletes resources that are no longer in Git; `dry_run` only checks.",
+            "Sync an Argo CD Application like the Sync button; the user sees what is out of sync and approves. `prune` deletes resources no longer in Git; `dry_run` only checks.",
             json!({
                 "name": {"type": "string"}, "namespace": namespace,
                 "revision": {"type": "string", "description": "Default: the application's target revision."},

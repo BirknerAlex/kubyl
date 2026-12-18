@@ -71,7 +71,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str], rea
 fn props() -> (Value, Value) {
     (
         json!({"type": "string", "description": "Release name."}),
-        json!({"type": "string", "description": "The release's namespace. Optional while only one release has that name."}),
+        json!({"type": "string", "description": "Release namespace."}),
     )
 }
 
@@ -104,7 +104,7 @@ pub fn read_definitions() -> Vec<Value> {
         ),
         tool(
             "helm_diff",
-            "What differs between two revisions of a release: the chart, the values (key paths; credential-like values are masked) and which objects change and where. Default: the latest against the one before. Manifests themselves aren't returned.",
+            "What differs between two revisions of a release (default: latest vs the one before): chart, value key paths (credentials masked) and changed objects. No manifests.",
             json!({"name": name, "namespace": namespace,
                 "from_revision": {"type": "integer", "minimum": 1},
                 "to_revision": {"type": "integer", "minimum": 1}}),
@@ -120,7 +120,7 @@ pub fn change_definitions() -> Vec<Value> {
     vec![
         tool(
             "helm_rollback",
-            "Roll a Helm release back to an earlier revision (see helm_history), like `helm rollback`. Without `revision` it goes back to the one before the latest. The user sees what changes in values and objects and must approve. Needs the `helm` CLI.",
+            "Roll a Helm release back to an earlier revision (default: the one before the latest), like `helm rollback`. The user approves the values and object changes. Needs `helm`.",
             json!({"name": name, "namespace": namespace,
                 "revision": {"type": "integer", "minimum": 1, "description": "Default: the revision before the latest."}}),
             &["name"],
@@ -128,7 +128,7 @@ pub fn change_definitions() -> Vec<Value> {
         ),
         tool(
             "helm_upgrade",
-            "Upgrade a Helm release, like `helm upgrade`. Kubyl runs a server-side dry run, shows the user what changes (values and objects) and upgrades only after they approve. `values` are YAML overrides merged on top of the release's current values (`reuse_values`, default true). Needs the `helm` CLI and a chart that `helm` can fetch.",
+            "Upgrade a Helm release (dry run first; the user approves the changes). `values`: YAML merged on the current values (`reuse_values`, default true). Needs `helm`.",
             json!({"name": name, "namespace": namespace,
                 "chart": {"type": "string", "description": "`repo/name` of an added repository, or `oci://registry/path/name`."},
                 "version": {"type": "string", "description": "Chart version. Default: the latest."},

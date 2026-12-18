@@ -85,7 +85,7 @@ fn base_definitions() -> Vec<Value> {
         })
     };
     let kind = json!({"type": "string", "description": "Kind, plural or short name: `deploy`, `Deployment`, `certificates.cert-manager.io`."});
-    let namespace = json!({"type": "string", "description": "Namespace. Defaults to the namespace Kubyl shows."});
+    let namespace = json!({"type": "string", "description": "Default: the namespace Kubyl shows."});
     let name = json!({"type": "string", "description": "Object name."});
     vec![
         tool(
