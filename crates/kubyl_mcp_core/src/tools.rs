@@ -66,6 +66,9 @@ pub struct ToolContext {
     pub status: String,
     /// Opens temporary port-forwards for `http_request`. `None`: the host has none.
     pub reach: Option<Arc<dyn Reach>>,
+    /// How the user's `helm` reaches the cluster, for the Helm change tools. `None`: no usable
+    /// `helm`.
+    pub helm: Option<Arc<crate::helm::HelmAccess>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -221,6 +224,7 @@ pub fn definitions() -> Vec<Value> {
     ];
     defs.extend(crate::net::definitions());
     defs.extend(crate::inspect::definitions());
+    defs.extend(crate::helm::read_definitions());
     defs
 }
 
@@ -266,10 +270,15 @@ async fn dispatch(context: &ToolContext, name: &str, args: &Value) -> Result<Str
         "api_resources" => api_resources(context, args),
         "list_ports" => crate::net::list_ports(context, args).await,
         "http_request" => crate::net::http_request(context, args).await,
-        other => match crate::inspect::call(context, other, args).await {
-            Some(result) => result,
-            None => Err(format!("Kubyl has no tool named `{other}`.")),
-        },
+        other => {
+            if let Some(result) = crate::inspect::call(context, other, args).await {
+                result
+            } else if let Some(result) = crate::helm::call(context, other, args).await {
+                result
+            } else {
+                Err(format!("Kubyl has no tool named `{other}`."))
+            }
+        }
     }
 }
 

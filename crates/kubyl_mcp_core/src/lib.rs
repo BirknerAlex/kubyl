@@ -9,6 +9,7 @@
 //!   agent thread) or for all of them (outside clients).
 //! - [`inspect`]: the diagnosing tools (`diagnose_pod`, `related_resources`, rollouts, nodes).
 //! - [`net`]: `http_request` and `list_ports`, HTTP to anything a port-forward reaches.
+//! - [`helm`]: Helm releases for agents (history, values, diff; rollback and upgrade).
 //! - [`hub`]: [`hub::McpHub`], the server outside clients such as Claude Code connect to
 //!   (on by default, port 7421), as a service on `kubyl_base::Host`.
 //! - [`settings`]: the `"mcp"` section of settings.json.
@@ -19,6 +20,7 @@ pub mod approval;
 pub mod changes;
 pub mod fixes;
 pub mod handler;
+pub mod helm;
 pub mod hub;
 pub mod inspect;
 pub mod net;

@@ -7,6 +7,7 @@ use kubyl_alerts::AlertsService;
 use kubyl_alerts::model::Alert;
 use kubyl_core::{ActiveContext, ClusterId};
 use kubyl_kube::ConnectionManager;
+use kubyl_mcp_core::helm::HelmAccess;
 use kubyl_mcp_core::tools::{AlertSummary, ToolContext};
 use kubyl_metrics::MetricsService;
 use kubyl_portforward::manager::PortForwardManager;
@@ -59,6 +60,12 @@ pub fn tool_context(cluster: &ClusterId, cx: &App) -> ToolContext {
         active: is_active,
         status: manager.state(cluster).label(),
         reach: Some(PortForwardManager::app_reach(cx)),
+        helm: kubyl_helm::cli::HelmCli::info(cx).map(|info| {
+            Arc::new(HelmAccess {
+                info,
+                target: kubyl_helm::cli::target(cluster, cx),
+            })
+        }),
     }
 }
 

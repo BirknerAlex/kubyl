@@ -42,7 +42,9 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOCS: usize = 20;
 
 pub fn is_change_tool(name: &str) -> bool {
-    CHANGE_TOOLS.contains(&name) || crate::fixes::NAMES.contains(&name)
+    CHANGE_TOOLS.contains(&name)
+        || crate::fixes::NAMES.contains(&name)
+        || crate::helm::CHANGE_NAMES.contains(&name)
 }
 
 /// Whether this call is a change: a change tool, or an `http_request` that isn't a read.
@@ -54,6 +56,7 @@ pub fn needs_approval(name: &str, args: &Value) -> bool {
 pub fn definitions() -> Vec<Value> {
     let mut defs = base_definitions();
     defs.extend(crate::fixes::definitions());
+    defs.extend(crate::helm::change_definitions());
     defs
 }
 
@@ -270,10 +273,15 @@ async fn check(context: &ToolContext, name: &str, args: &Value) -> Result<Checke
         "scale_resource" => check_scale(context, args).await,
         "restart_resource" => check_restart(context, args).await,
         "http_request" => check_request(context, args).await,
-        other => match crate::fixes::check(context, other, args).await {
-            Some(result) => result,
-            None => Err(format!("Kubyl has no change tool named `{other}`.")),
-        },
+        other => {
+            if let Some(result) = crate::fixes::check(context, other, args).await {
+                result
+            } else if let Some(result) = crate::helm::check(context, other, args).await {
+                result
+            } else {
+                Err(format!("Kubyl has no change tool named `{other}`."))
+            }
+        }
     }
 }
 
@@ -994,6 +1002,7 @@ mod tests {
         let expected: Vec<&str> = CHANGE_TOOLS
             .iter()
             .chain(crate::fixes::NAMES)
+            .chain(crate::helm::CHANGE_NAMES)
             .copied()
             .collect();
         assert_eq!(names, expected);
