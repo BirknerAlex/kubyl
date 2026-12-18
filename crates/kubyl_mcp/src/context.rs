@@ -46,23 +46,50 @@ pub fn serve_settings(cx: &mut App) {
                 SettingsRequest::Catalog { reply } => {
                     reply.send(Settings::catalog(cx)).ok();
                 }
-                SettingsRequest::Set { path, value, reply } => {
-                    // Answer once the file is written, not when memory changed.
-                    match Settings::set_value_saved(cx, &path, value) {
-                        Ok(saved) => cx
-                            .spawn(async move |_| {
-                                reply.send(saved.await).ok();
-                            })
-                            .detach(),
-                        Err(message) => {
-                            reply.send(Err(message)).ok();
-                        }
-                    }
-                }
+                SettingsRequest::Set {
+                    path,
+                    value,
+                    expected,
+                    reply,
+                } => change_setting(cx, &path, value, &expected, reply),
             });
         }
     })
     .detach();
+}
+
+/// Saves a setting an agent changed, if it still has the value the user approved a change of;
+/// answers once settings.json is written.
+fn change_setting(
+    cx: &mut App,
+    path: &[String],
+    value: Option<serde_json::Value>,
+    expected: &serde_json::Value,
+    reply: futures::channel::oneshot::Sender<Result<(), String>>,
+) {
+    let current = Settings::catalog(cx)
+        .iter()
+        .flat_map(|page| page.groups.iter().flat_map(|g| g.items.iter()))
+        .find(|item| item.path == path)
+        .map(|item| item.value.clone());
+    if current.as_ref().is_some_and(|c| c != expected) {
+        reply
+            .send(Err(
+                "It was changed while the approval was open; nothing was saved. Ask again.".into(),
+            ))
+            .ok();
+        return;
+    }
+    match Settings::set_value_saved(cx, path, value) {
+        Ok(saved) => cx
+            .spawn(async move |_| {
+                reply.send(saved.await).ok();
+            })
+            .detach(),
+        Err(message) => {
+            reply.send(Err(message)).ok();
+        }
+    }
 }
 
 /// What `cluster`'s tools can reach right now.
@@ -161,7 +188,23 @@ mod tests {
         );
 
         let path = vec!["mcp".to_string(), "max_tool_output_kib".to_string()];
-        link.set(path.clone(), Some(serde_json::json!(128)))
+        let before = mcp
+            .groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .find(|i| i.key() == "mcp.max_tool_output_kib")
+            .map(|i| i.value.clone())
+            .unwrap();
+        // A change of a value that moved since it was approved is refused.
+        let stale = link
+            .set(
+                path.clone(),
+                Some(serde_json::json!(999)),
+                serde_json::json!(-1),
+            )
+            .await;
+        assert!(stale.is_err());
+        link.set(path.clone(), Some(serde_json::json!(128)), before)
             .await
             .unwrap();
         assert_eq!(
@@ -171,7 +214,11 @@ mod tests {
 
         // A value its section can't parse is refused, and nothing changes.
         let refused = link
-            .set(path.clone(), Some(serde_json::json!("lots")))
+            .set(
+                path.clone(),
+                Some(serde_json::json!("lots")),
+                serde_json::json!(128),
+            )
             .await;
         assert!(refused.is_err());
         assert_eq!(
@@ -180,7 +227,7 @@ mod tests {
         );
 
         // Reset: back to the default.
-        link.set(path, None).await.unwrap();
+        link.set(path, None, serde_json::json!(128)).await.unwrap();
         assert_eq!(
             cx.update(|cx| Settings::get::<McpSettings>(cx).max_tool_output_kib),
             McpSettings::default().max_tool_output_kib

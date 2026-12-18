@@ -387,7 +387,14 @@ async fn a_connectivity_check_runs_nc_in_a_short_lived_hardened_pod_and_deletes_
     let pod = created.lock().clone().unwrap();
     assert_eq!(
         pod["spec"]["containers"][0]["command"],
-        json!(["nc", "-z", "-v", "-w", "5", "api.shop.svc", "80"])
+        json!([
+            "sh",
+            "-c",
+            "nc -w 5 \"$1\" \"$2\" </dev/null && echo \"connected to $1:$2\"",
+            "check",
+            "api.shop.svc",
+            "80"
+        ])
     );
     assert_eq!(pod["spec"]["containers"][0]["image"], "debug:1");
     assert_eq!(pod["spec"]["restartPolicy"], "Never");

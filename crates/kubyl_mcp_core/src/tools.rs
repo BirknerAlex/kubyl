@@ -237,13 +237,19 @@ pub fn definitions() -> Vec<Value> {
 
 /// Runs tool `name` with `args`. Never panics on bad input; errors come back as text.
 pub async fn call(context: &ToolContext, name: &str, args: &Value) -> ToolOutput {
-    let result = tokio::time::timeout(TIMEOUT, dispatch(context, name, args)).await;
+    // An HTTP request has the time to open its forward and then to wait for the answer.
+    let limit = if name == "http_request" {
+        TIMEOUT * 3
+    } else {
+        TIMEOUT
+    };
+    let result = tokio::time::timeout(limit, dispatch(context, name, args)).await;
     let output = match result {
         Ok(Ok(text)) => ToolOutput::ok(text),
         Ok(Err(message)) => ToolOutput::error(message),
         Err(_) => ToolOutput::error(format!(
             "{name} took longer than {}s; narrow it down.",
-            TIMEOUT.as_secs()
+            limit.as_secs()
         )),
     };
     finish(context, name == "logs", output)

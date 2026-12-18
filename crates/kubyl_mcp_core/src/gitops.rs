@@ -91,7 +91,11 @@ pub(crate) async fn call(
     args: &Value,
 ) -> Option<Result<String, String>> {
     match name {
-        "gitops_status" => Some(crate::inspect::with_gaps(gitops_status(context, args)).await),
+        "gitops_status" => Some(
+            crate::inspect::with_gaps(gitops_status(context, args))
+                .await
+                .map(|text| scrub_urls(&text)),
+        ),
         _ => None,
     }
 }
@@ -101,11 +105,14 @@ pub(crate) async fn check(
     name: &str,
     args: &Value,
 ) -> Option<Result<Checked, String>> {
-    Some(match name {
-        "reconcile" => check_reconcile(context, args).await,
-        "sync" => check_sync(context, args).await,
-        _ => return None,
-    })
+    Some(
+        match name {
+            "reconcile" => check_reconcile(context, args).await,
+            "sync" => check_sync(context, args).await,
+            _ => return None,
+        }
+        .map(scrub_checked),
+    )
 }
 
 fn namespace_of<'a>(context: &'a ToolContext, args: &'a Value) -> Result<&'a str, String> {
@@ -728,10 +735,63 @@ fn synced_revision(app: &Value) -> String {
     }
 }
 
-/// The application's source(s) as the sync would use them.
-fn sources_of(app: &Value) -> (Option<Value>, Option<Value>) {
-    (
+/// What a sync would use from the application: its source(s), destination and sync options
+/// (the operation inherits the options when the request names none).
+fn sources_of(app: &Value) -> [Option<Value>; 4] {
+    [
         app.pointer("/spec/source").cloned(),
         app.pointer("/spec/sources").cloned(),
-    )
+        app.pointer("/spec/destination").cloned(),
+        app.pointer("/spec/syncPolicy/syncOptions").cloned(),
+    ]
+}
+
+/// Text without `user:token@` in the URLs in it (repository credentials can sit in messages).
+fn scrub_urls(text: &str) -> String {
+    static URL_USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@"'<>]+@"#).expect("valid pattern")
+    });
+    URL_USERINFO.replace_all(text, "$1").into_owned()
+}
+
+fn scrub_checked(checked: Checked) -> Checked {
+    match checked {
+        Checked::Change(change) => {
+            let (mut proposal, action) = *change;
+            proposal.title = scrub_urls(&proposal.title);
+            for warning in &mut proposal.warnings {
+                *warning = scrub_urls(warning);
+            }
+            for doc in &mut proposal.docs {
+                doc.old = doc.old.take().map(|old| scrub_urls(&old));
+                doc.new = scrub_urls(&doc.new);
+            }
+            Checked::Change(Box::new((proposal, action)))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_in_urls_inside_messages_are_removed() {
+        assert_eq!(
+            scrub_urls("failed to fetch https://ghp_abc123@git.example/private.git: 403"),
+            "failed to fetch https://git.example/private.git: 403"
+        );
+        assert_eq!(
+            scrub_urls("clone ssh://git:secret@host:22/x and https://ok.example/y"),
+            "clone ssh://host:22/x and https://ok.example/y"
+        );
+    }
+
+    #[test]
+    fn a_changed_sync_option_is_a_changed_source() {
+        let before = json!({"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"]}}});
+        let after = json!({"spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true", "Replace=true"]}}});
+        assert_ne!(sources_of(&before), sources_of(&after));
+    }
 }

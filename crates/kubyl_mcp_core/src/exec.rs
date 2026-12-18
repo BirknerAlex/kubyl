@@ -505,12 +505,12 @@ fn check_connectivity(context: &ToolContext, args: &Value) -> Result<Checked, St
         context,
         &namespace,
         format!("Test a TCP connection to {host}:{port} from inside the cluster"),
+        // Plain `nc -w`: connecting and closing is what BusyBox's nc supports (no -z or -v).
         vec![
-            "nc".into(),
-            "-z".into(),
-            "-v".into(),
-            "-w".into(),
-            "5".into(),
+            "sh".into(),
+            "-c".into(),
+            "nc -w 5 \"$1\" \"$2\" </dev/null && echo \"connected to $1:$2\"".into(),
+            "check".into(),
             host,
             port.to_string(),
         ],
@@ -677,7 +677,8 @@ async fn run_check_pod(
         )
         .await;
     let leftover = match &cleanup {
-        Err(kube::Error::Api(status)) if status.code == 404 => String::new(),
+        // Gone, or (a failed UID precondition) no longer this check's Pod: nothing to remove.
+        Err(kube::Error::Api(status)) if status.code == 404 || status.code == 409 => String::new(),
         Err(e) => format!(
             "\nThe check Pod {namespace}/{name} couldn't be deleted ({e}); remove it by hand."
         ),

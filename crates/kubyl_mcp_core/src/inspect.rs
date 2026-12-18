@@ -239,8 +239,7 @@ pub(crate) async fn list_all(
         }
     }
     Err(format!(
-        "There are more than {} {kind}; not planning a change from a partial list.",
-        MAX_PAGES * MAX_LISTED as usize
+        "The {kind} list was still incomplete after {MAX_PAGES} pages; not planning a change from a partial list."
     ))
 }
 
@@ -531,7 +530,7 @@ async fn diagnose_pod(context: &ToolContext, args: &Value) -> Result<String, Str
                     findings.push(format!("{cname} was killed (exit 137: SIGKILL, often the OOM killer or a failed liveness probe)."));
                 } else if code != 0 {
                     findings.push(format!(
-                        "{cname} last exited with code {code} ({reason}); the previous logs above say why."
+                        "{cname} last exited with code {code} ({reason}); its logs (below, if they could be read) say why."
                     ));
                 }
             }
@@ -1294,12 +1293,40 @@ async fn rollout_status(context: &ToolContext, args: &Value) -> Result<String, S
                 .pointer("/updateStrategy/rollingUpdate/partition")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            // Complete for a partition: every Pod from that ordinal up runs the update revision
+            // (the count of updated Pods alone can include Pods below the partition).
+            let update_revision = s(&object, "/status/updateRevision").to_string();
+            let partition_done = if partition > 0 {
+                let pods = match full_selector(&object) {
+                    Some(selector) => {
+                        workload_pods(context, &object, &namespace, &selector, false).await
+                    }
+                    None => Vec::new(),
+                };
+                let targeted: Vec<&Value> = pods
+                    .iter()
+                    .filter(|p| {
+                        format::name(p)
+                            .rsplit('-')
+                            .next()
+                            .and_then(|n| n.parse::<i64>().ok())
+                            .is_some_and(|ordinal| ordinal >= partition)
+                    })
+                    .collect();
+                targeted.len() as i64 >= (desired - partition).max(0)
+                    && targeted.iter().all(|p| {
+                        s(p, "/metadata/labels/controller-revision-hash") == update_revision
+                            && pod_ready(p)
+                    })
+            } else {
+                false
+            };
             verdict = if observed < generation {
                 "in progress: the controller hasn't seen the latest spec yet".to_string()
             } else if s(&object, "/spec/updateStrategy/type") == "OnDelete" {
                 "OnDelete strategy: Pods update only when deleted".to_string()
             } else if partition > 0 {
-                if updated >= (desired - partition).max(0) && ready >= desired {
+                if partition_done {
                     format!(
                         "complete for partition {partition}: Pods below ordinal {partition} intentionally stay on the old revision"
                     )

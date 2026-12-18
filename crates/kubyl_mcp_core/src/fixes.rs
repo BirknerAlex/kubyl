@@ -945,11 +945,15 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
                 },
             ))
             .await;
-            let (mut done, mut gone, mut failed) = (0, 0, Vec::new());
+            let (mut done, mut gone, mut failed, mut unconfirmed) = (0, 0, Vec::new(), Vec::new());
             for (pod, outcome) in results {
                 match outcome {
                     Ok(message) if message.contains("already gone") => gone += 1,
                     Ok(_) => done += 1,
+                    // No answer in time: the eviction may have been accepted.
+                    Err(message) if message.contains("may or may not have been accepted") => {
+                        unconfirmed.push(pod)
+                    }
                     Err(message) => failed.push(format!("{pod}: {message}")),
                 }
             }
@@ -961,8 +965,17 @@ async fn check_drain(context: &ToolContext, args: &Value) -> Result<Checked, Str
                     String::new()
                 }
             );
-            if failed.is_empty() {
+            let mut summary = summary;
+            if !unconfirmed.is_empty() {
+                summary.push_str(&format!(
+                    "\nNo answer in time (they may or may not have been evicted; check them):\n- {}",
+                    unconfirmed.join("\n- ")
+                ));
+            }
+            if failed.is_empty() && unconfirmed.is_empty() {
                 Ok(summary)
+            } else if failed.is_empty() {
+                Err(summary)
             } else {
                 Err(format!(
                     "{summary}\nNot evicted:\n- {}",

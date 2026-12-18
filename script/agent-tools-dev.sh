@@ -31,10 +31,11 @@ k() { kubectl --context "$CONTEXT" "$@"; }
 
 if [ "${1:-}" = "--env" ]; then
   # One file for the test even when KUBECONFIG lists several (it holds this context's
-  # credentials, in a development directory).
+  # credentials, in a development directory). A new file: the source may be this very path.
   mkdir -p "$DIR"
-  kubeconfig="$DIR/kubeconfig"
-  (umask 077; kubectl config view --raw --flatten --minify --context "$CONTEXT" >"$kubeconfig")
+  kubeconfig="$(mktemp "$DIR/kubeconfig.XXXXXX")"
+  chmod 600 "$kubeconfig"
+  kubectl config view --raw --flatten --minify --context "$CONTEXT" >"$kubeconfig" || { rm -f "$kubeconfig"; die "couldn't read the kubeconfig for $CONTEXT"; }
   printf 'export HELM_REPOSITORY_CONFIG=%q HELM_REPOSITORY_CACHE=%q HELM_CONFIG_HOME=%q\n' "$HELM_REPOSITORY_CONFIG" "$HELM_REPOSITORY_CACHE" "$HELM_CONFIG_HOME"
   printf 'export KUBYL_TEST_KUBECONFIG=%q KUBYL_TEST_CONTEXT=%q KUBYL_TEST_CHART=local/demo\n' "$kubeconfig" "$CONTEXT"
   exit 0

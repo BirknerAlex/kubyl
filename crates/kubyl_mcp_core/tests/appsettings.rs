@@ -152,6 +152,7 @@ impl SettingsAccess for Memory {
         &self,
         path: Vec<String>,
         value: Option<Value>,
+        _expected: Value,
     ) -> BoxFuture<'static, Result<(), String>> {
         self.sets.lock().push((path, value));
         Box::pin(async { Ok(()) })

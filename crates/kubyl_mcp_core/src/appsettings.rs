@@ -43,10 +43,13 @@ pub trait SettingsAccess: Send + Sync + 'static {
     /// Every setting with its current value.
     fn catalog(&self) -> BoxFuture<'static, Result<Vec<Page>, String>>;
     /// Sets the value at `path`, or resets it with `None`, and saves settings.json.
+    /// `expected` is the value the user saw when approving; a different current value
+    /// refuses the change (it was changed meanwhile).
     fn set(
         &self,
         path: Vec<String>,
         value: Option<Value>,
+        expected: Value,
     ) -> BoxFuture<'static, Result<(), String>>;
 }
 
@@ -58,6 +61,7 @@ pub enum SettingsRequest {
     Set {
         path: Vec<String>,
         value: Option<Value>,
+        expected: Value,
         reply: oneshot::Sender<Result<(), String>>,
     },
 }
@@ -94,12 +98,18 @@ impl SettingsAccess for ChannelSettings {
         &self,
         path: Vec<String>,
         value: Option<Value>,
+        expected: Value,
     ) -> BoxFuture<'static, Result<(), String>> {
         let requests = self.requests.clone();
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             requests
-                .unbounded_send(SettingsRequest::Set { path, value, reply })
+                .unbounded_send(SettingsRequest::Set {
+                    path,
+                    value,
+                    expected,
+                    reply,
+                })
                 .map_err(|_| UNAVAILABLE.to_string())?;
             answer.await.map_err(|_| UNAVAILABLE.to_string())?
         })
@@ -368,11 +378,12 @@ async fn check_set(context: &ToolContext, args: &Value) -> Result<Checked, Strin
         new: format!("{key}: {}\n", shown(&target)),
     });
     let (path, key) = (item.path.clone(), key.to_string());
+    let expected = item.value.clone();
     Ok(Checked::Change(Box::new((
         proposal,
         Action::Run(Job::local(move || async move {
             access
-                .set(path, new.clone())
+                .set(path, new.clone(), expected)
                 .await
                 .map(|()| match new {
                     Some(new) => format!("Set {key} to {}.", shown(&new)),
