@@ -6082,6 +6082,7 @@ dependencies = [
  "jiff 0.2.38",
  "kubyl_base",
  "kubyl_kubeconfig_core",
+ "kubyl_metrics_core",
  "kubyl_resources_core",
  "kubyl_settings_core",
  "schemars 1.2.2",

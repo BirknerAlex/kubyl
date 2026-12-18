@@ -16,6 +16,7 @@ workspace = true
 jiff.workspace = true
 kubyl_base.workspace = true
 kubyl_kubeconfig_core.workspace = true
+kubyl_metrics_core.workspace = true
 kubyl_resources_core.workspace = true
 kubyl_settings_core.workspace = true
 schemars.workspace = true

@@ -234,6 +234,8 @@ pub struct Edge {
     pub weight: Option<Weight>,
     pub health: Health,
     pub problem: Option<String>,
+    /// Requests per second over the edge, when the controller's metrics say.
+    pub rps: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +255,7 @@ impl Edge {
             weight: None,
             health: Health::Ok,
             problem: None,
+            rps: None,
         }
     }
 

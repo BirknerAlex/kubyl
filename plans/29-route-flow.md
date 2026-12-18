@@ -100,7 +100,7 @@ Graph first, certificates second, stats third. Each step ends green (`cargo fmt`
 3. [x] Gateway API: GatewayClass, Gateway, Listener, the five route kinds, `parentRefs`, `backendRefs` with weights, ReferenceGrants, status conditions; fixtures per route kind (HTTP, GRPC, TLS passthrough and terminate, TCP, UDP)
 4. [x] `kubyl_routeflow`: view, sidebar row, "Show flow" in the details, `:flow`, filters, empty states, settings; the old netflow widgets are reused, not copied
 5. [ ] Certificates: Secret parsing (`certs.rs`, `cargo deny` check of the parser), cert-manager Certificate/Issuer, expiry and SAN checks, ACME group, the `Unreadable` state; test that no key material reaches the model
-6. [ ] Stats framework: `StatsAdapter`, `RouteStats`, windows, demand-driven refresh through `kubyl_metrics_core`, tests with a fake Prometheus
+6. [x] Stats framework: `StatsAdapter`, `RouteStats`, windows, demand-driven refresh through `kubyl_metrics_core`, tests with a fake Prometheus
 7. [ ] Adapter `ingress_nginx`, checked against a live ingress-nginx; then `envoy` (Envoy Gateway first), then `traefik`; one setup script per controller in `script/` (`routeflow-dev.sh`, with a kind cluster, cert-manager, a sample app and traffic)
 8. [ ] Stats in the UI (node numbers, bar, edge width, service-wide tag, detail panel, top paths with the cap)
 9. [ ] `route_flow` MCP tool and its test (graph text, masking, no key material)
