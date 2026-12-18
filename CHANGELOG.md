@@ -2,6 +2,12 @@
 
 All notable changes to Kubyl are documented here.
 
+## [0.14.0] - 2026-12-18
+
+### Features
+
+- Phase 28, more agent tools (HTTP through port-forwards, diagnosing, fixing, Helm, GitOps, exec, settings) (#67) ([f970646](https://github.com/BirknerAlex/kubyl/commit/f97064622939a8ed33f4c1c6e0cd4e2c3140de30))
+
 ## [0.13.1] - 2026-12-17
 
 ### Bug Fixes
