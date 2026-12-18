@@ -29,6 +29,23 @@ pub fn to_text(graph: &Graph) -> String {
         for (k, v) in &n.facts {
             let _ = writeln!(out, "    {k}: {v}");
         }
+        if let Some(s) = &n.stats {
+            let _ = write!(
+                out,
+                "    traffic: {:.2} req/s, {:.2}% 5xx",
+                s.rps,
+                s.error_rate * 100.0
+            );
+            for (name, v) in [("p50", s.p50), ("p95", s.p95), ("p99", s.p99)] {
+                if let Some(v) = v {
+                    let _ = write!(out, ", {name} {:.0} ms", v * 1000.0);
+                }
+            }
+            if s.scope == crate::stats::Scope::Service {
+                let _ = write!(out, " (service-wide)");
+            }
+            let _ = writeln!(out);
+        }
         if n.kind == Kind::Pods {
             for p in &n.pods {
                 let _ = writeln!(out, "    pod {} {} ({})", p.name, p.state, mark(p.health));

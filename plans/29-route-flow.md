@@ -103,7 +103,7 @@ Graph first, certificates second, stats third. Each step ends green (`cargo fmt`
 6. [x] Stats framework: `StatsAdapter`, `RouteStats`, windows, demand-driven refresh through `kubyl_metrics_core`, tests with a fake Prometheus
 7. [ ] Adapter `ingress_nginx`, checked against a live ingress-nginx; then `envoy` (Envoy Gateway first), then `traefik`; one setup script per controller in `script/` (`routeflow-dev.sh`, with a kind cluster, cert-manager, a sample app and traffic)
 8. [x] Stats in the UI (node numbers, bar, edge width, service-wide tag, detail panel, top paths with the cap)
-9. [ ] `route_flow` MCP tool and its test (graph text, masking, no key material)
+9. [x] `route_flow` MCP tool and its test (graph text, masking, no key material)
 10. [ ] Live tests on `script/routeflow-dev.sh`: a healthy route per controller, a Service without endpoints, a missing ReferenceGrant, an expired and an expiring certificate, a hostname outside the SANs, a 70/30 split with real traffic
 11. [ ] README: phase row, a row in the decision table ("Route flow": sources, health rules, the Secret rule, the adapter contract and detection), the `routeflow` settings
 

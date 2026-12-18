@@ -5627,6 +5627,7 @@ dependencies = [
  "kubyl_metrics_core",
  "kubyl_portforward_core",
  "kubyl_resources_core",
+ "kubyl_routeflow_core",
  "kubyl_settings_core",
  "kubyl_yaml_core",
  "parking_lot",
