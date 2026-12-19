@@ -54,7 +54,10 @@ pub fn build(inputs: &Inputs, start: &Start, options: &Options) -> Graph {
     }
     b.secrets();
     let graph = b.graph;
-    restrict(graph, start)
+    let mut graph = restrict(graph, start);
+    // After the restriction: only the Pod groups that stay need their policies judged.
+    crate::policy::apply(&mut graph, inputs);
+    graph
 }
 
 struct Builder<'a> {

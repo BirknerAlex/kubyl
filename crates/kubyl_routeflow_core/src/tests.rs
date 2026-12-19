@@ -668,7 +668,7 @@ fn layout_can_flow_to_the_right() {
         &g,
         &LayoutOptions {
             direction: Direction::Right,
-            certificates: false,
+            ..LayoutOptions::default()
         },
     );
     let x = |id: &str| l.positions[id][0];
@@ -801,4 +801,244 @@ fn a_hop_shows_the_state_of_its_certificate_when_the_lane_is_folded() {
     assert!(badge.text.starts_with("expires in"), "{}", badge.text);
     assert_eq!(badge.secrets, 1);
     assert!(g.cert_badge("svc/shop/web").is_none());
+}
+
+// ---- network policies ----------------------------------------------------------------------
+
+fn controller_pod() -> Arc<Value> {
+    arc(
+        json!({"metadata": {"namespace": "ingress-nginx", "name": "ingress-nginx-controller-abc",
+        "labels": {"app.kubernetes.io/name": "ingress-nginx", "app.kubernetes.io/component": "controller"}}}),
+    )
+}
+
+fn namespace_object(name: &str) -> Arc<Value> {
+    arc(json!({"metadata": {"name": name, "labels": {"kubernetes.io/metadata.name": name}}}))
+}
+
+fn shop_with_nginx() -> Inputs {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs.ingress_classes = vec![nginx_class()];
+    inputs.pods.push(controller_pod());
+    inputs.namespaces = vec![namespace_object("shop"), namespace_object("ingress-nginx")];
+    inputs
+}
+
+fn network_policy(name: &str, ingress: Value) -> Arc<Value> {
+    arc(json!({
+        "metadata": {"namespace": "shop", "name": name},
+        "spec": {"podSelector": {"matchLabels": {"app": "web"}}, "policyTypes": ["Ingress"],
+                 "ingress": ingress}
+    }))
+}
+
+fn badge(g: &Graph) -> PolicyBadge {
+    found(g, "pods/shop/web-7d9")
+        .policy
+        .expect("a policy badge")
+}
+
+#[test]
+fn pods_no_policy_selects_have_no_badge() {
+    let inputs = shop_with_nginx();
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert!(found(&g, "pods/shop/web-7d9").policy.is_none());
+}
+
+#[test]
+fn a_policy_that_lets_the_controller_through_allows() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy(
+        "allow-ingress",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}],
+                "ports": [{"port": 8080}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Allows, "{}", to_text(&g));
+    assert_eq!(g.health(), Health::Ok, "{}", to_text(&g));
+    assert!(has_edge(&g, "pods/shop/web-7d9", "np/shop/allow-ingress"));
+}
+
+#[test]
+fn default_deny_blocks_the_controller() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy("default-deny", json!([]))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+    assert_eq!(g.health(), Health::Broken);
+    assert!(
+        g.problems()
+            .iter()
+            .any(|(_, i)| i.message.contains("blocks traffic from ingress-nginx"))
+    );
+}
+
+#[test]
+fn a_rule_for_another_namespace_or_port_does_not_let_the_controller_through() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy(
+        "elsewhere",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+
+    // Right source, wrong port (the Service targets 8080).
+    inputs.network_policies = vec![network_policy(
+        "wrong-port",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}],
+                "ports": [{"port": 9000}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+}
+
+#[test]
+fn a_pod_selector_alone_means_the_policys_own_namespace() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy(
+        "same-ns",
+        json!([{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-nginx"}}}]}]),
+    )];
+    // The controller is in another namespace: a bare podSelector doesn't reach it.
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+}
+
+#[test]
+fn cidr_rules_are_unsure_not_blocked() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy(
+        "cidr",
+        json!([{"from": [{"ipBlock": {"cidr": "10.0.0.0/8"}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure);
+    assert_ne!(g.health(), Health::Broken);
+}
+
+#[test]
+fn an_unknown_controller_is_unsure() {
+    let mut inputs = shop_with_nginx();
+    inputs.pods.pop();
+    inputs.network_policies = vec![network_policy(
+        "from-somewhere",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure);
+    assert_ne!(g.health(), Health::Broken);
+    // A default deny without any allow rule blocks whoever sends.
+    inputs.network_policies = vec![network_policy("default-deny", json!([]))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+}
+
+fn cilium_policy(name: &str, spec: Value) -> Arc<Value> {
+    arc(json!({"metadata": {"namespace": "shop", "name": name}, "spec": spec}))
+}
+
+#[test]
+fn cilium_policies_select_and_allow_by_endpoints() {
+    let mut inputs = shop_with_nginx();
+    inputs.cilium_policies = vec![cilium_policy(
+        "from-ingress-nginx",
+        json!({"endpointSelector": {"matchLabels": {"app": "web"}},
+               "ingress": [{"fromEndpoints": [{"matchLabels": {
+                   "k8s:io.kubernetes.pod.namespace": "ingress-nginx",
+                   "app.kubernetes.io/name": "ingress-nginx"}}],
+                   "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Allows, "{}", to_text(&g));
+    assert!(has_edge(
+        &g,
+        "pods/shop/web-7d9",
+        "cnp/shop/from-ingress-nginx"
+    ));
+
+    // The same without the namespace stays in the policy's own namespace: blocked.
+    inputs.cilium_policies = vec![cilium_policy(
+        "own-namespace",
+        json!({"endpointSelector": {"matchLabels": {"app": "web"}},
+               "ingress": [{"fromEndpoints": [{"matchLabels": {"app.kubernetes.io/name": "ingress-nginx"}}]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+}
+
+#[test]
+fn cilium_deny_rules_win() {
+    let mut inputs = shop_with_nginx();
+    inputs.cilium_policies = vec![
+        cilium_policy(
+            "allow-all",
+            json!({"endpointSelector": {}, "ingress": [{"fromEntities": ["all"]}]}),
+        ),
+        arc(json!({"metadata": {"name": "no-nginx"},
+            "spec": {"endpointSelector": {"matchLabels": {"app": "web"}},
+                     "ingressDeny": [{"fromEndpoints": [{"matchLabels": {
+                         "k8s:io.kubernetes.pod.namespace": "ingress-nginx"}}]}]}})),
+    ];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+    assert!(g.node("ccnp/no-nginx").is_some());
+}
+
+#[test]
+fn cilium_gateway_traffic_is_the_ingress_entity() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.gateway_classes = vec![arc(json!({"metadata": {"name": "cilium"},
+        "spec": {"controllerName": "io.cilium/gateway-controller"},
+        "status": {"conditions": [{"type": "Accepted", "status": "True"}]}}))];
+    let mut gw = (*gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    ))
+    .clone();
+    gw["spec"]["gatewayClassName"] = json!("cilium");
+    inputs.gateways = vec![arc(gw)];
+    inputs.routes = vec![(
+        "HTTPRoute".into(),
+        http_route(
+            "shop",
+            "web",
+            "edge",
+            "infra",
+            json!([{"name": "web", "port": 80}]),
+        ),
+    )];
+    inputs.cilium_policies = vec![cilium_policy(
+        "from-gateway",
+        json!({"endpointSelector": {"matchLabels": {"app": "web"}},
+               "ingress": [{"fromEntities": ["ingress"]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Allows, "{}", to_text(&g));
+    inputs.cilium_policies = vec![cilium_policy(
+        "only-world",
+        json!({"endpointSelector": {"matchLabels": {"app": "web"}},
+               "ingress": [{"fromEntities": ["world"]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks, "{}", to_text(&g));
+}
+
+#[test]
+fn policies_are_drawn_only_when_asked_for() {
+    let mut inputs = shop_with_nginx();
+    inputs.network_policies = vec![network_policy("default-deny", json!([]))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let folded = layout(&g);
+    assert!(!folded.positions.contains_key("np/shop/default-deny"));
+    let open = layout_with(
+        &g,
+        &LayoutOptions {
+            policies: true,
+            ..LayoutOptions::default()
+        },
+    );
+    assert!(open.positions.contains_key("np/shop/default-deny"));
 }

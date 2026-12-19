@@ -34,6 +34,8 @@ pub struct LayoutOptions {
     pub direction: Direction,
     /// Whether the certificate nodes (Secret, Certificate, Issuer, Challenge) are part of it.
     pub certificates: bool,
+    /// Whether the policy nodes under the Pods are part of it.
+    pub policies: bool,
 }
 
 impl Default for LayoutOptions {
@@ -41,6 +43,7 @@ impl Default for LayoutOptions {
         Self {
             direction: Direction::Down,
             certificates: false,
+            policies: false,
         }
     }
 }
@@ -83,7 +86,9 @@ pub fn layout_with(graph: &Graph, options: &LayoutOptions) -> Layout {
     let ids: Vec<&NodeId> = graph
         .nodes
         .values()
-        .filter(|n| options.certificates || !n.kind.is_tls())
+        .filter(|n| {
+            (options.certificates || !n.kind.is_tls()) && (options.policies || !n.kind.is_policy())
+        })
         .map(|n| &n.id)
         .collect();
     if ids.is_empty() {

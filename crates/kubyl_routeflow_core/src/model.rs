@@ -29,6 +29,8 @@ pub enum Kind {
     Issuer,
     /// An ACME challenge that holds a certificate back.
     Challenge,
+    /// A NetworkPolicy or Cilium policy that selects the Pods of a group.
+    Policy,
 }
 
 impl Kind {
@@ -38,6 +40,11 @@ impl Kind {
             self,
             Kind::Secret | Kind::Certificate | Kind::Issuer | Kind::Challenge
         )
+    }
+
+    /// Nodes of the policy branches under the Pods.
+    pub fn is_policy(self) -> bool {
+        self == Kind::Policy
     }
 
     pub fn label(self) -> &'static str {
@@ -56,6 +63,7 @@ impl Kind {
             Kind::Certificate => "Certificate",
             Kind::Issuer => "Issuer",
             Kind::Challenge => "Challenge",
+            Kind::Policy => "Policy",
         }
     }
 }
@@ -158,6 +166,8 @@ pub struct Node {
     pub controller: Option<String>,
     pub cert: Option<CertSummary>,
     pub stats: Option<crate::stats::RouteStats>,
+    /// What the policies that select a Pod group say about the traffic reaching it.
+    pub policy: Option<PolicyBadge>,
 }
 
 impl Node {
@@ -181,6 +191,7 @@ impl Node {
             controller: None,
             cert: None,
             stats: None,
+            policy: None,
         }
     }
 
@@ -203,6 +214,28 @@ impl Node {
             self.facts.push((key.to_string(), value));
         }
     }
+}
+
+/// What the policies say about traffic reaching a Pod group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyVerdict {
+    /// No policy selects the Pods: everything may reach them.
+    Open,
+    /// Policies select the Pods and let the controller through.
+    Allows,
+    /// Policies select the Pods and nothing lets the controller through.
+    Blocks,
+    /// Can't tell from the objects (L7 rules, CIDR rules, controller Pods not found).
+    Unsure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyBadge {
+    pub verdict: PolicyVerdict,
+    /// `2 policies allow ingress-nginx`, `blocked from ingress-nginx`.
+    pub text: String,
+    /// How many policies select the Pods.
+    pub policies: usize,
 }
 
 /// The folded certificate lane of a hop (see [`Graph::cert_badge`]).
@@ -230,6 +263,8 @@ pub enum EdgeKind {
     IssuedBy,
     /// Holds it back (an ACME challenge).
     Blocks,
+    /// A policy selects these Pods.
+    Guards,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,6 +452,9 @@ pub fn api_resource(kind: &str) -> Option<(&'static str, &'static str)> {
         "Issuer" => ("cert-manager.io", "issuers"),
         "ClusterIssuer" => ("cert-manager.io", "clusterissuers"),
         "Challenge" => ("acme.cert-manager.io", "challenges"),
+        "NetworkPolicy" => ("networking.k8s.io", "networkpolicies"),
+        "CiliumNetworkPolicy" => ("cilium.io", "ciliumnetworkpolicies"),
+        "CiliumClusterwideNetworkPolicy" => ("cilium.io", "ciliumclusterwidenetworkpolicies"),
         _ => return None,
     })
 }

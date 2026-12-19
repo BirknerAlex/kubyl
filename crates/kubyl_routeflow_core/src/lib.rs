@@ -11,6 +11,7 @@ pub mod certs;
 mod inputs;
 pub mod layout;
 mod model;
+pub mod policy;
 pub mod settings;
 pub mod stats;
 mod text;
@@ -19,8 +20,8 @@ pub use build::build;
 pub use inputs::{CertLookup, Inputs, Options, Start};
 pub use layout::{Direction, Layout, LayoutOptions, layout, layout_with};
 pub use model::{
-    CertSummary, Edge, EdgeKind, Graph, Health, Issue, Kind, Node, NodeId, PodInfo, Target, Weight,
-    api_resource, kind_of_resource,
+    CertBadge, CertSummary, Edge, EdgeKind, Graph, Health, Issue, Kind, Node, NodeId, PodInfo,
+    PolicyBadge, PolicyVerdict, Target, Weight, api_resource, kind_of_resource,
 };
 pub use text::to_text;
 

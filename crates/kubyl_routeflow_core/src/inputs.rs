@@ -49,6 +49,12 @@ pub struct Inputs {
     /// Issuers and ClusterIssuers.
     pub issuers: Vec<Arc<Value>>,
     pub challenges: Vec<Arc<Value>>,
+    /// Namespaces (their labels select the source of a policy rule).
+    pub namespaces: Vec<Arc<Value>>,
+    /// NetworkPolicies.
+    pub network_policies: Vec<Arc<Value>>,
+    /// CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies.
+    pub cilium_policies: Vec<Arc<Value>>,
     /// `(namespace, name)` of a Secret → what its `tls.crt` showed.
     pub certs: HashMap<(String, String), CertLookup>,
 }
