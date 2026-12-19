@@ -619,24 +619,7 @@ fn starting_from_a_service_shows_what_points_at_it() {
     assert!(by_pod.node("ing/shop/web").is_some());
 }
 
-#[test]
-fn layout_puts_the_flow_left_to_right_and_the_certificates_below() {
-    let mut inputs = tls_ingress_inputs();
-    inputs
-        .certs
-        .insert(("shop".into(), "shop-tls".into()), found_cert());
-    let g = build(&inputs, &Start::Namespace(None), &options());
-    let l = layout(&g);
-    let x = |id: &str| l.positions[id][0];
-    let y = |id: &str| l.positions[id][1];
-    assert!(x("entry/shop.example.com") < x("ing/shop/web"));
-    assert!(x("ing/shop/web") < x("svc/shop/web"));
-    assert!(x("svc/shop/web") < x("wl/shop/Deployment/web"));
-    assert!(x("wl/shop/Deployment/web") < x("pods/shop/web-7d9"));
-    // The certificate lane is under the flow.
-    assert!(y("secret/shop/shop-tls") > y("svc/shop/web") + layout::NODE_H);
-    assert!(l.lane_top.is_some());
-    // No two nodes overlap.
+fn no_overlaps(l: &Layout) {
     let nodes: Vec<_> = l.positions.values().collect();
     for (i, a) in nodes.iter().enumerate() {
         for b in &nodes[i + 1..] {
@@ -648,6 +631,87 @@ fn layout_puts_the_flow_left_to_right_and_the_certificates_below() {
 }
 
 #[test]
+fn layout_flows_down_and_centres_a_parent_over_its_children() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let l = layout(&g);
+    let y = |id: &str| l.positions[id][1];
+    assert_eq!(l.direction, Direction::Down);
+    assert!(y("entry/shop.example.com") < y("ing/shop/web"));
+    assert!(y("ing/shop/web") < y("svc/shop/web"));
+    assert!(y("svc/shop/web") < y("wl/shop/Deployment/web"));
+    assert!(y("wl/shop/Deployment/web") < y("pods/shop/web-7d9"));
+    // The certificates are folded away unless asked for.
+    assert!(!l.positions.contains_key("secret/shop/shop-tls"));
+    no_overlaps(&l);
+    let with = layout_with(
+        &g,
+        &LayoutOptions {
+            certificates: true,
+            ..LayoutOptions::default()
+        },
+    );
+    assert!(with.positions.contains_key("secret/shop/shop-tls"));
+    no_overlaps(&with);
+}
+
+#[test]
+fn layout_can_flow_to_the_right() {
+    let mut inputs = workloads("shop", "web", 2, 2);
+    inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let l = layout_with(
+        &g,
+        &LayoutOptions {
+            direction: Direction::Right,
+            certificates: false,
+        },
+    );
+    let x = |id: &str| l.positions[id][0];
+    assert!(x("entry/shop.example.com") < x("ing/shop/web"));
+    assert!(x("ing/shop/web") < x("svc/shop/web"));
+    no_overlaps(&l);
+}
+
+#[test]
+fn many_routes_become_strands_side_by_side() {
+    let mut inputs = Inputs::default();
+    for name in ["a", "b", "c"] {
+        let w = workloads("shop", name, 1, 1);
+        inputs.services.extend(w.services);
+        inputs.pods.extend(w.pods);
+        inputs.deployments.extend(w.deployments);
+        inputs.replica_sets.extend(w.replica_sets);
+        inputs.ingresses.push(ingress(
+            "shop",
+            name,
+            &format!("{name}.example.com"),
+            name,
+            80,
+        ));
+    }
+    inputs.ingress_classes = vec![nginx_class()];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let l = layout(&g);
+    let x = |id: &str| l.positions[id][0];
+    // Each Ingress is right above its own Service, and the strands don't mix.
+    for name in ["a", "b", "c"] {
+        assert_eq!(
+            x(&format!("ing/shop/{name}")),
+            x(&format!("svc/shop/{name}")),
+            "{}",
+            to_text(&g)
+        );
+    }
+    assert!(x("svc/shop/a") < x("svc/shop/b") && x("svc/shop/b") < x("svc/shop/c"));
+    no_overlaps(&l);
+}
+
+#[test]
 fn text_lists_nodes_flow_and_problems() {
     let mut inputs = workloads("shop", "web", 0, 1);
     inputs.ingresses = vec![ingress("shop", "web", "shop.example.com", "web", 80)];
@@ -656,4 +720,85 @@ fn text_lists_nodes_flow_and_problems() {
     assert!(text.contains("Ingress shop/web"));
     assert!(text.contains("shop/web -> shop/web"));
     assert!(text.contains("Problems:"));
+}
+
+#[test]
+fn a_namespace_keeps_its_paths_and_not_the_siblings_behind_a_shared_gateway() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    let other = workloads("blog", "site", 1, 1);
+    inputs.services.extend(other.services);
+    inputs.pods.extend(other.pods);
+    inputs.deployments.extend(other.deployments);
+    inputs.replica_sets.extend(other.replica_sets);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    )];
+    inputs.routes = vec![
+        (
+            "HTTPRoute".into(),
+            http_route(
+                "shop",
+                "web",
+                "edge",
+                "infra",
+                json!([{"name": "web", "port": 80}]),
+            ),
+        ),
+        (
+            "HTTPRoute".into(),
+            http_route(
+                "blog",
+                "site",
+                "edge",
+                "infra",
+                json!([{"name": "site", "port": 80}]),
+            ),
+        ),
+    ];
+    let g = build(&inputs, &Start::Namespace(Some("shop".into())), &options());
+    // The way in is there, and so is the path down to the Pods.
+    assert!(g.node("gw/infra/edge").is_some());
+    assert!(g.node("route/HTTPRoute/shop/web").is_some());
+    assert!(g.node("pods/shop/web-7d9").is_some());
+    // The other namespace's route shares the listener, but is not part of this path.
+    assert!(g.node("route/HTTPRoute/blog/site").is_none());
+    assert!(g.node("svc/blog/site").is_none());
+    // All namespaces still shows both.
+    let all = build(&inputs, &Start::Namespace(None), &options());
+    assert!(all.node("route/HTTPRoute/blog/site").is_some());
+}
+
+#[test]
+fn a_shared_issuer_does_not_join_the_certificates_of_other_namespaces() {
+    let mut inputs = tls_ingress_inputs();
+    let ns = inputs.ingresses[0]["metadata"]["namespace"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let g = build(&inputs, &Start::Namespace(Some(ns.clone())), &options());
+    let before = g.nodes.len();
+    // A second namespace with its own Secret behind the same host class adds nothing here.
+    let other = workloads("blog", "site", 1, 1);
+    inputs.services.extend(other.services);
+    inputs
+        .ingresses
+        .push(ingress("blog", "site", "blog.example.com", "site", 80));
+    let g = build(&inputs, &Start::Namespace(Some(ns)), &options());
+    assert_eq!(g.nodes.len(), before);
+}
+
+#[test]
+fn a_hop_shows_the_state_of_its_certificate_when_the_lane_is_folded() {
+    let mut inputs = tls_ingress_inputs();
+    inputs
+        .certs
+        .insert(("shop".into(), "shop-tls".into()), found_cert());
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let badge = g.cert_badge("ing/shop/web").expect("a badge");
+    assert!(badge.text.starts_with("expires in"), "{}", badge.text);
+    assert_eq!(badge.secrets, 1);
+    assert!(g.cert_badge("svc/shop/web").is_none());
 }

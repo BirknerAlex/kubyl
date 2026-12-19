@@ -26,8 +26,8 @@ use kubyl_resources_core::store::api_resource;
 use kubyl_routeflow_core::settings::{RouteflowSettings, StatsMode, StatsWindow};
 use kubyl_routeflow_core::stats::{self, Collected, RouteStats, Scope};
 use kubyl_routeflow_core::{
-    CertLookup, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, Node, Options, Start, build,
-    certs, layout,
+    CertLookup, Direction, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, LayoutOptions,
+    Node, Options, Start, build, certs, layout, layout_with,
 };
 use kubyl_ui::{
     ActiveColors, Button, Colors, Icon, IconName, Segment, Segmented, StatusPill, fonts, h_flex, u,
@@ -186,6 +186,12 @@ pub struct RouteflowView {
     computed: Option<Computed>,
     selected: Option<String>,
     problems_only: bool,
+    /// Which way the flow runs, and whether the certificate nodes are drawn (otherwise a lock
+    /// on the hop that terminates TLS says how the certificate is doing).
+    direction: Direction,
+    certificates: bool,
+    /// The namespace the tab was opened for; `start` is that, or the whole cluster.
+    namespace: Option<String>,
     /// `None`: fitted to the window.
     scale: Option<f32>,
     pan: [f32; 2],
@@ -212,6 +218,10 @@ impl RouteflowView {
         if let Some(manager) = ConnectionManager::try_global(cx) {
             subscriptions.push(cx.observe(&manager, |this, _, cx| this.sync(cx)));
         }
+        let namespace = match &start {
+            Start::Namespace(Some(ns)) => Some(ns.clone()),
+            _ => None,
+        };
         let mut this = Self {
             cluster,
             start,
@@ -220,6 +230,9 @@ impl RouteflowView {
             computed: None,
             selected: None,
             problems_only: false,
+            direction: Direction::Down,
+            certificates: false,
+            namespace,
             scale: None,
             pan: [0.0, 0.0],
             bounds: Rc::new(Cell::new(None)),
@@ -353,6 +366,7 @@ impl RouteflowView {
         }
         let inputs = self.inputs(cx);
         let start = self.start.clone();
+        let layout_options = self.layout_options();
         let warn = if cx.has_global::<kubyl_settings::Settings>() {
             kubyl_settings::Settings::get::<RouteflowSettings>(cx).cert_warn_days
         } else {
@@ -364,7 +378,7 @@ impl RouteflowView {
         };
         let work = cx.background_executor().spawn(async move {
             let graph = build(&inputs, &start, &options);
-            let positions = layout(&graph);
+            let positions = layout_with(&graph, &layout_options);
             Computed {
                 graph: Arc::new(graph),
                 layout: Arc::new(positions),
@@ -554,11 +568,53 @@ impl RouteflowView {
         }
     }
 
+    fn layout_options(&self) -> LayoutOptions {
+        LayoutOptions {
+            direction: self.direction,
+            certificates: self.certificates,
+        }
+    }
+
+    /// Lays the graph out again (the direction or the certificates changed) and refits.
+    fn relayout(&mut self, cx: &mut Context<Self>) {
+        let options = self.layout_options();
+        if let Some(computed) = &mut self.computed {
+            computed.layout = Arc::new(layout_with(&computed.graph, &options));
+        }
+        self.fit(cx);
+    }
+
+    /// The route flow of the namespace, or of every namespace.
+    fn set_all_namespaces(&mut self, all: bool, cx: &mut Context<Self>) {
+        let start = match (&self.namespace, all) {
+            (Some(ns), false) => Start::Namespace(Some(ns.clone())),
+            _ => Start::Namespace(None),
+        };
+        if start == self.start {
+            return;
+        }
+        self.start = start;
+        self.selected = None;
+        self.fit(cx);
+        self.rebuild(cx);
+    }
+
     fn graph(&self) -> Option<&Arc<Graph>> {
         self.computed.as_ref().map(|c| &c.graph)
     }
 
     fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        // A certificate node picked in the panel needs the certificate lane.
+        let tls = id
+            .as_deref()
+            .and_then(|id| self.graph()?.node(id))
+            .is_some_and(|n| n.kind.is_tls());
+        if tls && !self.certificates {
+            self.certificates = true;
+            self.selected = id;
+            self.relayout(cx);
+            return;
+        }
         self.selected = id;
         cx.notify();
     }
@@ -621,7 +677,7 @@ impl RouteflowView {
         let margin = 32.0;
         let fit = ((size[0] - 2.0 * margin) / layout.width.max(1.0))
             .min((size[1] - 2.0 * margin) / layout.height.max(1.0))
-            .clamp(0.3, 1.0);
+            .clamp(0.5, 1.0);
         let scale = self.scale.unwrap_or(fit);
         (scale, self.offset(size, layout, scale))
     }
@@ -666,8 +722,14 @@ impl RouteflowView {
     }
 
     fn visible(&self, graph: &Graph) -> HashSet<String> {
+        let shown = |n: &Node| self.certificates || !n.kind.is_tls();
         if !self.problems_only {
-            return graph.nodes.keys().cloned().collect();
+            return graph
+                .nodes
+                .values()
+                .filter(|n| shown(n))
+                .map(|n| n.id.clone())
+                .collect();
         }
         // The nodes with a problem and the path from the entry to them.
         let bad: HashSet<&str> = graph
@@ -683,14 +745,21 @@ impl RouteflowView {
                     .flat_map(|e| [e.from.as_str(), e.to.as_str()]),
             )
             .collect();
-        let mut keep: HashSet<String> = bad.iter().map(|s| s.to_string()).collect();
+        let mut keep: HashSet<String> = bad
+            .iter()
+            .filter(|id| graph.node(id).is_some_and(shown))
+            .map(|s| s.to_string())
+            .collect();
         let mut grew = true;
         while grew {
             grew = false;
             for edge in &graph.edges {
                 // Upstream of a problem (traffic comes this way) stays; so do certificates
                 // of a problem route.
-                if keep.contains(&edge.to) && !keep.contains(&edge.from) {
+                if keep.contains(&edge.to)
+                    && !keep.contains(&edge.from)
+                    && graph.node(&edge.from).is_some_and(shown)
+                {
                     keep.insert(edge.from.clone());
                     grew = true;
                 }
@@ -797,6 +866,17 @@ fn edge_color(edge: &Edge, colors: &Colors, selected: bool) -> Hsla {
         (_, EdgeKind::Blocks) => colors.yellow,
         _ => colors.text_faint.opacity(0.8),
     }
+}
+
+/// `expires in 40 days` → `40 d`; anything else as is.
+fn badge_text(text: &str) -> String {
+    if let Some(days) = text.strip_prefix("expires in ") {
+        return days.replace(" days", " d");
+    }
+    if let Some(days) = text.strip_prefix("expired ") {
+        return format!("expired {}", days.replace(" days ago", " d"));
+    }
+    text.to_string()
 }
 
 fn short(text: &str, max: usize) -> String {
@@ -941,6 +1021,66 @@ impl RouteflowView {
                             })),
                     ),
             )
+            .when(self.namespace.is_some(), |this| {
+                let all = self.start == Start::Namespace(None);
+                this.child(
+                    Segmented::new()
+                        .child(
+                            Segment::new("rf-this-ns", "Namespace")
+                                .selected(!all)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_all_namespaces(false, cx)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Segment::new("rf-all-ns", "All namespaces")
+                                .selected(all)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.set_all_namespaces(true, cx)),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                Segmented::new()
+                    .child(
+                        Segment::new("rf-down", "Down")
+                            .selected(self.direction == Direction::Down)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.direction = Direction::Down;
+                                this.relayout(cx);
+                            })),
+                    )
+                    .child(
+                        Segment::new("rf-right", "Right")
+                            .selected(self.direction == Direction::Right)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.direction = Direction::Right;
+                                this.relayout(cx);
+                            })),
+                    ),
+            )
+            .child(
+                Segmented::new().child(
+                    Segment::new("rf-certs", "Certificates")
+                        .selected(self.certificates)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.certificates = !this.certificates;
+                            if !this.certificates
+                                && this
+                                    .selected
+                                    .as_deref()
+                                    .and_then(|id| this.graph()?.node(id))
+                                    .is_some_and(|n| n.kind.is_tls())
+                            {
+                                this.selected = None;
+                            }
+                            this.relayout(cx);
+                        })),
+                ),
+            )
             .child(div().flex_1())
             .when(self.has_stats(), |this| {
                 this.child(Segmented::new().children(StatsWindow::ALL.map(|w| {
@@ -1016,7 +1156,7 @@ impl RouteflowView {
             .iter()
             .filter_map(|e| e.rps)
             .fold(0.0_f64, f64::max);
-        let lane_top = positions.lane_top.map(|t| at([0.0, t - 28.0])[1]);
+        let direction = positions.direction;
         layer = layer.child(
             canvas(
                 |_, _, _| (),
@@ -1042,15 +1182,6 @@ impl RouteflowView {
                         }
                         y += 18.0;
                     }
-                    // The line above the certificate lane.
-                    if let Some(y) = lane_top {
-                        let mut line = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
-                        line.move_to(to([16.0, y]));
-                        line.line_to(to([w - 16.0, y]));
-                        if let Ok(path) = line.build() {
-                            window.paint_path(path, paint_colors.border);
-                        }
-                    }
                     for (edge, from, target, touches) in &edges {
                         let color = edge_color(edge, &paint_colors, *touches);
                         let share = edge.weight.map(|w| f32::from(w.share) / 100.0);
@@ -1062,9 +1193,16 @@ impl RouteflowView {
                             _ => 0.0,
                         };
                         let width = 1.5 + share.unwrap_or(0.0).max(traffic) * 3.0;
-                        let dx = ((target[0] - from[0]) / 2.0).max(24.0);
-                        let c1 = [from[0] + dx, from[1]];
-                        let c2 = [target[0] - dx, target[1]];
+                        let (c1, c2) = match direction {
+                            Direction::Right => {
+                                let dx = ((target[0] - from[0]) / 2.0).max(24.0);
+                                ([from[0] + dx, from[1]], [target[0] - dx, target[1]])
+                            }
+                            Direction::Down => {
+                                let dy = ((target[1] - from[1]) / 2.0).max(24.0);
+                                ([from[0], from[1] + dy], [target[0], target[1] - dy])
+                            }
+                        };
                         let mut path = PathBuilder::stroke(px(width));
                         let dashed = edge.health == Health::Broken
                             || matches!(
@@ -1086,8 +1224,18 @@ impl RouteflowView {
                         let head = 6.0 + width;
                         let mut arrow = PathBuilder::fill();
                         arrow.move_to(to(*target));
-                        arrow.line_to(to([target[0] - head, target[1] - head * 0.5]));
-                        arrow.line_to(to([target[0] - head, target[1] + head * 0.5]));
+                        let (p1, p2) = match direction {
+                            Direction::Right => (
+                                [target[0] - head, target[1] - head * 0.5],
+                                [target[0] - head, target[1] + head * 0.5],
+                            ),
+                            Direction::Down => (
+                                [target[0] - head * 0.5, target[1] - head],
+                                [target[0] + head * 0.5, target[1] - head],
+                            ),
+                        };
+                        arrow.line_to(to(p1));
+                        arrow.line_to(to(p2));
                         arrow.close();
                         if let Ok(path) = arrow.build() {
                             window.paint_path(path, color);
@@ -1154,6 +1302,12 @@ impl RouteflowView {
         let card_w = layout::NODE_W * scale;
         let card_h = layout::NODE_H * scale;
         let compact = scale < 0.6;
+        // In a namespace, what belongs to another one (a shared Gateway, a backend across a
+        // ReferenceGrant) is toned down and says where it lives.
+        let scoped = match &self.start {
+            Start::Namespace(Some(ns)) => Some(ns.clone()),
+            _ => None,
+        };
         for node in graph.nodes.values().filter(|n| visible.contains(&n.id)) {
             let Some(pos) = positions.positions.get(&node.id) else {
                 continue;
@@ -1168,7 +1322,16 @@ impl RouteflowView {
                 Health::Warn => colors.yellow.opacity(0.7),
                 _ => colors.border,
             };
+            let foreign = scoped.is_some()
+                && node.namespace.is_some()
+                && node.namespace != scoped
+                && !node.kind.is_tls();
             let dim = matches!(health, Health::Unreadable | Health::Unknown);
+            let badge = if self.certificates || node.kind.is_tls() {
+                None
+            } else {
+                graph.cert_badge(&node.id)
+            };
             layer = layer.child(
                 h_flex()
                     .id(SharedString::from(format!("rf-node-{id}")))
@@ -1185,6 +1348,7 @@ impl RouteflowView {
                     .overflow_hidden()
                     .cursor_pointer()
                     .when(dim, |this| this.opacity(0.75))
+                    .when(foreign && !is_selected, |this| this.opacity(0.65))
                     .map(|this| {
                         if is_selected {
                             this.border_color(colors.accent)
@@ -1231,19 +1395,52 @@ impl RouteflowView {
                             )
                             .when(!compact, |this| {
                                 this.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(u(10.5))
-                                        .text_color(colors.text_faint)
-                                        .child(format!(
-                                            "{}{}",
-                                            node.kind.label(),
-                                            if node.info.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!(" · {}", node.info)
-                                            }
-                                        )),
+                                    h_flex()
+                                        .gap(u(6.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(u(10.5))
+                                                .text_color(colors.text_faint)
+                                                .child(format!(
+                                                    "{}{}{}",
+                                                    node.kind.label(),
+                                                    if node.info.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        format!(" · {}", node.info)
+                                                    },
+                                                    match (&node.namespace, foreign) {
+                                                        (Some(ns), true) => format!(" · {ns}"),
+                                                        _ => String::new(),
+                                                    }
+                                                )),
+                                        )
+                                        .children(badge.as_ref().map(|badge| {
+                                            let color = match badge.health {
+                                                Health::Broken => colors.red,
+                                                Health::Warn => colors.yellow,
+                                                Health::Ok => colors.green,
+                                                _ => colors.text_faint,
+                                            };
+                                            h_flex()
+                                                .flex_none()
+                                                .gap(u(3.0))
+                                                .child(
+                                                    Icon::new(IconName::Lock)
+                                                        .size(10.0)
+                                                        .color(color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(u(10.5))
+                                                        .text_color(color)
+                                                        .child(short(&badge_text(&badge.text), 12)),
+                                                )
+                                        })),
                                 )
                             })
                             .when(!compact && !node.issues.is_empty(), |this| {
@@ -1733,6 +1930,13 @@ mod tests {
         assert_eq!(bytes_rate(2048.0), "2.0 KiB/s");
         assert_eq!(seconds(0.25), "250 ms");
         assert_eq!(seconds(1.5), "1.50 s");
+    }
+
+    #[test]
+    fn certificate_badges_are_short() {
+        assert_eq!(badge_text("expires in 40 days"), "40 d");
+        assert_eq!(badge_text("expired 3 days ago"), "expired 3 d");
+        assert_eq!(badge_text("not found"), "not found");
     }
 
     #[test]

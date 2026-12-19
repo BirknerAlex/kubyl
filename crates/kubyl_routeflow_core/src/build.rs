@@ -1427,7 +1427,9 @@ fn hostnames_overlap(a: &str, b: &str) -> bool {
 
 // ---- Start ---------------------------------------------------------------------------------
 
-/// Keeps what is connected to the start.
+/// Keeps the paths that touch the start: everything upstream (towards the client) and downstream
+/// (towards the Pods) of it, but not the siblings that only share a hop with it. A Gateway that
+/// serves many namespaces, or one ClusterIssuer, doesn't pull the rest of the cluster in.
 fn restrict(graph: Graph, start: &Start) -> Graph {
     let seeds: Vec<NodeId> = match start {
         Start::Namespace(None) => return graph,
@@ -1435,8 +1437,15 @@ fn restrict(graph: Graph, start: &Start) -> Graph {
             .nodes
             .values()
             .filter(|n| {
-                matches!(n.kind, Kind::Ingress | Kind::Gateway | Kind::Route)
-                    && n.namespace.as_deref() == Some(ns)
+                matches!(
+                    n.kind,
+                    Kind::Ingress
+                        | Kind::Gateway
+                        | Kind::Listener
+                        | Kind::Route
+                        | Kind::Service
+                        | Kind::Backend
+                ) && n.namespace.as_deref() == Some(ns)
             })
             .map(|n| n.id.clone())
             .collect(),
@@ -1460,18 +1469,44 @@ fn restrict(graph: Graph, start: &Start) -> Graph {
             .map(|n| n.id.clone())
             .collect(),
     };
+    let flows = |e: &&Edge| !is_tls_edge(e.kind);
     let mut seen: HashSet<NodeId> = HashSet::new();
-    let mut queue: VecDeque<NodeId> = seeds.into_iter().collect();
+    // Downstream, then upstream, each on its own: a node found upstream doesn't lead down again.
+    for downstream in [true, false] {
+        let mut queue: VecDeque<NodeId> = seeds.iter().cloned().collect();
+        let mut walked: HashSet<NodeId> = HashSet::new();
+        while let Some(id) = queue.pop_front() {
+            if !walked.insert(id.clone()) {
+                continue;
+            }
+            seen.insert(id.clone());
+            for edge in graph.edges.iter().filter(flows) {
+                if downstream && edge.from == id {
+                    queue.push_back(edge.to.clone());
+                } else if !downstream && edge.to == id {
+                    queue.push_back(edge.from.clone());
+                }
+            }
+        }
+    }
+    // The certificates of what stays: the Secret a hop terminates TLS with, then its chain.
+    let mut queue: VecDeque<NodeId> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::TerminatesTls && seen.contains(&e.from))
+        .map(|e| e.to.clone())
+        .collect();
     while let Some(id) = queue.pop_front() {
         if !seen.insert(id.clone()) {
             continue;
         }
-        for edge in &graph.edges {
-            if edge.from == id && !seen.contains(&edge.to) {
+        for edge in graph
+            .edges
+            .iter()
+            .filter(|e| is_tls_edge(e.kind) && e.kind != EdgeKind::TerminatesTls)
+        {
+            if edge.from == id {
                 queue.push_back(edge.to.clone());
-            }
-            if edge.to == id && !seen.contains(&edge.from) {
-                queue.push_back(edge.from.clone());
             }
         }
     }
@@ -1487,4 +1522,11 @@ fn restrict(graph: Graph, start: &Start) -> Graph {
             .filter(|e| seen.contains(&e.from) && seen.contains(&e.to))
             .collect(),
     }
+}
+
+fn is_tls_edge(kind: EdgeKind) -> bool {
+    matches!(
+        kind,
+        EdgeKind::TerminatesTls | EdgeKind::ManagedBy | EdgeKind::IssuedBy | EdgeKind::Blocks
+    )
 }

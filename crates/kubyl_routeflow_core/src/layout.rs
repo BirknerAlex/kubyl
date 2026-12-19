@@ -1,119 +1,247 @@
-//! A layered layout, left to right: a column per rank, rows ordered to keep edges short. The
-//! certificate lane (Secrets, Certificates, Issuers) sits under the main flow.
+//! A tidy tree: every node sits in the column (or row) of its rank, and a parent is centred over
+//! the children it brought in, so each route reads as one strand instead of a matrix. A node
+//! several parents point at (a shared Service, a Gateway) is placed once, under the first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Graph, NodeId};
 
 pub const NODE_W: f32 = 210.0;
 pub const NODE_H: f32 = 66.0;
-pub const COL_GAP: f32 = 84.0;
-pub const ROW_GAP: f32 = 22.0;
-/// Space between the main flow and the certificate lane.
-pub const LANE_GAP: f32 = 56.0;
+/// Space between two ranks, along the flow. Wider going down: the edge labels sit there.
+const RANK_GAP_DOWN: f32 = 56.0;
+const RANK_GAP_RIGHT: f32 = 84.0;
+/// Space between two nodes of a rank, across the flow.
+const SIDE_GAP_DOWN: f32 = 24.0;
+const SIDE_GAP_RIGHT: f32 = 22.0;
 
-/// Top-left corners of the nodes, in layout units.
+/// Which way the flow runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Client on top, Pods at the bottom.
+    #[default]
+    Down,
+    /// Client on the left, Pods on the right.
+    Right,
+}
+
+/// What to lay out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutOptions {
+    pub direction: Direction,
+    /// Whether the certificate nodes (Secret, Certificate, Issuer, Challenge) are part of it.
+    pub certificates: bool,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        Self {
+            direction: Direction::Down,
+            certificates: false,
+        }
+    }
+}
+
+/// Top-left corners of the nodes, in layout units. Nodes that are not laid out have none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub positions: BTreeMap<NodeId, [f32; 2]>,
     pub width: f32,
     pub height: f32,
-    /// Where the certificate lane starts (its top), when there is one.
-    pub lane_top: Option<f32>,
+    pub direction: Direction,
 }
 
 impl Layout {
-    /// Where an edge starts (right middle of the source) and ends (left middle of the target).
+    /// Where an edge starts (below or right of the source) and ends (above or left of the
+    /// target).
     pub fn edge_ends(&self, from: &str, to: &str) -> Option<([f32; 2], [f32; 2])> {
         let a = self.positions.get(from)?;
         let b = self.positions.get(to)?;
-        Some((
-            [a[0] + NODE_W, a[1] + NODE_H / 2.0],
-            [b[0], b[1] + NODE_H / 2.0],
-        ))
+        Some(match self.direction {
+            Direction::Down => (
+                [a[0] + NODE_W / 2.0, a[1] + NODE_H],
+                [b[0] + NODE_W / 2.0, b[1]],
+            ),
+            Direction::Right => (
+                [a[0] + NODE_W, a[1] + NODE_H / 2.0],
+                [b[0], b[1] + NODE_H / 2.0],
+            ),
+        })
     }
+}
+
+/// Lays the graph out, flowing down, without the certificates.
+pub fn layout(graph: &Graph) -> Layout {
+    layout_with(graph, &LayoutOptions::default())
 }
 
 /// Lays the graph out.
-pub fn layout(graph: &Graph) -> Layout {
-    if graph.nodes.is_empty() {
-        return Layout::default();
+pub fn layout_with(graph: &Graph, options: &LayoutOptions) -> Layout {
+    let ids: Vec<&NodeId> = graph
+        .nodes
+        .values()
+        .filter(|n| options.certificates || !n.kind.is_tls())
+        .map(|n| &n.id)
+        .collect();
+    if ids.is_empty() {
+        return Layout {
+            direction: options.direction,
+            ..Layout::default()
+        };
     }
-    let ranks = ranks(graph);
-    let main: Vec<&NodeId> = graph
-        .nodes
-        .values()
-        .filter(|n| !n.kind.is_tls())
-        .map(|n| &n.id)
-        .collect();
-    let lane: Vec<&NodeId> = graph
-        .nodes
-        .values()
-        .filter(|n| n.kind.is_tls())
-        .map(|n| &n.id)
-        .collect();
-
-    let main_cols = order(graph, &ranks, &main);
-    let lane_cols = order(graph, &ranks, &lane);
-    let max_rank = ranks.values().copied().max().unwrap_or(0);
-
-    let column_height = |cols: &BTreeMap<usize, Vec<NodeId>>| {
-        cols.values()
-            .map(|c| c.len() as f32 * (NODE_H + ROW_GAP) - ROW_GAP)
-            .fold(0.0_f32, f32::max)
-    };
-    let main_h = column_height(&main_cols);
-    let lane_h = column_height(&lane_cols);
-
-    let mut positions = BTreeMap::new();
-    let place = |cols: &BTreeMap<usize, Vec<NodeId>>,
-                 top: f32,
-                 height: f32,
-                 positions: &mut BTreeMap<NodeId, [f32; 2]>| {
-        for (rank, ids) in cols {
-            let h = ids.len() as f32 * (NODE_H + ROW_GAP) - ROW_GAP;
-            let y0 = top + (height - h) / 2.0;
-            for (row, id) in ids.iter().enumerate() {
-                positions.insert(
-                    id.clone(),
-                    [
-                        *rank as f32 * (NODE_W + COL_GAP),
-                        y0 + row as f32 * (NODE_H + ROW_GAP),
-                    ],
-                );
+    let present: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+    // Children in the order the edges were added (the order of the rules), per node.
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut has_parent: HashSet<&str> = HashSet::new();
+    for e in &graph.edges {
+        if present.contains(e.from.as_str()) && present.contains(e.to.as_str()) {
+            let list = children.entry(e.from.as_str()).or_default();
+            if !list.contains(&e.to.as_str()) {
+                list.push(e.to.as_str());
             }
+            has_parent.insert(e.to.as_str());
         }
-    };
-    place(&main_cols, 0.0, main_h, &mut positions);
-    let lane_top = (!lane_cols.is_empty()).then_some(if main_cols.is_empty() {
-        0.0
-    } else {
-        main_h + LANE_GAP
-    });
-    if let Some(top) = lane_top {
-        place(&lane_cols, top, lane_h, &mut positions);
     }
+    let ranks = ranks(&ids, &children);
+
+    // Across the flow, in node widths (or heights): leaves take the next free slot, a parent
+    // the middle of the children it placed.
+    let mut cross: HashMap<&str, f32> = HashMap::new();
+    let mut cursor = 0.0_f32;
+    let mut roots: Vec<&str> = ids
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|id| !has_parent.contains(id))
+        .collect();
+    // A cycle has no root: start anywhere.
+    if roots.is_empty() {
+        roots.push(ids[0].as_str());
+    }
+    for root in roots {
+        place(root, &children, &mut cross, &mut cursor);
+    }
+    for id in &ids {
+        if !cross.contains_key(id.as_str()) {
+            place(id.as_str(), &children, &mut cross, &mut cursor);
+        }
+    }
+
+    // Keep the nodes of one rank apart where a parent's middle pulled them together.
+    let mut by_rank: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for id in &ids {
+        by_rank.entry(ranks[id.as_str()]).or_default().push(id);
+    }
+    for list in by_rank.values_mut() {
+        list.sort_by(|a, b| cross[a].total_cmp(&cross[b]).then_with(|| a.cmp(b)));
+        let mut next = f32::MIN;
+        for id in list.iter() {
+            let c = cross[id].max(next);
+            cross.insert(id, c);
+            next = c + 1.0;
+        }
+    }
+    let low = cross.values().copied().fold(f32::MAX, f32::min);
+
+    let (rank_extent, side_extent, rank_gap, side_gap) = match options.direction {
+        Direction::Down => (NODE_H, NODE_W, RANK_GAP_DOWN, SIDE_GAP_DOWN),
+        Direction::Right => (NODE_W, NODE_H, RANK_GAP_RIGHT, SIDE_GAP_RIGHT),
+    };
+    let max_rank = ranks.values().copied().max().unwrap_or(0);
+    let max_cross = cross.values().copied().fold(0.0_f32, f32::max) - low;
+    let along = |rank: usize| rank as f32 * (rank_extent + rank_gap);
+    let across = |c: f32| (c - low) * (side_extent + side_gap);
+    let mut positions = BTreeMap::new();
+    for id in &ids {
+        let (r, c) = (along(ranks[id.as_str()]), across(cross[id.as_str()]));
+        positions.insert(
+            (*id).clone(),
+            match options.direction {
+                Direction::Down => [c, r],
+                Direction::Right => [r, c],
+            },
+        );
+    }
+    let rank_total = (max_rank + 1) as f32 * (rank_extent + rank_gap) - rank_gap;
+    let side_total = max_cross * (side_extent + side_gap) + side_extent;
+    let (width, height) = match options.direction {
+        Direction::Down => (side_total, rank_total),
+        Direction::Right => (rank_total, side_total),
+    };
     Layout {
         positions,
-        width: (max_rank + 1) as f32 * (NODE_W + COL_GAP) - COL_GAP,
-        height: lane_top.map(|t| t + lane_h).unwrap_or(main_h),
-        lane_top,
+        width,
+        height,
+        direction: options.direction,
     }
 }
 
-/// Longest path from a source: a node sits right of everything that feeds it.
-fn ranks(graph: &Graph) -> HashMap<NodeId, usize> {
-    let mut ranks: HashMap<NodeId, usize> = graph.nodes.keys().map(|k| (k.clone(), 0)).collect();
-    // A DAG settles in `nodes` rounds; a cycle (shouldn't happen) stops there too.
-    for _ in 0..graph.nodes.len() {
-        let mut changed = false;
-        for edge in &graph.edges {
-            let (Some(&a), Some(&b)) = (ranks.get(&edge.from), ranks.get(&edge.to)) else {
-                continue;
+/// Places `id` and, first, the children nobody placed yet.
+fn place<'a>(
+    id: &'a str,
+    children: &HashMap<&'a str, Vec<&'a str>>,
+    cross: &mut HashMap<&'a str, f32>,
+    cursor: &mut f32,
+) {
+    // Iterative post-order: a Pods → … chain is short, but a large graph shouldn't be able to
+    // overflow the stack.
+    let mut stack: Vec<(&str, bool)> = vec![(id, false)];
+    let mut open: HashSet<&str> = HashSet::new();
+    while let Some((node, done)) = stack.pop() {
+        if done {
+            let placed_here: Vec<f32> = children
+                .get(node)
+                .into_iter()
+                .flatten()
+                .filter(|k| open.contains(*k))
+                .filter_map(|k| cross.get(k).copied())
+                .collect();
+            let c = if placed_here.is_empty() {
+                let c = *cursor;
+                *cursor += 1.0;
+                c
+            } else {
+                let lo = placed_here.iter().copied().fold(f32::MAX, f32::min);
+                let hi = placed_here.iter().copied().fold(f32::MIN, f32::max);
+                (lo + hi) / 2.0
             };
-            if b < a + 1 && a < graph.nodes.len() {
-                ranks.insert(edge.to.clone(), a + 1);
-                changed = true;
+            cross.insert(node, c);
+            continue;
+        }
+        if cross.contains_key(node) || !open.insert(node) {
+            continue;
+        }
+        stack.push((node, true));
+        for kid in children
+            .get(node)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|k| !cross.contains_key(*k) && !open.contains(*k))
+        {
+            stack.push((kid, false));
+        }
+    }
+}
+
+/// Longest path from a source: a node sits after everything that feeds it.
+fn ranks<'a>(
+    ids: &[&'a NodeId],
+    children: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashMap<&'a str, usize> {
+    let mut ranks: HashMap<&str, usize> = ids.iter().map(|k| (k.as_str(), 0)).collect();
+    // A DAG settles in `nodes` rounds; a cycle (shouldn't happen) stops there too.
+    for _ in 0..ids.len() {
+        let mut changed = false;
+        for (from, kids) in children {
+            let a = ranks[from];
+            for kid in kids {
+                if ranks[kid] < a + 1 && a < ids.len() {
+                    ranks.insert(kid, a + 1);
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -121,61 +249,4 @@ fn ranks(graph: &Graph) -> HashMap<NodeId, usize> {
         }
     }
     ranks
-}
-
-/// Rows per rank, ordered by the mean position of their neighbours (a few sweeps).
-fn order(
-    graph: &Graph,
-    ranks: &HashMap<NodeId, usize>,
-    ids: &[&NodeId],
-) -> BTreeMap<usize, Vec<NodeId>> {
-    let mut cols: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
-    for id in ids {
-        cols.entry(ranks[*id]).or_default().push((*id).clone());
-    }
-    for sweep in 0..4 {
-        let forward = sweep % 2 == 0;
-        let keys: Vec<usize> = if forward {
-            cols.keys().copied().collect()
-        } else {
-            cols.keys().rev().copied().collect()
-        };
-        for rank in keys {
-            // The position of every node in the other columns, as of now.
-            let index: HashMap<&str, usize> = cols
-                .values()
-                .flat_map(|c| c.iter().enumerate().map(|(i, id)| (id.as_str(), i)))
-                .collect();
-            let Some(col) = cols.get(&rank) else { continue };
-            let mut keyed: Vec<(f32, NodeId)> = col
-                .iter()
-                .enumerate()
-                .map(|(own, id)| {
-                    let neighbours: Vec<f32> = graph
-                        .edges
-                        .iter()
-                        .filter_map(|e| {
-                            let other = if &e.to == id && forward {
-                                Some(&e.from)
-                            } else if &e.from == id && !forward {
-                                Some(&e.to)
-                            } else {
-                                None
-                            }?;
-                            index.get(other.as_str()).map(|i| *i as f32)
-                        })
-                        .collect();
-                    let mean = if neighbours.is_empty() {
-                        own as f32
-                    } else {
-                        neighbours.iter().sum::<f32>() / neighbours.len() as f32
-                    };
-                    (mean, id.clone())
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            cols.insert(rank, keyed.into_iter().map(|(_, id)| id).collect());
-        }
-    }
-    cols
 }

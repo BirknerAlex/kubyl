@@ -205,6 +205,15 @@ impl Node {
     }
 }
 
+/// The folded certificate lane of a hop (see [`Graph::cert_badge`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertBadge {
+    pub text: String,
+    pub health: Health,
+    /// How many Secrets the hop terminates TLS with.
+    pub secrets: usize,
+}
+
 /// How an edge connects two nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EdgeKind {
@@ -307,6 +316,47 @@ impl Graph {
 
     pub fn edges_to<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> + 'a {
         self.edges.iter().filter(move |e| e.to == id)
+    }
+
+    /// What a hop shows of the certificate it terminates TLS with, so the certificate lane can
+    /// stay folded away: the Secret's state (`expires in 40 days`) and the worst health of the
+    /// Secret and of everything that keeps and issues it. `None` when the hop has no TLS.
+    pub fn cert_badge(&self, id: &str) -> Option<CertBadge> {
+        let secrets: Vec<&Node> = self
+            .edges_from(id)
+            .filter(|e| e.kind == EdgeKind::TerminatesTls)
+            .filter_map(|e| self.node(&e.to))
+            .collect();
+        let first = secrets.first()?;
+        let mut health = Health::Ok;
+        let mut text = first.info.clone();
+        let mut seen: Vec<&str> = Vec::new();
+        for secret in &secrets {
+            let mut queue = vec![secret.id.as_str()];
+            while let Some(next) = queue.pop() {
+                if seen.contains(&next) {
+                    continue;
+                }
+                seen.push(next);
+                if let Some(node) = self.node(next) {
+                    let worse = node.health().severity() > health.severity();
+                    health = health.worst(node.health());
+                    if worse && node.id == secret.id {
+                        text = node.info.clone();
+                    }
+                }
+                queue.extend(
+                    self.edges_from(next)
+                        .filter(|e| e.kind != EdgeKind::TerminatesTls)
+                        .map(|e| e.to.as_str()),
+                );
+            }
+        }
+        Some(CertBadge {
+            text,
+            health,
+            secrets: secrets.len(),
+        })
     }
 
     /// The nodes of every kind that still have something wrong, worst first, in flow order.

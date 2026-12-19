@@ -47,7 +47,14 @@ pub fn init(cx: &mut App) {
         ViewKind::Custom(VIEW_KIND.into()),
         |request, window, cx| {
             let target = request.target.clone()?;
-            let start = start_of(&target);
+            let mut start = start_of(&target);
+            // The sidebar row opens the cluster; the tab follows the namespace picked in the
+            // sidebar (it can show every namespace from there).
+            if start == Start::Namespace(None)
+                && let Some(ns) = kubyl_core::ActiveContext::global(cx).namespace.as_ref()
+            {
+                start = Start::Namespace(Some(ns.to_string()));
+            }
             let cluster = target.cluster;
             Some(Box::new(cx.new(|cx| {
                 view::RouteflowView::new(cluster, start, window, cx)
