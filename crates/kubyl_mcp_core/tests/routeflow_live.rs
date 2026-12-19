@@ -92,6 +92,20 @@ async fn the_shop_flows_from_the_ingresses_to_the_pods() {
     // The cross-namespace backend has no ReferenceGrant.
     assert!(text.contains("ReferenceGrant"), "{text}");
 
+    // The NetworkPolicies: default deny blocks the canary, api only takes ingress-nginx (so the
+    // Envoy proxy of the Gateway is blocked), a CIDR rule can't be judged.
+    assert!(
+        text.contains("NetworkPolicy shop/canary-default-deny"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Network policy blocks traffic from Envoy proxy of edge"),
+        "{text}"
+    );
+    assert!(text.contains("allows ingress-nginx"), "{text}");
+    assert!(text.contains("blocked from Envoy proxy of edge"), "{text}");
+    assert!(text.contains("unsure for"), "{text}");
+
     // No key material, ever.
     assert!(!text.contains("PRIVATE KEY"), "{text}");
     assert!(!text.contains("BEGIN CERTIFICATE"), "{text}");

@@ -27,7 +27,7 @@ use kubyl_routeflow_core::settings::{RouteflowSettings, StatsMode, StatsWindow};
 use kubyl_routeflow_core::stats::{self, Collected, RouteStats, Scope};
 use kubyl_routeflow_core::{
     CertLookup, Direction, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, LayoutOptions,
-    Node, Options, Start, build, certs, layout, layout_with,
+    Node, Options, PolicyVerdict, Start, build, certs, layout, layout_with,
 };
 use kubyl_ui::{
     ActiveColors, Button, Colors, Icon, IconName, Segment, Segmented, StatusPill, fonts, h_flex, u,
@@ -96,10 +96,14 @@ enum Slot {
     Issuers,
     ClusterIssuers,
     Challenges,
+    Namespaces,
+    NetworkPolicies,
+    CiliumPolicies,
+    CiliumClusterwidePolicies,
 }
 
 impl Slot {
-    const ALL: [Slot; 22] = [
+    const ALL: [Slot; 26] = [
         Slot::Ingresses,
         Slot::IngressClasses,
         Slot::Gateways,
@@ -122,6 +126,10 @@ impl Slot {
         Slot::Issuers,
         Slot::ClusterIssuers,
         Slot::Challenges,
+        Slot::Namespaces,
+        Slot::NetworkPolicies,
+        Slot::CiliumPolicies,
+        Slot::CiliumClusterwidePolicies,
     ];
 
     /// Group, plural, and whether metadata is enough.
@@ -151,6 +159,13 @@ impl Slot {
             Slot::Issuers => ("cert-manager.io", "issuers", false),
             Slot::ClusterIssuers => ("cert-manager.io", "clusterissuers", false),
             Slot::Challenges => ("acme.cert-manager.io", "challenges", false),
+            // Only the labels of a Namespace matter.
+            Slot::Namespaces => ("", "namespaces", true),
+            Slot::NetworkPolicies => ("networking.k8s.io", "networkpolicies", false),
+            Slot::CiliumPolicies => ("cilium.io", "ciliumnetworkpolicies", false),
+            Slot::CiliumClusterwidePolicies => {
+                ("cilium.io", "ciliumclusterwidenetworkpolicies", false)
+            }
         }
     }
 
@@ -190,6 +205,9 @@ pub struct RouteflowView {
     /// on the hop that terminates TLS says how the certificate is doing).
     direction: Direction,
     certificates: bool,
+    /// Whether the policies under the Pods are drawn (otherwise a shield on the Pods says what
+    /// they decide).
+    policies: bool,
     /// The namespace the tab was opened for; `start` is that, or the whole cluster.
     namespace: Option<String>,
     /// `None`: fitted to the window.
@@ -232,6 +250,7 @@ impl RouteflowView {
             problems_only: false,
             direction: Direction::Down,
             certificates: false,
+            policies: false,
             namespace,
             scale: None,
             pan: [0.0, 0.0],
@@ -350,6 +369,13 @@ impl RouteflowView {
             certificates: self.objects(Slot::Certificates, cx),
             issuers,
             challenges: self.objects(Slot::Challenges, cx),
+            namespaces: self.objects(Slot::Namespaces, cx),
+            network_policies: self.objects(Slot::NetworkPolicies, cx),
+            cilium_policies: {
+                let mut all = self.objects(Slot::CiliumPolicies, cx);
+                all.extend(self.objects(Slot::CiliumClusterwidePolicies, cx));
+                all
+            },
             certs: self
                 .certs
                 .iter()
@@ -572,6 +598,7 @@ impl RouteflowView {
         LayoutOptions {
             direction: self.direction,
             certificates: self.certificates,
+            policies: self.policies,
         }
     }
 
@@ -604,13 +631,18 @@ impl RouteflowView {
     }
 
     fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        // A certificate node picked in the panel needs the certificate lane.
-        let tls = id
+        // A certificate or policy node picked in the panel needs its branch drawn.
+        let kind = id
             .as_deref()
             .and_then(|id| self.graph()?.node(id))
-            .is_some_and(|n| n.kind.is_tls());
-        if tls && !self.certificates {
-            self.certificates = true;
+            .map(|n| n.kind);
+        let (tls, policy) = (
+            kind.is_some_and(Kind::is_tls),
+            kind.is_some_and(Kind::is_policy),
+        );
+        if (tls && !self.certificates) || (policy && !self.policies) {
+            self.certificates |= tls;
+            self.policies |= policy;
             self.selected = id;
             self.relayout(cx);
             return;
@@ -722,7 +754,9 @@ impl RouteflowView {
     }
 
     fn visible(&self, graph: &Graph) -> HashSet<String> {
-        let shown = |n: &Node| self.certificates || !n.kind.is_tls();
+        let shown = |n: &Node| {
+            (self.certificates || !n.kind.is_tls()) && (self.policies || !n.kind.is_policy())
+        };
         if !self.problems_only {
             return graph
                 .nodes
@@ -841,6 +875,7 @@ fn icon_of(kind: Kind) -> IconName {
         Kind::Certificate => IconName::Key,
         Kind::Issuer => IconName::Shield,
         Kind::Challenge => IconName::TriangleAlert,
+        Kind::Policy => IconName::Shield,
     }
 }
 
@@ -1081,6 +1116,25 @@ impl RouteflowView {
                         })),
                 ),
             )
+            .child(
+                Segmented::new().child(
+                    Segment::new("rf-policies", "Policies")
+                        .selected(self.policies)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.policies = !this.policies;
+                            if !this.policies
+                                && this
+                                    .selected
+                                    .as_deref()
+                                    .and_then(|id| this.graph()?.node(id))
+                                    .is_some_and(|n| n.kind.is_policy())
+                            {
+                                this.selected = None;
+                            }
+                            this.relayout(cx);
+                        })),
+                ),
+            )
             .child(div().flex_1())
             .when(self.has_stats(), |this| {
                 this.child(Segmented::new().children(StatsWindow::ALL.map(|w| {
@@ -1211,6 +1265,7 @@ impl RouteflowView {
                                     | EdgeKind::ManagedBy
                                     | EdgeKind::IssuedBy
                                     | EdgeKind::Blocks
+                                    | EdgeKind::Guards
                             );
                         if dashed {
                             path = path.dash_array(&[px(5.0), px(4.0)]);
@@ -1419,6 +1474,28 @@ impl RouteflowView {
                                                     }
                                                 )),
                                         )
+                                        .children(node.policy.as_ref().map(|policy| {
+                                            let (color, word) = match policy.verdict {
+                                                PolicyVerdict::Blocks => (colors.red, "blocked"),
+                                                PolicyVerdict::Allows => (colors.green, "allowed"),
+                                                PolicyVerdict::Unsure => (colors.yellow, "unsure"),
+                                                PolicyVerdict::Open => (colors.text_faint, "open"),
+                                            };
+                                            h_flex()
+                                                .flex_none()
+                                                .gap(u(3.0))
+                                                .child(
+                                                    Icon::new(IconName::Shield)
+                                                        .size(10.0)
+                                                        .color(color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(u(10.5))
+                                                        .text_color(color)
+                                                        .child(word),
+                                                )
+                                        }))
                                         .children(badge.as_ref().map(|badge| {
                                             let color = match badge.health {
                                                 Health::Broken => colors.red,

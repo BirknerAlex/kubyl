@@ -20,7 +20,7 @@ use crate::tools::{ToolContext, str_arg};
 pub fn definitions() -> Vec<Value> {
     vec![json!({
         "name": "route_flow",
-        "description": "How traffic gets from a client to the Pods: Ingress or Gateway API route (HTTP, GRPC, TLS, TCP, UDP) → Service → workload → Pods, with the TLS certificates on the way, what is broken where, and traffic numbers when the controller's metrics are in Prometheus. Start from an object (`kind` and `name`: Ingress, Gateway, HTTPRoute…, Service, Deployment, Pod, Secret, Certificate) or from a namespace.",
+        "description": "How traffic gets from a client to the Pods: Ingress or Gateway API route (HTTP, GRPC, TLS, TCP, UDP) → Service → workload → Pods, with the TLS certificates on the way, the NetworkPolicies and Cilium policies that select the Pods and whether they let the controller through, what is broken where, and traffic numbers when the controller's metrics are in Prometheus. Start from an object (`kind` and `name`: Ingress, Gateway, HTTPRoute…, Service, Deployment, Pod, Secret, Certificate) or from a namespace.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -125,6 +125,10 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
     }
     let mut issuers = arcs(all("issuers.cert-manager.io", None).await);
     issuers.extend(arcs(all("clusterissuers.cert-manager.io", None).await));
+    let mut cilium_policies = arcs(all("ciliumnetworkpolicies.cilium.io", None).await);
+    cilium_policies.extend(arcs(
+        all("ciliumclusterwidenetworkpolicies.cilium.io", None).await,
+    ));
     let mut inputs = Inputs {
         ingresses: arcs(some("ingresses.networking.k8s.io").await),
         ingress_classes: arcs(all("ingressclasses.networking.k8s.io", None).await),
@@ -142,6 +146,9 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         certificates: arcs(all("certificates.cert-manager.io", None).await),
         issuers,
         challenges: arcs(all("challenges.acme.cert-manager.io", None).await),
+        namespaces: arcs(all("namespaces", None).await),
+        network_policies: arcs(all("networkpolicies.networking.k8s.io", None).await),
+        cilium_policies,
         ..Inputs::default()
     };
     let options = Options::default();

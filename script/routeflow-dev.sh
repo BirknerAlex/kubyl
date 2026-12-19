@@ -351,6 +351,38 @@ EOF
 log "Waiting for the apps"
 for d in web web-canary api db; do k -n shop rollout status "deployment/$d" --timeout=180s >/dev/null; done
 
+# NetworkPolicies, for the Policies view. kindnet (kind's default CNI) doesn't enforce them, so
+# traffic keeps flowing; the graph judges the objects: api only takes ingress-nginx (the GRPCRoute
+# through Envoy is blocked), web-canary is default-deny, db only lists a CIDR (unsure).
+log "Applying the network policies"
+k -n shop apply -f - >/dev/null <<'POLICIES'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: api-from-nginx }
+spec:
+  podSelector: { matchLabels: { app: api } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } } }]
+      ports: [{ port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: canary-default-deny }
+spec:
+  podSelector: { matchLabels: { app: web-canary } }
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: db-from-cidr }
+spec:
+  podSelector: { matchLabels: { app: db } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ ipBlock: { cidr: 10.0.0.0/8 } }]
+POLICIES
+
 cat <<EOF
 
 Done. Context: $CONTEXT

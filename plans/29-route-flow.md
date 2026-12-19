@@ -140,3 +140,26 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
   (worst state of the Secret, its Certificate and Issuer); the "Certificates" switch (or picking
   a certificate node in the panel) draws the nodes as branches of the hop.
 
+### Follow-up: network policies and one tab per insight view
+
+- `policy.rs` (core): every Pod group gets a verdict for the controllers that send traffic to it
+  (found by the labels the common controllers' Pods carry: ingress-nginx, Traefik, Envoy Gateway
+  per Gateway, any Gateway proxy labelled `gateway.networking.k8s.io/gateway-name`, HAProxy,
+  NGINX Inc.; Cilium's Gateway and Ingress are the `ingress` entity). NetworkPolicy: selector,
+  `policyTypes`, `from` peers (namespaceSelector, podSelector, own namespace), ports (numbers,
+  ranges, named ports resolved through the Service's Pods). Cilium: `endpointSelector`,
+  `fromEndpoints` (namespace label, own namespace by default), `fromEntities`, `toPorts`,
+  `ingressDeny` wins. Open = nothing selects the Pods (no badge); Allows; Blocks (a problem on
+  the Pod group); Unsure (CIDR rules, L7 rules, controller Pods not found; never a problem).
+- The policies are nodes under the Pods, drawn with the "Policies" switch; the shield on the
+  Pods card always shows the verdict. Cilium was only checked with unit tests (kind has no
+  Cilium); kindnet doesn't enforce NetworkPolicies, so the dev cluster's traffic keeps flowing
+  while the graph judges the objects.
+- Not done: actual drops from Hubble/Whisker next to the verdict; egress policies; the
+  `Source` for Istio sidecars (AuthorizationPolicy is not a NetworkPolicy).
+- Single instance: `ViewRegistry::register_single_instance` marks a kind (Security, Events,
+  Overview, Alerts, Network flows, Prometheus, Cost, Route flow). `Workspace::open` replaces the
+  open tab of such a kind in place (any pane) when the request differs, and the scope pickers do
+  the same when only the namespace changes. The Route flow request now has the shape of the
+  sidebar's, which it didn't before (that was why it opened a tab on every click).
+

@@ -580,11 +580,11 @@ fn kubernetes_policy(
         let (ports_ok, ports_unsure) = rule_ports(rule.get("ports"), ports);
         if from_ok && ports_ok {
             j.allowed_by.insert(policy.id.clone());
-        } else if (from_unsure && ports_ok) || (from_ok && ports_unsure) {
-            j.unsure.push("CIDR or unresolved port rules");
-        }
-        if from_unsure && !from_ok {
-            j.unsure.push("CIDR rules");
+        } else if from_unsure && !from_ok && (ports_ok || ports_unsure) {
+            j.unsure
+                .push("rules by IP range, or the controller's Pods weren't found");
+        } else if from_ok && ports_unsure {
+            j.unsure.push("ports that can't be resolved");
         }
     }
 }
