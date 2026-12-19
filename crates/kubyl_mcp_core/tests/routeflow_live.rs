@@ -115,11 +115,14 @@ async fn the_shop_flows_from_the_ingresses_to_the_pods() {
         "{text}"
     );
     assert!(
-        text.contains("Network policy blocks traffic from Envoy proxy of edge"),
+        text.contains("Network policy blocks traffic from Envoy proxy of shop/edge"),
         "{text}"
     );
     assert!(text.contains("allows ingress-nginx"), "{text}");
-    assert!(text.contains("blocked from Envoy proxy of edge"), "{text}");
+    assert!(
+        text.contains("blocked from Envoy proxy of shop/edge"),
+        "{text}"
+    );
     assert!(text.contains("unsure for"), "{text}");
 
     // No key material, ever.

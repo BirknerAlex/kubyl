@@ -530,7 +530,7 @@ pub fn api_resource(kind: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The kind a plural names (`httproutes` → `HTTPRoute`), for the kinds a graph can start from.
-pub fn kind_of_resource(plural: &str) -> Option<&'static str> {
+pub fn kind_of_resource(group: &str, plural: &str) -> Option<&'static str> {
     [
         "Ingress",
         "Gateway",
@@ -550,7 +550,7 @@ pub fn kind_of_resource(plural: &str) -> Option<&'static str> {
         "Route",
     ]
     .into_iter()
-    .find(|k| api_resource(k).is_some_and(|(_, p)| p == plural))
+    .find(|k| api_resource(k).is_some_and(|(g, p)| g == group && p == plural))
 }
 
 impl Node {

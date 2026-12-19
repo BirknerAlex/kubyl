@@ -183,14 +183,25 @@ pub async fn collect(client: &PromClient, graph: &Graph, window: StatsWindow) ->
 
 /// Puts the numbers on the nodes, and a traffic figure on the edges that lead to them.
 pub fn apply(graph: &mut Graph, collected: &Collected) {
-    for (id, stats) in &collected.stats {
-        if let Some(node) = graph.node_mut(id) {
-            node.stats = Some(stats.clone());
+    // What this collection doesn't have is cleared: an old figure isn't shown as current.
+    for node in graph.nodes.values_mut() {
+        node.stats = collected.stats.get(&node.id).cloned();
+    }
+    // A node's rate is for the node as a whole. With several ways in it doesn't say how much
+    // each carries, so the edges stay unmarked then.
+    let mut ways_in: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
+    for edge in &graph.edges {
+        if edge.kind == crate::model::EdgeKind::Routes {
+            *ways_in.entry(edge.to.clone()).or_default() += 1;
         }
     }
     for edge in &mut graph.edges {
         if edge.kind == crate::model::EdgeKind::Routes {
-            edge.rps = collected.stats.get(&edge.to).map(|s| s.rps);
+            edge.rps = if ways_in.get(&edge.to) == Some(&1) {
+                collected.stats.get(&edge.to).map(|s| s.rps)
+            } else {
+                None
+            };
         }
     }
 }

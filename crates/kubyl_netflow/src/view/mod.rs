@@ -265,7 +265,8 @@ impl NetworkFlowsView {
             _ticker: ticker,
             _subscriptions: subscriptions,
         };
-        this.take_pending(cx);
+        // The pending filter and tab are taken when the view first renders: a candidate that
+        // the workspace drops in favour of an open tab must not consume them.
         this.sync(cx);
         this
     }

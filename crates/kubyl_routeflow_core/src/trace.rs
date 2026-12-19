@@ -243,6 +243,8 @@ struct Candidate {
     group: String,
     score: (u8, u8, usize),
     rule: PathRule,
+    /// The configured weight of the backend; zero gets no traffic.
+    weight: Option<i64>,
 }
 
 pub fn trace(graph: &Graph, input: &str) -> Trace {
@@ -312,6 +314,14 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                 else {
                     continue;
                 };
+                // A refused attachment takes no request, so it doesn't compete for it.
+                if into
+                    .problem
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("Not accepted"))
+                {
+                    continue;
+                }
                 let gateway = graph
                     .edges
                     .iter()
@@ -383,6 +393,7 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                     group: group.clone(),
                     score: (host_rank, kind_rank, len),
                     rule: rule.clone(),
+                    weight: edge.weight.map(|w| w.weight),
                 });
             }
         }
@@ -410,7 +421,8 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                 String::new()
             };
             let mut m = follow(graph, c);
-            m.serves = serves;
+            // A backend with weight zero is eligible but gets nothing.
+            m.serves = serves && c.weight != Some(0);
             m.note = note;
             m
         })
@@ -421,7 +433,9 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
             .then_with(|| a.route.cmp(&b.route))
             .then_with(|| a.target.cmp(&b.target))
     });
-    matches.dedup_by(|a, b| a.route == b.route && a.target == b.target && a.rule == b.rule);
+    matches.dedup_by(|a, b| {
+        a.route == b.route && a.target == b.target && a.rule == b.rule && a.nodes == b.nodes
+    });
     out.matches = matches;
 
     if out.matches.is_empty() && !other_protocol.is_empty() {

@@ -199,6 +199,12 @@ impl<'a> Builder<'a> {
                 let rule = PathRule::new(
                     if path_type == "Exact" {
                         PathKind::Exact
+                    } else if path_type == "ImplementationSpecific"
+                        && p.contains(['[', ']', '(', ')', '*', '+', '?', '\\', '^', '$', '|', '{'])
+                    {
+                        // The controller may read it as a regular expression: the trace can
+                        // only offer it as an alternative.
+                        PathKind::Regex
                     } else {
                         PathKind::Prefix
                     },
@@ -657,34 +663,34 @@ impl<'a> Builder<'a> {
         });
 
         let mut targets: Vec<&str> = Vec::new();
-        if !parent.section.is_empty() {
-            if parsed.listeners.iter().any(|l| l.name == parent.section) {
-                targets.push(parent.section.as_str());
-            } else {
-                let msg = format!("Gateway {} has no listener {}", parent.name, parent.section);
-                if let Some(n) = self.graph.node_mut(route_id) {
-                    n.issue(Health::Broken, msg.clone());
-                }
-                self.graph.connect(
-                    Edge::new(&gw_id, route_id, EdgeKind::Routes)
-                        .label(label)
-                        .broken(msg),
-                );
-                return;
+        if !parent.section.is_empty() && !parsed.listeners.iter().any(|l| l.name == parent.section)
+        {
+            let msg = format!("Gateway {} has no listener {}", parent.name, parent.section);
+            if let Some(n) = self.graph.node_mut(route_id) {
+                n.issue(Health::Broken, msg.clone());
             }
-        } else {
-            for listener in &parsed.listeners {
-                if let Some(port) = parent.port
-                    && listener.port != port
-                {
-                    continue;
-                }
-                let raw = raw_listeners
-                    .iter()
-                    .find(|l| str_at(l, "/name") == listener.name);
-                if listener_takes(listener, raw, route, &parent.namespace) {
-                    targets.push(listener.name.as_str());
-                }
+            self.graph.connect(
+                Edge::new(&gw_id, route_id, EdgeKind::Routes)
+                    .label(label)
+                    .broken(msg),
+            );
+            return;
+        }
+        for listener in &parsed.listeners {
+            // `sectionName` and `port` both have to fit the same listener.
+            if !parent.section.is_empty() && listener.name != parent.section {
+                continue;
+            }
+            if let Some(port) = parent.port
+                && listener.port != port
+            {
+                continue;
+            }
+            let raw = raw_listeners
+                .iter()
+                .find(|l| str_at(l, "/name") == listener.name);
+            if listener_takes(listener, raw, route, &parent.namespace) {
+                targets.push(listener.name.as_str());
             }
         }
         if targets.is_empty() {
@@ -715,11 +721,18 @@ impl<'a> Builder<'a> {
             let hosts: Vec<String> = if route.hostnames.is_empty() {
                 vec![listener_host]
             } else {
+                // Only the names both accept: `*.example.com` on a Listener for
+                // `shop.example.com` is `shop.example.com`.
                 route
                     .hostnames
                     .iter()
-                    .filter(|h| listener_host.is_empty() || hostnames_overlap(&listener_host, h))
-                    .cloned()
+                    .filter_map(|h| {
+                        if listener_host.is_empty() {
+                            Some(h.clone())
+                        } else {
+                            hostname_intersection(&listener_host, h)
+                        }
+                    })
                     .collect()
             };
             let mut edge = Edge::new(&lid, route_id, EdgeKind::Routes)
@@ -883,7 +896,8 @@ impl<'a> Builder<'a> {
             Some(Value::String(s)) if !s.is_empty() => Some(PortRef::Name(s.clone())),
             _ => None,
         };
-        let many = backends.len() > 1;
+        // A weight of zero is shown even on a single backend: the router sends it nothing.
+        let many = backends.len() > 1 || backends.iter().any(|(_, w)| *w == 0);
         for (service, weight) in backends {
             if service.is_empty() {
                 continue;
@@ -1327,6 +1341,13 @@ impl<'a> Builder<'a> {
                         "No permission to read this Secret".into(),
                     ));
                 }
+                Some(CertLookup::Failed(why)) => {
+                    info = "can't read".into();
+                    issues.push((
+                        Health::Unreadable,
+                        format!("Couldn't read this Secret: {why}"),
+                    ));
+                }
                 Some(CertLookup::NoCertificate) => {
                     info = "no tls.crt".into();
                     issues.push((Health::Broken, "The Secret has no tls.crt".into()));
@@ -1403,7 +1424,7 @@ impl<'a> Builder<'a> {
             issues.push((Health::Broken, "Certificate isn't valid yet".to_string()));
         }
         let uncovered = certs::uncovered(&cert.names, hosts.iter());
-        if !uncovered.is_empty() && !cert.names.is_empty() {
+        if !uncovered.is_empty() {
             issues.push((
                 Health::Warn,
                 format!("Certificate doesn't cover {}", uncovered.join(", ")),
@@ -1710,6 +1731,25 @@ fn listener_takes(
 }
 
 /// Whether two host names (either may be `*.example.com`) can match the same host.
+/// The hostname both accept, if any: the exact one, or the more specific wildcard.
+fn hostname_intersection(a: &str, b: &str) -> Option<String> {
+    if !hostnames_overlap(a, b) {
+        return None;
+    }
+    let wild = |w: &str| w.starts_with("*.");
+    Some(match (wild(a), wild(b)) {
+        (true, false) => b.to_string(),
+        (false, _) => a.to_string(),
+        (true, true) => {
+            if a.len() >= b.len() {
+                a.to_string()
+            } else {
+                b.to_string()
+            }
+        }
+    })
+}
+
 fn hostnames_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
     if a == b {

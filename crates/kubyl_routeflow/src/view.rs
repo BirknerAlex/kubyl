@@ -604,6 +604,7 @@ impl RouteflowView {
             cert_warn_days: i64::from(warn),
             ..Options::default()
         };
+        let asked_start = start.clone();
         let work = cx.background_executor().spawn(async move {
             let graph = build(&inputs, &start, &options);
             let positions = layout_with(&graph, &layout_options);
@@ -617,6 +618,12 @@ impl RouteflowView {
             let computed = work.await;
             this.update(cx, |this, cx| {
                 this.computing = None;
+                // The scope or the direction changed while this was building: what it made is
+                // for something else, so build again instead of showing it.
+                if this.start != asked_start || this.layout_options() != layout_options {
+                    this.rebuild(cx);
+                    return;
+                }
                 if this
                     .selected
                     .as_ref()
@@ -715,8 +722,10 @@ impl RouteflowView {
                         let error = error.to_lowercase();
                         if error.contains("not found") || error.contains("notfound") {
                             CertLookup::Missing
-                        } else {
+                        } else if error.contains("forbidden") || error.contains("403") {
                             CertLookup::Unreadable
+                        } else {
+                            CertLookup::Failed(error.chars().take(120).collect())
                         }
                     }
                 }
@@ -725,8 +734,23 @@ impl RouteflowView {
                 let lookup = task.await;
                 this.update(cx, |this, cx| {
                     this.reading.remove(&key);
-                    this.certs.insert(key, (version, lookup));
+                    let failed = matches!(lookup, CertLookup::Failed(_));
+                    this.certs.insert(key.clone(), (version, lookup));
                     this.schedule(cx);
+                    if failed {
+                        // A broken connection shouldn't stick: read it again a bit later.
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(20))
+                                .await;
+                            this.update(cx, |this, cx| {
+                                this.certs.remove(&key);
+                                this.schedule(cx);
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
                 })
                 .ok();
             })
@@ -794,6 +818,16 @@ impl RouteflowView {
     fn set_window(&mut self, window: StatsWindow, cx: &mut Context<Self>) {
         if self.window != window {
             self.window = window;
+            // The figures on screen are for the old window.
+            self.collected = None;
+            let options = self.layout_options();
+            if let Some(computed) = &mut self.computed {
+                stats::apply(
+                    Arc::make_mut(&mut computed.graph),
+                    &stats::Collected::default(),
+                );
+                computed.retrace(self.trace_query.as_ref(), &options);
+            }
             // Restarts the loop so the new window is read at once.
             self.stats_task = None;
             self.start_stats(cx);
@@ -1621,7 +1655,7 @@ impl RouteflowView {
             computed
                 .trace
                 .as_ref()
-                .map_or(0.0, |t| banner_height(&t.trace)),
+                .map_or(0.0, |t| banner_height(&t.trace).min(self.banner_cap())),
         );
         let visible = if tracing {
             graph.nodes.keys().cloned().collect()
@@ -2203,6 +2237,13 @@ impl RouteflowView {
     }
 
     /// What a tested URL found, on top of the graph.
+    /// The most height the result card takes: under half of the canvas.
+    fn banner_cap(&self) -> f32 {
+        self.bounds
+            .get()
+            .map_or(360.0, |b| (f32::from(b.size.height) * 0.45).max(160.0))
+    }
+
     fn trace_banner(&self, t: &TraceView, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
         let trace = &t.trace;
         let full = self.graph();
@@ -2326,6 +2367,9 @@ impl RouteflowView {
             .top(u(12.0))
             .w(px(440.0))
             .max_w_full()
+            // Many backends scroll inside the card instead of running off the canvas.
+            .max_h(px(self.banner_cap()))
+            .overflow_y_scroll()
             .p(u(10.0))
             .gap(u(5.0))
             .rounded(u(10.0))

@@ -105,16 +105,34 @@ fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
     if !matches!(provider, "kubernetes" | "kubernetescrd") {
         return None;
     }
-    services
+    let candidates: Vec<(bool, NodeId)> = services
         .iter()
         .filter_map(|(ns, svc, id)| {
             let rest = name.strip_prefix(&format!("{ns}-{svc}-"))?;
-            // What follows is the port: a number, or a name without a dash.
-            (!rest.is_empty() && (rest.chars().all(|c| c.is_ascii_digit()) || !rest.contains('-')))
-                .then_some((svc.len() + ns.len(), (*id).clone()))
+            // What follows is the port: a number, or a port name.
+            let numeric = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+            let named = rest.len() <= 15
+                && rest.chars().any(|c| c.is_ascii_lowercase())
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                && !rest.starts_with('-')
+                && !rest.ends_with('-');
+            (numeric || named).then_some((numeric, (*id).clone()))
         })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, id)| id)
+        .collect();
+    // `shop-web-api-80` could be `shop-web`/`api-80` or `shop`/`web-api-80`: a numeric port
+    // decides; what stays ambiguous is dropped.
+    let numeric: Vec<&(bool, NodeId)> = candidates.iter().filter(|(n, _)| *n).collect();
+    let pool: Vec<&(bool, NodeId)> = if numeric.is_empty() {
+        candidates.iter().collect()
+    } else {
+        numeric
+    };
+    match pool.as_slice() {
+        [(_, id)] => Some(id.clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +151,27 @@ mod tests {
             );
         }
         g
+    }
+
+    #[test]
+    fn named_ports_resolve_and_ambiguous_names_are_dropped() {
+        let ids: Vec<NodeId> = ["svc/shop/web", "svc/shop-web/api", "svc/shop/web-api"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let services = vec![
+            ("shop", "web", &ids[0]),
+            ("shop-web", "api", &ids[1]),
+            ("shop", "web-api", &ids[2]),
+        ];
+        // A named port with a dash.
+        let only = vec![("shop", "web", &ids[0])];
+        assert_eq!(
+            node_of("shop-web-http-api@kubernetes", &only),
+            Some(ids[0].clone())
+        );
+        // Two Services fit equally well: no guess.
+        assert_eq!(node_of("shop-web-api-80@kubernetes", &services), None);
     }
 
     #[test]

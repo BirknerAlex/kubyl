@@ -13,6 +13,8 @@ pub enum CertLookup {
     Found(CertSummary),
     /// No permission to read the Secret.
     Unreadable,
+    /// Reading failed for another reason (the connection, the API); worth trying again.
+    Failed(String),
     /// No Secret by that name.
     Missing,
     /// The Secret has no `tls.crt`.

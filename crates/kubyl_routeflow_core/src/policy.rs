@@ -506,7 +506,7 @@ fn source_of(node: &Node, ctx: &Context) -> (String, Source) {
         )
     } else if controller.contains("envoyproxy") {
         (
-            format!("Envoy proxy of {name}"),
+            format!("Envoy proxy of {ns}/{name}"),
             pick(&|_, l| {
                 label(l, "gateway.envoyproxy.io/owning-gateway-name", &name)
                     && label(l, "gateway.envoyproxy.io/owning-gateway-namespace", &ns)
@@ -515,7 +515,7 @@ fn source_of(node: &Node, ctx: &Context) -> (String, Source) {
     } else if node.kind == Kind::Gateway {
         // Implementations that deploy a proxy per Gateway label it with the Gateway's name.
         (
-            format!("proxy of {name}"),
+            format!("proxy of {ns}/{name}"),
             pick(&|pod_ns, l| {
                 pod_ns == ns && label(l, "gateway.networking.k8s.io/gateway-name", &name)
             }),
@@ -637,20 +637,52 @@ fn peer_matches(ctx: &Context, peer: &Value, policy_ns: &str, source: &Source) -
     };
     let namespace_selector = peer.get("namespaceSelector");
     let pod_selector = peer.get("podSelector");
-    Some(pods.iter().any(|p| {
+    // A selector on other labels than the name can't be judged for a Namespace that isn't
+    // visible.
+    let mut guessed = false;
+    let matched = pods.iter().any(|p| {
         let ns_ok = match namespace_selector {
-            Some(sel) => selector_matches(
-                sel,
-                ctx.namespaces.get(&p.namespace).unwrap_or(&Labels::from([(
-                    "kubernetes.io/metadata.name".to_string(),
-                    p.namespace.clone(),
-                )])),
-            ),
+            Some(sel) => match ctx.namespaces.get(&p.namespace) {
+                Some(labels) => selector_matches(sel, labels),
+                None => {
+                    if !selects_only_the_name(sel) {
+                        guessed = true;
+                    }
+                    selector_matches(
+                        sel,
+                        &Labels::from([(
+                            "kubernetes.io/metadata.name".to_string(),
+                            p.namespace.clone(),
+                        )]),
+                    )
+                }
+            },
             // Only a podSelector: the policy's own namespace.
             None => p.namespace == policy_ns,
         };
         ns_ok && pod_selector.is_none_or(|sel| selector_matches(sel, &p.labels))
-    }))
+    });
+    if !matched && guessed {
+        return None;
+    }
+    Some(matched)
+}
+
+/// Whether a selector only looks at the name label every Namespace has.
+fn selects_only_the_name(selector: &Value) -> bool {
+    const NAME: &str = "kubernetes.io/metadata.name";
+    let labels_ok = selector
+        .get("matchLabels")
+        .and_then(Value::as_object)
+        .is_none_or(|m| m.keys().all(|k| k == NAME));
+    let expressions_ok = selector
+        .get("matchExpressions")
+        .and_then(Value::as_array)
+        .is_none_or(|l| {
+            l.iter()
+                .all(|e| e.get("key").and_then(Value::as_str) == Some(NAME))
+        });
+    labels_ok && expressions_ok
 }
 
 /// Whether a rule's `ports` let the Service's target ports through: `(allowed, unsure)`.
@@ -959,21 +991,42 @@ fn policy_node(policy: &PolicyRef) -> Node {
             );
         }
         PolicyKind::Cilium => {
-            let rules = spec
-                .get("ingress")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0)
-                + spec
-                    .get("ingressDeny")
+            // `spec` and every entry of `specs`, each with its own selector.
+            let mut specs: Vec<&Value> = object.get("spec").into_iter().collect();
+            specs.extend(
+                object
+                    .get("specs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            );
+            let count = |spec: &Value, key: &str| {
+                spec.get(key)
                     .and_then(Value::as_array)
                     .map(Vec::len)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+            };
+            let rules: usize = specs
+                .iter()
+                .map(|s| count(s, "ingress") + count(s, "ingressDeny"))
+                .sum();
             node.info = format!(
                 "ingress: {rules} {}",
                 if rules == 1 { "rule" } else { "rules" }
             );
-            node.fact("Selects", describe(spec.get("endpointSelector")));
+            let mut selects: Vec<String> = specs
+                .iter()
+                .map(|s| describe(s.get("endpointSelector")))
+                .collect();
+            selects.dedup();
+            node.fact(
+                "Selects",
+                if selects.is_empty() {
+                    describe(None)
+                } else {
+                    selects.join(" | ")
+                },
+            );
         }
     }
     node

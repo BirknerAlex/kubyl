@@ -1560,7 +1560,7 @@ fn a_block_for_one_way_in_does_not_color_another() {
     assert!(
         m.problems
             .iter()
-            .any(|(_, p)| p.contains("Envoy proxy of edge"))
+            .any(|(_, p)| p.contains("Envoy proxy of") && p.contains("/edge"))
     );
     assert_eq!(m.blocked_at, ["pods/shop/web-7d9"]);
 }

@@ -51,8 +51,14 @@ pub fn init(cx: &mut App) {
             let mut start = start_of(&target);
             // The sidebar row opens the cluster; the tab follows the namespace picked in the
             // sidebar (it can show every namespace from there).
+            // (only the namespace of that cluster: the one of another cluster isn't wanted here)
+            let active = kubyl_core::ActiveContext::global(cx);
             if start == Start::Namespace(None)
-                && let Some(ns) = kubyl_core::ActiveContext::global(cx).namespace.as_ref()
+                && active
+                    .cluster
+                    .as_ref()
+                    .is_some_and(|c| c.id == target.cluster)
+                && let Some(ns) = active.namespace.as_ref()
             {
                 start = Start::Namespace(Some(ns.to_string()));
             }
@@ -82,7 +88,10 @@ pub fn init(cx: &mut App) {
 
 /// What the tab starts from: the named object, else the namespace (or the cluster).
 pub fn start_of(target: &ResourceRef) -> Start {
-    match (&target.name, kind_of_resource(&target.gvr.resource)) {
+    match (
+        &target.name,
+        kind_of_resource(&target.gvr.group, &target.gvr.resource),
+    ) {
         (Some(name), Some(kind)) => Start::Object {
             kind: kind.to_string(),
             namespace: target.namespace.clone(),
@@ -135,14 +144,16 @@ fn init_actions(cx: &mut App) {
         ActionSpec::new("Resource: Route flow", OpenRouteflow)
             .hint("Route flow")
             .in_context("ResourceList")
-            .available_when(|target, _| kind_of_resource(&target.gvr.resource).is_some()),
+            .available_when(|target, _| {
+                kind_of_resource(&target.gvr.group, &target.gvr.resource).is_some()
+            }),
     );
     cx.on_action(|_: &OpenRouteflow, cx| {
         let Some(primary) = ResourceSelection::global(cx).primary().cloned() else {
             return;
         };
         let target = primary.target;
-        if kind_of_resource(&target.gvr.resource).is_none() {
+        if kind_of_resource(&target.gvr.group, &target.gvr.resource).is_none() {
             return;
         }
         open(

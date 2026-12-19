@@ -214,7 +214,8 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
                     found
                 }
                 Ok(None) => CertLookup::Missing,
-                Err(_) => CertLookup::Unreadable,
+                // Only a refusal is "no permission"; anything else says what went wrong.
+                Err(error) => lookup_failed(&error),
             };
             inputs.certs.insert((ns, name), lookup);
         }
@@ -255,5 +256,15 @@ mod tests {
         assert_eq!(defs[0]["name"], "route_flow");
         assert_eq!(defs[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(defs[0]["inputSchema"]["required"], json!([]));
+    }
+}
+
+/// A failed Secret read: a refusal, or another reason.
+fn lookup_failed(error: &str) -> CertLookup {
+    let lower = error.to_lowercase();
+    if lower.contains("forbidden") || lower.contains("403") || lower.contains("cannot get") {
+        CertLookup::Unreadable
+    } else {
+        CertLookup::Failed(error.chars().take(120).collect())
     }
 }
