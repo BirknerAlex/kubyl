@@ -403,7 +403,11 @@ impl Graph {
     /// one Ingress keeps both labels, so edges are told apart by label).
     pub fn connect(&mut self, edge: Edge) {
         if !self.edges.iter().any(|e| {
-            e.from == edge.from && e.to == edge.to && e.kind == edge.kind && e.label == edge.label
+            e.from == edge.from
+                && e.to == edge.to
+                && e.kind == edge.kind
+                && e.label == edge.label
+                && e.hosts == edge.hosts
         }) {
             self.edges.push(edge);
         }

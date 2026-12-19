@@ -108,6 +108,8 @@ struct Judgement {
     selecting: BTreeSet<NodeId>,
     allowed_by: BTreeSet<NodeId>,
     denied_by: BTreeSet<NodeId>,
+    /// A deny rule that might match (a CIDR, a requirement): it beats any allow.
+    deny_unsure: bool,
     /// Something that can't be judged took part.
     unsure: Vec<&'static str>,
 }
@@ -230,6 +232,8 @@ pub fn apply(graph: &mut Graph, inputs: &Inputs) {
                 unsure.extend(j.unsure.iter().copied());
                 let v = if !j.denied_by.is_empty() {
                     PolicyVerdict::Blocks
+                } else if j.deny_unsure {
+                    PolicyVerdict::Unsure
                 } else if j.selecting.is_empty() {
                     PolicyVerdict::Open
                 } else if !j.allowed_by.is_empty() {
@@ -748,28 +752,38 @@ fn cilium_policy(
         if allow.is_none() && deny.is_none() {
             continue;
         }
-        if allow.is_some() {
-            // Any allow rule makes the selected Pods default-deny for ingress.
+        // Any allow rule makes the selected Pods default-deny for ingress, unless the policy
+        // turns that off (`enableDefaultDeny.ingress: false`).
+        let isolates = spec
+            .pointer("/enableDefaultDeny/ingress")
+            .and_then(Value::as_bool)
+            != Some(false);
+        if allow.is_some() && isolates {
             j.selecting.insert(policy.id.clone());
         }
         for rule in allow.into_iter().flatten() {
             let (from_ok, from_unsure, l7) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
             let (ports_ok, ports_unsure) = cilium_ports(rule.get("toPorts"), ports);
             if from_ok && ports_ok {
-                j.allowed_by.insert(policy.id.clone());
                 if l7 {
+                    // Only some requests (a method, a path) are let through.
                     j.unsure.push("L7 rules");
+                } else {
+                    j.allowed_by.insert(policy.id.clone());
                 }
             } else if from_unsure || ports_unsure {
                 j.unsure.push("CIDR, entity or L7 rules");
             }
         }
         for rule in deny.into_iter().flatten() {
-            let (from_ok, _, _) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
-            let (ports_ok, _) = cilium_ports(rule.get("toPorts"), ports);
+            let (from_ok, from_unsure, _) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
+            let (ports_ok, ports_unsure) = cilium_ports(rule.get("toPorts"), ports);
             if from_ok && ports_ok {
                 j.selecting.insert(policy.id.clone());
                 j.denied_by.insert(policy.id.clone());
+            } else if (from_ok || from_unsure) && (ports_ok || ports_unsure) {
+                j.deny_unsure = true;
+                j.unsure.push("CIDR, entity or L7 rules");
             }
         }
     }

@@ -123,9 +123,13 @@ pub fn parse(input: &str) -> Result<Request, String> {
     if input.is_empty() {
         return Err("Enter a host name or a URL.".into());
     }
+    // `://` only counts before the first path, query or fragment: `shop.example.com/x?next=https://…`
+    // is a host and a path.
     let (scheme, rest) = match input.split_once("://") {
-        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
-        None => (String::new(), input),
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => {
+            (scheme.to_ascii_lowercase(), rest)
+        }
+        _ => (String::new(), input),
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
@@ -134,7 +138,10 @@ pub fn parse(input: &str) -> Result<Request, String> {
     let (host, port) = if authority.starts_with('[') {
         match authority.rsplit_once("]:") {
             Some((host, port)) => (format!("{host}]"), Some(parse_port(port)?)),
-            None => (authority.to_string(), None),
+            None if authority.ends_with(']') => (authority.to_string(), None),
+            None => {
+                return Err(format!("Invalid host {authority:?}."));
+            }
         }
     } else {
         match authority.split_once(':') {
@@ -330,7 +337,7 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
         for (pattern, way_in, group) in ways {
             // TCP and UDP routes have no host; the listener's port is what is asked.
             let Some(host_rank) = (if addressed_by_host {
-                host_rank(&pattern, &request.host)
+                host_rank(&pattern, &request.host, route.kind == Kind::Ingress)
             } else {
                 Some(1)
             }) else {
@@ -429,7 +436,7 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
         ));
     } else if out.matches.is_empty() {
         let host_known = graph.nodes.values().any(|n| {
-            n.kind == Kind::Entry && host_rank(&n.name, &request.host).is_some_and(|r| r > 1)
+            n.kind == Kind::Entry && host_rank(&n.name, &request.host, false).is_some_and(|r| r > 1)
         });
         out.notes.push(if same_host.is_empty() && !host_known {
             format!("Nothing claims the host {}.", request.host)
@@ -557,7 +564,9 @@ fn way_ok(
 }
 
 /// How well a host rule fits the request's host: 3 exact, 2 wildcard, 1 any host.
-fn host_rank(pattern: &str, host: &str) -> Option<u8> {
+/// `single_label`: an Ingress wildcard stands for exactly one label (`*.example.com` is not
+/// `a.b.example.com`); a Gateway API one for one or more.
+fn host_rank(pattern: &str, host: &str, single_label: bool) -> Option<u8> {
     let pattern = pattern.to_ascii_lowercase();
     if pattern.is_empty() || pattern == "any host" || pattern == "*" {
         return Some(1);
@@ -566,7 +575,8 @@ fn host_rank(pattern: &str, host: &str) -> Option<u8> {
         return Some(3);
     }
     let suffix = pattern.strip_prefix('*')?;
-    (host.ends_with(suffix) && host.len() > suffix.len()).then_some(2)
+    let label = host.strip_suffix(suffix).filter(|l| !l.is_empty())?;
+    (!single_label || !label.contains('.')).then_some(2)
 }
 
 /// How well a path rule fits the request's path: `(kind, length)`, exact above prefix above any.
@@ -801,12 +811,29 @@ mod tests {
     }
 
     #[test]
+    fn a_scheme_is_only_read_before_the_path_and_a_bracketed_host_is_strict() {
+        let r = parse("shop.example.com/api?next=https://other.example.com").unwrap();
+        assert_eq!(
+            (r.host.as_str(), r.path.as_str()),
+            ("shop.example.com", "/api")
+        );
+        assert!(parse("tcp://[::1]junk:9000").is_err());
+        assert_eq!(parse("tcp://[::1]:9000").unwrap().port, Some(9000));
+        assert_eq!(parse("tcp://[::1]").unwrap().host, "[::1]");
+    }
+
+    #[test]
     fn hosts_rank_exact_over_wildcard_over_any() {
-        assert_eq!(host_rank("a.example.com", "a.example.com"), Some(3));
-        assert_eq!(host_rank("*.example.com", "a.example.com"), Some(2));
-        assert_eq!(host_rank("*.example.com", "example.com"), None);
-        assert_eq!(host_rank("", "x.org"), Some(1));
-        assert_eq!(host_rank("a.example.com", "b.example.com"), None);
+        assert_eq!(host_rank("a.example.com", "a.example.com", false), Some(3));
+        assert_eq!(host_rank("*.example.com", "a.example.com", false), Some(2));
+        assert_eq!(host_rank("*.example.com", "example.com", false), None);
+        assert_eq!(
+            host_rank("*.example.com", "a.b.example.com", false),
+            Some(2)
+        );
+        assert_eq!(host_rank("*.example.com", "a.b.example.com", true), None);
+        assert_eq!(host_rank("", "x.org", false), Some(1));
+        assert_eq!(host_rank("a.example.com", "b.example.com", false), None);
     }
 
     #[test]

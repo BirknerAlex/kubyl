@@ -987,6 +987,52 @@ fn cilium_deny_rules_win() {
 }
 
 #[test]
+fn cilium_uncertainty_is_never_reported_as_allowed_or_blocked() {
+    let nginx = json!({"fromEndpoints": [{"matchLabels": {
+        "k8s:io.kubernetes.pod.namespace": "ingress-nginx",
+        "app.kubernetes.io/name": "ingress-nginx"}}]});
+    let selector = json!({"matchLabels": {"app": "web"}});
+    // Only GET /health gets through: not an unconditional allow.
+    let mut l7 = nginx.clone();
+    l7["toPorts"] = json!([{"ports": [{"port": "8080"}],
+        "rules": {"http": [{"method": "GET", "path": "/health"}]}}]);
+    let mut inputs = shop_with_nginx();
+    inputs.cilium_policies = vec![cilium_policy(
+        "l7",
+        json!({"endpointSelector": selector, "ingress": [l7]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure, "{}", to_text(&g));
+    // A deny that might match (a CIDR) beats the allow.
+    inputs.cilium_policies = vec![
+        cilium_policy(
+            "allow",
+            json!({"endpointSelector": selector, "ingress": [nginx.clone()]}),
+        ),
+        cilium_policy(
+            "deny-cidr",
+            json!({"endpointSelector": selector,
+                   "ingressDeny": [{"fromCIDR": ["10.0.0.0/8"]}]}),
+        ),
+    ];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure, "{}", to_text(&g));
+    // `enableDefaultDeny.ingress: false`: rules that don't match don't isolate the Pods.
+    inputs.cilium_policies = vec![cilium_policy(
+        "open",
+        json!({"endpointSelector": selector,
+               "enableDefaultDeny": {"ingress": false},
+               "ingress": [{"fromEndpoints": [{"matchLabels": {"app": "other"}}]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let open = g
+        .node("pods/shop/web-7d9")
+        .and_then(|n| n.policy.as_ref())
+        .is_none_or(|p| p.verdict == PolicyVerdict::Open);
+    assert!(open, "{}", to_text(&g));
+}
+
+#[test]
 fn cilium_gateway_traffic_is_the_ingress_entity() {
     let mut inputs = workloads("shop", "web", 1, 1);
     inputs.gateway_classes = vec![arc(json!({"metadata": {"name": "cilium"},

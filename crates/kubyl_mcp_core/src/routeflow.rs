@@ -115,8 +115,20 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
             .map(String::from)
             .or_else(|| context.namespace.clone())
     };
-    let start = match (str_arg(args, "kind"), str_arg(args, "name")) {
+    // A URL is looked up in every namespace; what else is passed doesn't narrow it.
+    let object = if url.is_some() {
+        (None, None)
+    } else {
+        (str_arg(args, "kind"), str_arg(args, "name"))
+    };
+    let start = match object {
         (Some(kind), Some(name)) => {
+            if namespace.is_none() {
+                return Err(
+                    "`namespace` is required with `kind` and `name` (no namespace is selected)."
+                        .into(),
+                );
+            }
             let kind = kind_named(kind).ok_or_else(|| {
                 format!("`{kind}` isn't something a flow can start from. Use Ingress, Gateway, a route kind (an OpenShift Route is `Route`), Service, a workload, Pod, Secret or Certificate.")
             })?;

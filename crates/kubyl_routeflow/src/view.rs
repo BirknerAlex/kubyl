@@ -357,6 +357,8 @@ pub struct RouteflowView {
     legend: bool,
     /// The last URLs tested, newest first.
     recent: Vec<TraceQuery>,
+    /// What the tab showed before a test took it to every namespace.
+    before_trace: Option<Start>,
     /// The URL being tested (the graph then shows every namespace and only its paths), the
     /// dialog that asks for it, and its text field.
     trace_query: Option<TraceQuery>,
@@ -442,6 +444,7 @@ impl RouteflowView {
             policies: false,
             legend: true,
             recent: Vec::new(),
+            before_trace: None,
             trace_query: None,
             test_open: false,
             test_input,
@@ -821,6 +824,9 @@ impl RouteflowView {
         self.recent.retain(|q| *q != query);
         self.recent.insert(0, query.clone());
         self.recent.truncate(6);
+        if self.trace_query.is_none() {
+            self.before_trace = Some(self.start.clone());
+        }
         self.trace_query = Some(query);
         self.test_open = false;
         self.selected = None;
@@ -843,9 +849,12 @@ impl RouteflowView {
         if self.trace_query.take().is_none() {
             return;
         }
-        let start = match &self.namespace {
-            Some(ns) => Start::Namespace(Some(ns.clone())),
-            None => Start::Namespace(None),
+        let start = match self.before_trace.take() {
+            Some(start) => start,
+            None => match &self.namespace {
+                Some(ns) => Start::Namespace(Some(ns.clone())),
+                None => Start::Namespace(None),
+            },
         };
         let options = self.layout_options();
         if let Some(computed) = &mut self.computed {
@@ -900,6 +909,7 @@ impl RouteflowView {
             return;
         }
         self.trace_query = None;
+        self.before_trace = None;
         self.start = start;
         self.selected = None;
         self.fit(cx);
@@ -2549,8 +2559,16 @@ impl RouteflowView {
 
     fn side_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let colors = cx.colors().clone();
-        let graph = self.graph()?;
-        let node = graph.node(self.selected.as_deref()?)?;
+        // While testing, the panel tells what the test found (a policy that blocks another way
+        // in doesn't count against this one).
+        let shown = self.computed.as_ref()?.shown().0;
+        let id = self.selected.as_deref()?;
+        let graph = if shown.node(id).is_some() {
+            &*shown
+        } else {
+            &**self.graph()?
+        };
+        let node = graph.node(id)?;
         let health = node.health();
         let incoming: Vec<(&Edge, &Node)> = graph
             .edges

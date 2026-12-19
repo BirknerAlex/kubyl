@@ -446,11 +446,11 @@ Done. Context: $CONTEXT
 
   Try also: add the grant that makes shop/cross work
     kubectl --context $CONTEXT -n backend apply -f - <<'GRANT'
-    apiVersion: gateway.networking.k8s.io/v1beta1
-    kind: ReferenceGrant
-    metadata: { name: from-shop }
-    spec:
-      from: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: shop }]
-      to: [{ group: "", kind: Service }]
-    GRANT
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata: { name: from-shop }
+spec:
+  from: [{ group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: shop }]
+  to: [{ group: "", kind: Service }]
+GRANT
 EOF

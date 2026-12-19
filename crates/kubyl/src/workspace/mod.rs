@@ -401,6 +401,13 @@ impl Workspace {
                 pane.replace_active(new, window, cx);
             }
         });
+        // A zoomed pane elsewhere would keep the tab out of sight.
+        if let Some(zoomed) = self.zoomed.as_ref().and_then(|z| z.upgrade())
+            && zoomed != pane
+        {
+            zoomed.update(cx, |p, cx| p.set_zoomed(false, cx));
+            self.zoomed = None;
+        }
         self.active_pane = pane;
         self.followed_tab = None;
         self.follow_active_tab(cx);

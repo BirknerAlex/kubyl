@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{Graph, Health, Kind};
+use crate::model::{Edge, Graph, Health, Kind};
 
 fn mark(health: Health) -> &'static str {
     match health {
@@ -73,12 +73,22 @@ pub fn to_text(graph: &Graph) -> String {
         let _ = writeln!(out);
     }
     let problems = graph.problems();
-    if problems.is_empty() {
+    let broken: Vec<&Edge> = graph.edges.iter().filter(|e| e.problem.is_some()).collect();
+    if problems.is_empty() && broken.is_empty() {
         let _ = writeln!(out, "\nNo problems found.");
     } else {
         let _ = writeln!(out, "\nProblems:");
         for (n, i) in problems {
             let _ = writeln!(out, "  {} {}: {}", type_of(n), qualified(n), i.message);
+        }
+        for e in broken {
+            let _ = writeln!(
+                out,
+                "  {} -> {}: {}",
+                e.from,
+                e.to,
+                e.problem.as_deref().unwrap_or_default()
+            );
         }
     }
     out
