@@ -200,6 +200,76 @@ struct Computed {
     trace: Option<TraceView>,
 }
 
+/// About how tall the result card is (a line per path, problem, loser and note, and its head).
+fn banner_height(trace: &Trace) -> f32 {
+    let serving = trace.serving().count();
+    let problems: usize = trace
+        .serving()
+        .map(|m| m.problems.len())
+        .sum::<usize>()
+        .min(6);
+    let others = trace.matches.iter().filter(|m| !m.serves).count().min(3);
+    // The longer lines wrap in the card's width: count each as one and a half.
+    let lines = (serving + problems + others + trace.notes.len()) as f32 * 1.5;
+    96.0 + lines * 17.0
+}
+
+/// A Pod group blocked for one way in is not blocked for another: in a trace each Pod group
+/// shows what the policies say about the traffic of the paths that serve the request.
+fn narrow_policies(graph: &mut Graph, trace: &Trace) {
+    let senders: HashSet<&str> = trace
+        .serving()
+        .flat_map(|m| m.senders.iter().map(String::as_str))
+        .collect();
+    for node in graph.nodes.values_mut() {
+        let Some(policy) = node.policy.clone() else {
+            continue;
+        };
+        node.issues
+            .retain(|i| !i.message.starts_with(kubyl_routeflow_core::POLICY_BLOCKS));
+        let own: Vec<_> = policy
+            .sources
+            .iter()
+            .filter(|s| s.nodes.iter().any(|n| senders.contains(n.as_str())))
+            .collect();
+        let verdict = own.iter().fold(None, |worst: Option<PolicyVerdict>, s| {
+            let rank = |v: PolicyVerdict| match v {
+                PolicyVerdict::Blocks => 3,
+                PolicyVerdict::Unsure => 2,
+                PolicyVerdict::Allows => 1,
+                PolicyVerdict::Open => 0,
+            };
+            match worst {
+                Some(w) if rank(w) >= rank(s.verdict) => Some(w),
+                _ => Some(s.verdict),
+            }
+        });
+        match verdict {
+            Some(verdict) => {
+                if verdict == PolicyVerdict::Blocks {
+                    let who: Vec<&str> = own
+                        .iter()
+                        .filter(|s| s.verdict == PolicyVerdict::Blocks)
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    node.issue(
+                        Health::Broken,
+                        format!(
+                            "{} {} to these Pods",
+                            kubyl_routeflow_core::POLICY_BLOCKS,
+                            who.join(", ")
+                        ),
+                    );
+                }
+                if let Some(p) = &mut node.policy {
+                    p.verdict = verdict;
+                }
+            }
+            None => node.policy = None,
+        }
+    }
+}
+
 /// What testing a URL shows: only the nodes of the matching paths, laid out by themselves.
 struct TraceView {
     trace: Trace,
@@ -242,6 +312,8 @@ impl Computed {
                     .cloned()
                     .collect(),
             };
+            let mut graph = graph;
+            narrow_policies(&mut graph, &trace);
             let layout = Arc::new(layout_with(&graph, options));
             TraceView {
                 trace,
@@ -276,6 +348,8 @@ pub struct RouteflowView {
     test_protocol: Protocol,
     test_port: Entity<InputState>,
     test_error: Option<String>,
+    /// The room the result card takes at the top of the canvas (0 when there is none).
+    top_inset: Cell<f32>,
     /// The namespace the tab was opened for; `start` is that, or the whole cluster.
     namespace: Option<String>,
     /// `None`: fitted to the window.
@@ -354,6 +428,7 @@ impl RouteflowView {
             test_protocol: Protocol::Auto,
             test_port,
             test_error: None,
+            top_inset: Cell::new(0.0),
             namespace,
             scale: None,
             pan: [0.0, 0.0],
@@ -894,8 +969,9 @@ impl RouteflowView {
     /// Scale and offset (layout units → canvas pixels).
     fn transform(&self, size: [f32; 2], layout: &Layout) -> (f32, [f32; 2]) {
         let margin = 32.0;
+        let inset = self.top_inset.get();
         let fit = ((size[0] - 2.0 * margin) / layout.width.max(1.0))
-            .min((size[1] - 2.0 * margin) / layout.height.max(1.0))
+            .min((size[1] - inset - 2.0 * margin) / layout.height.max(1.0))
             .clamp(0.5, 1.0);
         let scale = self.scale.unwrap_or(fit);
         (scale, self.offset(size, layout, scale))
@@ -903,16 +979,18 @@ impl RouteflowView {
 
     fn offset(&self, size: [f32; 2], layout: &Layout, scale: f32) -> [f32; 2] {
         let (w, h) = (layout.width * scale, layout.height * scale);
+        // What the result card covers at the top is not part of the canvas.
+        let inset = self.top_inset.get();
         [
             if w < size[0] {
                 (size[0] - w) / 2.0
             } else {
                 32.0
             } + self.pan[0],
-            if h < size[1] {
-                (size[1] - h) / 2.0
+            if h < size[1] - inset {
+                inset + (size[1] - inset - h) / 2.0
             } else {
-                32.0
+                inset + 32.0
             } + self.pan[1],
         ]
     }
@@ -1077,7 +1155,7 @@ fn health_word(health: Health) -> &'static str {
 }
 
 fn edge_color(edge: &Edge, colors: &Colors, selected: bool) -> Hsla {
-    if selected {
+    if selected && edge.health != Health::Broken {
         return colors.accent;
     }
     match (edge.health, edge.kind) {
@@ -1211,13 +1289,6 @@ impl RouteflowView {
                     .gap(u(6.0))
                     .text_color(colors.text_dim)
                     .child(Icon::new(IconName::Route).color(colors.accent))
-                    .child(
-                        div()
-                            .text_color(colors.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Route flow"),
-                    )
-                    .child("·")
                     .child(scope)
                     .when(!summary.is_empty(), |this| {
                         this.child("·").child(summary.clone())
@@ -1256,19 +1327,15 @@ impl RouteflowView {
                                     }),
                                 ),
                         )
-                        .child(
-                            Segment::new("rf-all-ns", "All namespaces")
-                                .selected(all)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.set_all_namespaces(true, cx)),
-                                ),
-                        ),
+                        .child(Segment::new("rf-all-ns", "Cluster").selected(all).on_click(
+                            cx.listener(|this, _, _, cx| this.set_all_namespaces(true, cx)),
+                        )),
                 )
             })
             .child(
                 Segmented::new()
                     .child(
-                        Segment::new("rf-down", "Down")
+                        Segment::new("rf-down", "↓")
                             .selected(self.direction == Direction::Down)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.direction = Direction::Down;
@@ -1276,7 +1343,7 @@ impl RouteflowView {
                             })),
                     )
                     .child(
-                        Segment::new("rf-right", "Right")
+                        Segment::new("rf-right", "→")
                             .selected(self.direction == Direction::Right)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.direction = Direction::Right;
@@ -1286,7 +1353,7 @@ impl RouteflowView {
             )
             .child(
                 Segmented::new().child(
-                    Segment::new("rf-certs", "Certificates")
+                    Segment::new("rf-certs", "Certs")
                         .selected(self.certificates)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.certificates = !this.certificates;
@@ -1403,6 +1470,12 @@ impl RouteflowView {
             .trace
             .as_ref()
             .map(|t| self.trace_banner(t, &colors, cx));
+        self.top_inset.set(
+            computed
+                .trace
+                .as_ref()
+                .map_or(0.0, |t| banner_height(&t.trace)),
+        );
         let visible = if tracing {
             graph.nodes.keys().cloned().collect()
         } else {
@@ -1589,6 +1662,8 @@ impl RouteflowView {
         let card_w = layout::NODE_W * scale;
         let card_h = layout::NODE_H * scale;
         let compact = scale < 0.6;
+        // Three lines don't fit a card this small: the name and what it is stay.
+        let tight = scale < 0.85;
         // In a namespace, what belongs to another one (a shared Gateway, a backend across a
         // ReferenceGrant) is toned down and says where it lives.
         let scoped = match &self.start {
@@ -1755,7 +1830,7 @@ impl RouteflowView {
                                         })),
                                 )
                             })
-                            .when(!compact && !node.issues.is_empty(), |this| {
+                            .when(!compact && !tight && !node.issues.is_empty(), |this| {
                                 let first = &node.issues[0];
                                 this.child(
                                     div()
@@ -1765,8 +1840,9 @@ impl RouteflowView {
                                         .child(first.message.clone()),
                                 )
                             })
-                            .when(!compact && node.issues.is_empty(), |this| {
-                                match &node.stats {
+                            .when(
+                                !compact && !tight && node.issues.is_empty(),
+                                |this| match &node.stats {
                                     Some(stats) => this.child(
                                         div()
                                             .truncate()
@@ -1775,8 +1851,8 @@ impl RouteflowView {
                                             .child(stats_line(stats)),
                                     ),
                                     None => this,
-                                }
-                            }),
+                                },
+                            ),
                     )
                     .children(node.stats.as_ref().map(|stats| status_bar(stats, &colors)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -2260,6 +2336,7 @@ impl RouteflowView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_size(u(12.0))
                                 .text_color(colors.text)
                                 .child(issue.message.clone()),

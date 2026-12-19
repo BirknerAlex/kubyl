@@ -125,7 +125,7 @@ pub fn layout_with(graph: &Graph, options: &LayoutOptions) -> Layout {
     if roots.is_empty() {
         roots.push(ids[0].as_str());
     }
-    for root in roots {
+    for root in order_roots(roots, &children) {
         place(root, &children, &mut cross, &mut cursor);
     }
     for id in &ids {
@@ -148,6 +148,15 @@ pub fn layout_with(graph: &Graph, options: &LayoutOptions) -> Layout {
             next = c + 1.0;
         }
     }
+    // A node several parents point at belongs in the middle of them, not under the first: a few
+    // sweeps of averaging (and ordering) over the neighbours on one side, then the other.
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (from, kids) in &children {
+        for kid in kids {
+            parents.entry(kid).or_default().push(from);
+        }
+    }
+    refine(&mut cross, by_rank, &parents, &children);
     let low = cross.values().copied().fold(f32::MAX, f32::min);
 
     let (rank_extent, side_extent, rank_gap, side_gap) = match options.direction {
@@ -181,6 +190,101 @@ pub fn layout_with(graph: &Graph, options: &LayoutOptions) -> Layout {
         height,
         direction: options.direction,
     }
+}
+
+/// Moves every node toward the middle of its neighbours (parents going down, children going
+/// up), reorders each rank by that, and keeps the nodes of a rank at least one slot apart.
+fn refine<'a>(
+    cross: &mut HashMap<&'a str, f32>,
+    mut order: BTreeMap<usize, Vec<&'a str>>,
+    parents: &HashMap<&'a str, Vec<&'a str>>,
+    children: &HashMap<&'a str, Vec<&'a str>>,
+) {
+    for sweep in 0..12 {
+        let down = sweep % 2 == 0;
+        let ranks: Vec<usize> = if down {
+            order.keys().copied().collect()
+        } else {
+            order.keys().rev().copied().collect()
+        };
+        for rank in ranks {
+            let Some(list) = order.get_mut(&rank) else {
+                continue;
+            };
+            let desired: Vec<f32> = list
+                .iter()
+                .map(|id| {
+                    let neighbours = if down {
+                        parents.get(id)
+                    } else {
+                        children.get(id)
+                    };
+                    let xs: Vec<f32> = neighbours
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| cross.get(n).copied())
+                        .collect();
+                    if xs.is_empty() {
+                        cross[id]
+                    } else {
+                        xs.iter().sum::<f32>() / xs.len() as f32
+                    }
+                })
+                .collect();
+            let mut idx: Vec<usize> = (0..list.len()).collect();
+            idx.sort_by(|&a, &b| desired[a].total_cmp(&desired[b]).then(a.cmp(&b)));
+            let sorted: Vec<&str> = idx.iter().map(|&i| list[i]).collect();
+            let want: Vec<f32> = idx.iter().map(|&i| desired[i]).collect();
+            let mut pos = want.clone();
+            for i in 1..pos.len() {
+                if pos[i] < pos[i - 1] + 1.0 {
+                    pos[i] = pos[i - 1] + 1.0;
+                }
+            }
+            // Spreading to the right shifted the rank; put the middle back.
+            let shift = want.iter().zip(&pos).map(|(w, p)| w - p).sum::<f32>() / pos.len() as f32;
+            for (id, p) in sorted.iter().zip(&pos) {
+                cross.insert(id, p + shift);
+            }
+            *list = sorted;
+        }
+    }
+}
+
+/// The order the roots are laid out in: after the one with the most below it, always the one
+/// that shares the most with what is placed already, so Ingresses that point at the same
+/// Services sit next to each other and their edges stay short.
+fn order_roots<'a>(roots: Vec<&'a str>, children: &HashMap<&'a str, Vec<&'a str>>) -> Vec<&'a str> {
+    let below = |root: &'a str| -> HashSet<&'a str> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                stack.extend(children.get(id).into_iter().flatten().copied());
+            }
+        }
+        seen
+    };
+    let mut left: Vec<(&str, HashSet<&str>)> = roots.into_iter().map(|r| (r, below(r))).collect();
+    left.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+    let mut ordered = Vec::new();
+    let mut placed: HashSet<&str> = HashSet::new();
+    while !left.is_empty() {
+        let best = (0..left.len())
+            .max_by(|&a, &b| {
+                let shared = |i: usize| left[i].1.intersection(&placed).count();
+                shared(a)
+                    .cmp(&shared(b))
+                    // Roots with more below go first; then by name.
+                    .then_with(|| left[a].1.len().cmp(&left[b].1.len()))
+                    .then_with(|| left[b].0.cmp(left[a].0))
+            })
+            .unwrap_or(0);
+        let (root, reach) = left.remove(best);
+        placed.extend(reach);
+        ordered.push(root);
+    }
+    ordered
 }
 
 /// Places `id` and, first, the children nobody placed yet.

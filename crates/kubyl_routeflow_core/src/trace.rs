@@ -200,6 +200,8 @@ pub struct TraceMatch {
     pub blocked: bool,
     /// The Pod groups a policy blocks this request's traffic to.
     pub blocked_at: Vec<NodeId>,
+    /// The Ingress, Route or Gateway whose traffic this is (what a policy verdict is about).
+    pub senders: Vec<NodeId>,
 }
 
 impl Trace {
@@ -672,6 +674,7 @@ fn follow(graph: &Graph, c: &Candidate) -> TraceMatch {
             .then_with(|| a.1.cmp(&b.1))
     });
     problems.dedup();
+    let senders_owned: Vec<NodeId> = senders.iter().map(|s| s.to_string()).collect();
     TraceMatch {
         route: c.route.clone(),
         target: c.target.clone(),
@@ -683,6 +686,7 @@ fn follow(graph: &Graph, c: &Candidate) -> TraceMatch {
         problems,
         blocked: !blocked_at.is_empty(),
         blocked_at,
+        senders: senders_owned,
     }
 }
 
