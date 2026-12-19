@@ -280,6 +280,43 @@ pub struct Edge {
     pub problem: Option<String>,
     /// Requests per second over the edge, when the controller's metrics say.
     pub rps: Option<f64>,
+    /// The paths this edge takes (Ingress path, OpenShift path, Gateway API rule matches); empty
+    /// for edges that aren't a choice between paths.
+    pub paths: Vec<PathRule>,
+    /// The hosts the edge is for: the host rule of an Ingress path, the host of an OpenShift
+    /// Route. Empty when the host isn't decided here (a Gateway API route's hostnames sit on the
+    /// edge from its Listener); `""` in the list means any host.
+    pub hosts: Vec<String>,
+}
+
+/// How a path rule compares with a request path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    Exact,
+    /// Whole path elements: `/api` takes `/api` and `/api/x`, not `/apix`.
+    Prefix,
+    /// Can't be evaluated here.
+    Regex,
+    /// No path in the rule: every path.
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathRule {
+    pub kind: PathKind,
+    pub value: String,
+    /// Something besides the path the request has to have (a header, a method…).
+    pub condition: String,
+}
+
+impl PathRule {
+    pub fn new(kind: PathKind, value: &str) -> Self {
+        Self {
+            kind,
+            value: value.to_string(),
+            condition: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +337,19 @@ impl Edge {
             health: Health::Ok,
             problem: None,
             rps: None,
+            paths: Vec::new(),
+            hosts: Vec::new(),
         }
+    }
+
+    pub fn paths(mut self, paths: Vec<PathRule>) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn hosts(mut self, hosts: Vec<String>) -> Self {
+        self.hosts = hosts;
+        self
     }
 
     pub fn label(mut self, label: impl Into<String>) -> Self {

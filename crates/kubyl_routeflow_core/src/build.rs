@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::certs;
 use crate::inputs::{CertLookup, Inputs, Options, Start};
 use crate::model::{
-    CertSummary, Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, PodInfo, Weight,
+    CertSummary, Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, PathKind, PathRule, PodInfo,
+    Weight,
 };
 
 /// `spec.controller` of an OpenShift Route: what the OpenShift router serves.
@@ -195,11 +196,26 @@ impl<'a> Builder<'a> {
                 } else {
                     p.to_string()
                 };
-                self.ingress_backend(&id, &ns, path.get("backend"), label);
+                let rule = PathRule::new(
+                    if path_type == "Exact" {
+                        PathKind::Exact
+                    } else {
+                        PathKind::Prefix
+                    },
+                    p,
+                );
+                self.ingress_backend(&id, &ns, path.get("backend"), label, host, rule);
             }
         }
         if let Some(default) = ing.pointer("/spec/defaultBackend") {
-            self.ingress_backend(&id, &ns, Some(default), "default backend".into());
+            self.ingress_backend(
+                &id,
+                &ns,
+                Some(default),
+                "default backend".into(),
+                "",
+                PathRule::new(PathKind::Any, ""),
+            );
         }
         for tls in array_at(ing, "/spec/tls") {
             let secret = str_at(tls, "/secretName");
@@ -234,7 +250,15 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn ingress_backend(&mut self, from: &str, ns: &str, backend: Option<&Value>, label: String) {
+    fn ingress_backend(
+        &mut self,
+        from: &str,
+        ns: &str,
+        backend: Option<&Value>,
+        label: String,
+        host: &str,
+        rule: PathRule,
+    ) {
         let Some(backend) = backend else { return };
         if let Some(service) = backend.get("service") {
             let name = str_at(service, "/name");
@@ -248,7 +272,10 @@ impl<'a> Builder<'a> {
             } else {
                 None
             };
-            let mut edge = Edge::new(from, &target, EdgeKind::Routes).label(label);
+            let mut edge = Edge::new(from, &target, EdgeKind::Routes)
+                .label(label)
+                .paths(vec![rule])
+                .hosts(vec![host.to_string()]);
             if let (Some(port), Some(svc)) = (&port, self.services.get(&key(ns, name)))
                 && !has_port(svc, port)
             {
@@ -262,8 +289,12 @@ impl<'a> Builder<'a> {
             let mut node = Node::new(&id, Kind::Backend, kind, Some(ns), name);
             node.info = kind.to_string();
             self.add(node);
-            self.graph
-                .connect(Edge::new(from, &id, EdgeKind::Routes).label(label));
+            self.graph.connect(
+                Edge::new(from, &id, EdgeKind::Routes)
+                    .label(label)
+                    .paths(vec![rule])
+                    .hosts(vec![host.to_string()]),
+            );
         }
     }
 
@@ -494,6 +525,23 @@ impl<'a> Builder<'a> {
                     format!("{label} [{filters}]")
                 };
             }
+            let paths: Vec<PathRule> = rule
+                .paths
+                .iter()
+                .map(|p| {
+                    let kind = match p.kind.as_str() {
+                        "" => PathKind::Any,
+                        "Exact" => PathKind::Exact,
+                        "PathPrefix" => PathKind::Prefix,
+                        _ => PathKind::Regex,
+                    };
+                    PathRule {
+                        kind,
+                        value: p.value.clone(),
+                        condition: p.condition.clone(),
+                    }
+                })
+                .collect();
             for backend in &rule.backends {
                 let weight = Weight {
                     weight: backend.weight,
@@ -505,7 +553,9 @@ impl<'a> Builder<'a> {
                 };
                 if backend.is_service() {
                     let target = self.service(&backend.namespace, &backend.name);
-                    let mut edge = Edge::new(&id, &target, EdgeKind::Routes).label(label.clone());
+                    let mut edge = Edge::new(&id, &target, EdgeKind::Routes)
+                        .label(label.clone())
+                        .paths(paths.clone());
                     edge.weight =
                         (rule.backends.len() > 1 || backend.weight != 1).then_some(weight);
                     if backend.namespace != ns
@@ -544,7 +594,9 @@ impl<'a> Builder<'a> {
                     );
                     bn.info = backend.kind.clone();
                     self.add(bn);
-                    let mut edge = Edge::new(&id, &bid, EdgeKind::Routes).label(label.clone());
+                    let mut edge = Edge::new(&id, &bid, EdgeKind::Routes)
+                        .label(label.clone())
+                        .paths(paths.clone());
                     edge.weight = Some(weight);
                     self.graph.connect(edge);
                 }
@@ -650,7 +702,27 @@ impl<'a> Builder<'a> {
         }
         for listener in targets {
             let lid = format!("lis/{}/{}/{}", parent.namespace, parent.name, listener);
-            let mut edge = Edge::new(&lid, route_id, EdgeKind::Routes).label(label.clone());
+            // The hosts the request may carry: the route's, or the Listener's when the route
+            // names none.
+            let listener_host = parsed
+                .listeners
+                .iter()
+                .find(|l| l.name == listener)
+                .map(|l| l.hostname.clone())
+                .unwrap_or_default();
+            let hosts: Vec<String> = if route.hostnames.is_empty() {
+                vec![listener_host]
+            } else {
+                route
+                    .hostnames
+                    .iter()
+                    .filter(|h| listener_host.is_empty() || hostnames_overlap(&listener_host, h))
+                    .cloned()
+                    .collect()
+            };
+            let mut edge = Edge::new(&lid, route_id, EdgeKind::Routes)
+                .label(label.clone())
+                .hosts(hosts);
             if let Some(reason) = &refused {
                 edge = edge.broken(reason.clone());
             }
@@ -815,7 +887,14 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let target = self.service(&ns, &service);
-            let mut edge = Edge::new(&id, &target, EdgeKind::Routes);
+            let mut edge = Edge::new(&id, &target, EdgeKind::Routes)
+                .hosts(vec![host.clone()])
+                .paths(vec![if path.is_empty() {
+                    PathRule::new(PathKind::Any, "")
+                } else {
+                    // A Route's path is a prefix.
+                    PathRule::new(PathKind::Prefix, &path)
+                }]);
             if many {
                 edge.weight = Some(Weight {
                     weight,

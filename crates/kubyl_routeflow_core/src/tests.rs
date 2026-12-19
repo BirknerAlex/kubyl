@@ -1285,3 +1285,181 @@ fn a_flow_can_start_from_an_openshift_route() {
         Some(("route.openshift.io", "routes"))
     );
 }
+
+// ---- the URL test --------------------------------------------------------------------------
+
+fn two_ingresses() -> Inputs {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    let api = workloads("shop", "api", 1, 1);
+    inputs.services.extend(api.services);
+    inputs.pods.extend(api.pods);
+    inputs.deployments.extend(api.deployments);
+    inputs.replica_sets.extend(api.replica_sets);
+    inputs.ingress_classes = vec![nginx_class()];
+    inputs.ingresses = vec![arc(json!({
+        "metadata": {"namespace": "shop", "name": "site"},
+        "spec": {"ingressClassName": "nginx", "rules": [{"host": "shop.example.com", "http": {"paths": [
+            {"path": "/", "pathType": "Prefix",
+             "backend": {"service": {"name": "web", "port": {"number": 80}}}},
+            {"path": "/api", "pathType": "Prefix",
+             "backend": {"service": {"name": "api", "port": {"number": 80}}}},
+            {"path": "/api/health", "pathType": "Exact",
+             "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}
+    }))];
+    inputs
+}
+
+fn served(t: &Trace) -> Vec<String> {
+    t.serving().map(|m| m.target.clone()).collect()
+}
+
+#[test]
+fn the_longest_path_of_the_host_serves_the_request() {
+    let g = build(&two_ingresses(), &Start::Namespace(None), &options());
+    let t = trace(&g, "https://shop.example.com/api/v1/items?x=1");
+    assert_eq!(served(&t), ["svc/shop/api"], "{t:?}");
+    // The `/` rule matches too, but loses.
+    assert!(
+        t.matches
+            .iter()
+            .any(|m| !m.serves && m.target == "svc/shop/web")
+    );
+    let serving = t.serving().next().unwrap();
+    assert!(
+        serving
+            .nodes
+            .contains(&"entry/shop.example.com".to_string())
+    );
+    assert!(serving.nodes.contains(&"pods/shop/api-7d9".to_string()));
+    assert!(!serving.nodes.contains(&"svc/shop/web".to_string()));
+
+    assert_eq!(
+        served(&trace(&g, "shop.example.com/about")),
+        ["svc/shop/web"]
+    );
+    // An exact path beats the prefix, and `/api/health/x` is not it.
+    assert_eq!(
+        served(&trace(&g, "shop.example.com/api/health")),
+        ["svc/shop/web"]
+    );
+    assert_eq!(
+        served(&trace(&g, "shop.example.com/api/health/x")),
+        ["svc/shop/api"]
+    );
+}
+
+#[test]
+fn a_request_nobody_claims_says_why() {
+    let g = build(&two_ingresses(), &Start::Namespace(None), &options());
+    let t = trace(&g, "nobody.example.org/x");
+    assert!(t.matches.is_empty());
+    assert!(
+        t.notes[0].contains("Nothing claims the host nobody.example.org"),
+        "{:?}",
+        t.notes
+    );
+    assert!(!trace(&g, "").notes.is_empty());
+}
+
+#[test]
+fn a_blocking_policy_on_the_path_is_reported() {
+    let mut inputs = two_ingresses();
+    inputs.pods.push(controller_pod());
+    inputs.namespaces = vec![namespace_object("shop"), namespace_object("ingress-nginx")];
+    inputs.network_policies = vec![arc(json!({
+        "metadata": {"namespace": "shop", "name": "deny-api"},
+        "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"]}
+    }))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let blocked = trace(&g, "shop.example.com/api");
+    let m = blocked.serving().next().unwrap();
+    assert!(m.blocked, "{m:?}");
+    assert!(
+        m.problems
+            .iter()
+            .any(|(h, p)| *h == Health::Broken && p.contains("Network policy blocks"))
+    );
+    let fine = trace(&g, "shop.example.com/");
+    assert!(!fine.serving().next().unwrap().blocked);
+}
+
+#[test]
+fn gateway_routes_match_by_hostname_and_path() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    )];
+    inputs.routes = vec![(
+        "HTTPRoute".into(),
+        http_route(
+            "shop",
+            "web",
+            "edge",
+            "infra",
+            json!([{"name": "web", "port": 80}]),
+        ),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    // The route takes `/api` on shop.example.com.
+    let t = trace(&g, "http://shop.example.com/api/orders");
+    let m = t.serving().next().unwrap_or_else(|| panic!("{t:?}"));
+    assert_eq!(m.route, "route/HTTPRoute/shop/web");
+    assert!(m.nodes.contains(&"lis/infra/edge/http".to_string()));
+    assert!(m.nodes.contains(&"gw/infra/edge".to_string()));
+    // Another host or another path doesn't reach it.
+    assert!(trace(&g, "other.example.com/api").matches.is_empty());
+    let t = trace(&g, "shop.example.com/elsewhere");
+    assert!(t.matches.is_empty());
+    assert!(
+        t.notes[0].contains("no rule takes the path /elsewhere"),
+        "{:?}",
+        t.notes
+    );
+}
+
+#[test]
+fn rules_that_need_more_than_the_path_are_alternatives() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    )];
+    let mut route = (*http_route(
+        "shop",
+        "web",
+        "edge",
+        "infra",
+        json!([{"name": "web", "port": 80}]),
+    ))
+    .clone();
+    route["spec"]["rules"][0]["matches"] = json!([
+        {"path": {"type": "PathPrefix", "value": "/api"}, "headers": [{"name": "x-canary", "value": "1"}]}
+    ]);
+    inputs.routes = vec![("HTTPRoute".into(), arc(route))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let t = trace(&g, "shop.example.com/api");
+    assert_eq!(t.serving().count(), 0);
+    assert!(t.matches[0].note.contains("x-canary=1"), "{:?}", t.matches);
+}
+
+#[test]
+fn an_openshift_route_takes_its_host_and_path_prefix() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.openshift_routes = vec![os_route(
+        "shop",
+        "web",
+        "shop.apps.example.com",
+        json!({"path": "/app"}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(
+        served(&trace(&g, "https://shop.apps.example.com/app/x")),
+        ["svc/shop/web"]
+    );
+    assert!(trace(&g, "shop.apps.example.com/other").matches.is_empty());
+}

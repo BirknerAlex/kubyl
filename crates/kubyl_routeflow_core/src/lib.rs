@@ -15,6 +15,7 @@ pub mod policy;
 pub mod settings;
 pub mod stats;
 mod text;
+pub mod trace;
 
 pub use build::build;
 pub use inputs::{CertLookup, Inputs, Options, Start};
@@ -24,6 +25,7 @@ pub use model::{
     PolicyBadge, PolicyVerdict, Target, Weight, api_resource, kind_of_resource,
 };
 pub use text::to_text;
+pub use trace::{Trace, TraceMatch, trace};
 
 #[cfg(test)]
 mod tests;
