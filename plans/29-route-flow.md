@@ -226,7 +226,8 @@ target (the path is in the panel); dimmed nodes stay readable; Escape closes the
 the test, then the selection; the shield on Pods only shows "allowed" while testing; names of
 hosts and hashes are cut in the middle; the side panel lists policies in their own section,
 names the kind of each neighbour and calls a Pod group "Pods (n)"; empty states offer a way out.
-Not done (ideas from the review): a legend for line weights, dashes and badges; a row of tier
-names (Entry, Route, Service…) along the graph; a recent list in the Test URL dialog; the tested
-host as the entry node of a trace; the policy sentence in the panel as one row per verdict.
-
+Then the rest of the review's ideas: a legend (toolbar switch "Legend", on by default) for
+line weights, dashes and shields; a row of tier names above each column; a recent list (last six,
+this session only) in the Test URL dialog; the tested host as the entry node of a trace (the
+listed host goes to the panel as "Listed as"); the panel's "Traffic from" section with one row per
+source and its verdict. "Down" stays the default direction.

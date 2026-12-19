@@ -313,6 +313,20 @@ impl Computed {
                     .collect(),
             };
             let mut graph = graph;
+            // The traffic comes from the address that was asked for, not from the address the
+            // route lists (a wildcard, a load balancer IP).
+            if let Some(request) = &trace.request {
+                let asked = match request.port {
+                    Some(port) => format!("{}:{port}", request.host),
+                    None => request.host.clone(),
+                };
+                for node in graph.nodes.values_mut().filter(|n| n.kind == Kind::Entry) {
+                    if node.name != asked {
+                        node.facts.push(("Listed as".into(), node.name.clone()));
+                        node.name = asked.clone();
+                    }
+                }
+            }
             narrow_policies(&mut graph, &trace);
             let layout = Arc::new(layout_with(&graph, options));
             TraceView {
@@ -341,6 +355,8 @@ pub struct RouteflowView {
     policies: bool,
     /// Whether the legend (line weights, dashes, shields) is shown.
     legend: bool,
+    /// The last URLs tested, newest first.
+    recent: Vec<TraceQuery>,
     /// The URL being tested (the graph then shows every namespace and only its paths), the
     /// dialog that asks for it, and its text field.
     trace_query: Option<TraceQuery>,
@@ -425,6 +441,7 @@ impl RouteflowView {
             certificates: false,
             policies: false,
             legend: true,
+            recent: Vec::new(),
             trace_query: None,
             test_open: false,
             test_input,
@@ -801,6 +818,9 @@ impl RouteflowView {
 
     /// Asks which way a host name or URL goes: every namespace, only the paths that take it.
     fn run_trace(&mut self, query: TraceQuery, cx: &mut Context<Self>) {
+        self.recent.retain(|q| *q != query);
+        self.recent.insert(0, query.clone());
+        self.recent.truncate(6);
         self.trace_query = Some(query);
         self.test_open = false;
         self.selected = None;
@@ -2426,6 +2446,43 @@ impl RouteflowView {
                             .child(Input::new(&self.test_port).appearance(false)),
                     ),
             )
+            .when(!self.recent.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .gap(u(4.0))
+                        .child(
+                            div()
+                                .text_size(u(11.0))
+                                .text_color(colors.text_faint)
+                                .child("RECENT"),
+                        )
+                        .children(self.recent.iter().enumerate().map(|(n, query)| {
+                            let run = query.clone();
+                            let mut text = query.text.clone();
+                            if query.options.protocol != Protocol::Auto {
+                                text = format!("{} {text}", query.options.protocol.label());
+                            }
+                            if let Some(port) = query.options.port {
+                                text.push_str(&format!(" :{port}"));
+                            }
+                            div()
+                                .id(SharedString::from(format!("rf-recent-{n}")))
+                                .px(u(8.0))
+                                .py(u(3.0))
+                                .rounded(u(6.0))
+                                .cursor_pointer()
+                                .truncate()
+                                .font_family(fonts::MONO)
+                                .text_size(u(12.0))
+                                .text_color(colors.text_muted)
+                                .hover(|this| this.bg(colors.hover))
+                                .child(text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_trace(run.clone(), cx);
+                                }))
+                        })),
+                )
+            })
             .child(
                 div().children(
                     self.test_error
@@ -2746,6 +2803,39 @@ impl RouteflowView {
             panel = panel.child(heading("Receives from"));
             for (edge, other) in &incoming {
                 panel = panel.child(line(edge, other, "←"));
+            }
+        }
+        if let Some(badge) = node.policy.as_ref().filter(|b| !b.sources.is_empty()) {
+            panel = panel.child(heading("Traffic from"));
+            for source in &badge.sources {
+                let (word, color) = match source.verdict {
+                    PolicyVerdict::Open => ("open", colors.green),
+                    PolicyVerdict::Allows => ("allowed", colors.green),
+                    PolicyVerdict::Blocks => ("blocked", colors.red),
+                    PolicyVerdict::Unsure => ("can't be judged", colors.yellow),
+                };
+                panel = panel.child(
+                    h_flex()
+                        .gap(u(6.0))
+                        .mb(u(3.0))
+                        .child(div().flex_none().size(u(6.0)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(u(12.0))
+                                .text_color(colors.text)
+                                .child(source.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(u(12.0))
+                                .text_color(color)
+                                .child(word),
+                        ),
+                );
             }
         }
         if !policies.is_empty() {
