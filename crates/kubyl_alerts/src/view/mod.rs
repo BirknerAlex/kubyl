@@ -116,6 +116,7 @@ fn take_pending(cluster: Option<&ClusterId>, cx: &mut App) -> Option<Pending> {
 }
 
 pub(crate) fn init(cx: &mut App) {
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),

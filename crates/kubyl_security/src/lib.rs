@@ -46,6 +46,7 @@ pub fn init(cx: &mut App) {
     service::SecurityService::install(cx);
     kubyl_core::ChromeRegistry::add_overview_section(cx, overview::SecurityOverview);
     view::init(cx);
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),

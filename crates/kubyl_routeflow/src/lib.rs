@@ -42,6 +42,7 @@ pub const VIEW_KIND: &str = "routeflow";
 pub fn init(cx: &mut App) {
     kubyl_settings::Settings::register::<RouteflowSettings>(cx);
     view::init(cx);
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),
@@ -108,11 +109,10 @@ pub fn target_of(cluster: &ClusterId, start: &Start) -> ResourceRef {
                 name.clone(),
             )
         }
-        Start::Namespace(namespace) => ResourceRef::list(
-            cluster.clone(),
-            Gvr::new("networking.k8s.io", "", "ingresses"),
-            namespace.clone(),
-        ),
+        // The shape of the sidebar row's request, so the open tab is found again.
+        Start::Namespace(namespace) => {
+            ResourceRef::list(cluster.clone(), Gvr::new("", "", ""), namespace.clone())
+        }
     }
 }
 
