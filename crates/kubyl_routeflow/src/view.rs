@@ -2,7 +2,7 @@
 //! selected node.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -339,6 +339,8 @@ pub struct RouteflowView {
     /// Whether the policies under the Pods are drawn (otherwise a shield on the Pods says what
     /// they decide).
     policies: bool,
+    /// Whether the legend (line weights, dashes, shields) is shown.
+    legend: bool,
     /// The URL being tested (the graph then shows every namespace and only its paths), the
     /// dialog that asks for it, and its text field.
     trace_query: Option<TraceQuery>,
@@ -422,6 +424,7 @@ impl RouteflowView {
             direction: Direction::Down,
             certificates: false,
             policies: false,
+            legend: true,
             trace_query: None,
             test_open: false,
             test_input,
@@ -1447,6 +1450,16 @@ impl RouteflowView {
                 ),
             )
             .child(
+                Segmented::new().child(
+                    Segment::new("rf-legend", "Legend")
+                        .selected(self.legend)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.legend = !this.legend;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
                 Button::new("rf-test")
                     .small()
                     .icon(IconName::Search)
@@ -1475,6 +1488,53 @@ impl RouteflowView {
     fn has_stats(&self) -> bool {
         self.graph()
             .is_some_and(|g| g.nodes.values().any(|n| n.stats.is_some()))
+    }
+
+    /// What the lines and shields mean, bottom left.
+    fn legend_panel(&self, colors: &Colors) -> AnyElement {
+        let row = |swatch: AnyElement, text: &'static str| {
+            h_flex()
+                .gap(u(8.0))
+                .items_center()
+                .child(div().w(px(26.0)).flex().justify_center().child(swatch))
+                .child(text)
+        };
+        let line = |color: Hsla, height: f32, dashed: bool| -> AnyElement {
+            if dashed {
+                h_flex()
+                    .gap(px(2.0))
+                    .children((0..3).map(|_| div().w(px(6.0)).h(px(height)).bg(color)))
+                    .into_any_element()
+            } else {
+                div().w(px(26.0)).h(px(height)).bg(color).into_any_element()
+            }
+        };
+        let shield = |color: Hsla| Icon::new(IconName::Shield).color(color).into_any_element();
+        let faint = colors.text_faint.opacity(0.8);
+        v_flex()
+            .id("rf-legend")
+            .absolute()
+            .left(u(10.0))
+            .bottom(u(10.0))
+            .gap(u(4.0))
+            .px(u(10.0))
+            .py(u(8.0))
+            .rounded(u(8.0))
+            .bg(colors.elevated)
+            .border_1()
+            .border_color(colors.border_variant)
+            .text_size(u(10.5))
+            .text_color(colors.text_dim)
+            .child(row(line(faint, 1.5, false), "Sends traffic"))
+            .child(row(
+                line(faint, 4.0, false),
+                "Thicker: more traffic or weight",
+            ))
+            .child(row(line(faint, 1.5, true), "Certificate, policy"))
+            .child(row(line(colors.red, 1.5, true), "Broken or blocked"))
+            .child(row(shield(colors.red), "A network policy blocks"))
+            .child(row(shield(colors.yellow), "A policy can't be judged"))
+            .into_any_element()
     }
 
     fn graph_layer(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1714,6 +1774,53 @@ impl RouteflowView {
                                 .text_color(if broken { colors.red } else { colors.text_dim })
                                 .child(text),
                         ),
+                );
+            }
+        }
+
+        // The kind of each tier, above its first card: four cards called `web` are then told
+        // apart by their column.
+        if scale >= 0.35 {
+            let mut tiers: BTreeMap<i32, (f32, f32, Vec<Kind>)> = BTreeMap::new();
+            for node in graph.nodes.values().filter(|n| visible.contains(&n.id)) {
+                let Some(pos) = positions.positions.get(&node.id) else {
+                    continue;
+                };
+                let [x, y] = at(*pos);
+                let rank = match direction {
+                    Direction::Down => y,
+                    Direction::Right => x,
+                };
+                let tier = tiers
+                    .entry((rank / 4.0).round() as i32)
+                    .or_insert((x, y, Vec::new()));
+                tier.0 = tier.0.min(x);
+                tier.1 = tier.1.min(y);
+                if !tier.2.contains(&node.kind) {
+                    tier.2.push(node.kind);
+                }
+            }
+            for (n, (x, y, mut kinds)) in tiers.into_values().enumerate() {
+                kinds.sort();
+                let label = kinds
+                    .iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+                    .to_uppercase();
+                layer = layer.child(
+                    div()
+                        .id(SharedString::from(format!("rf-tier-{n}")))
+                        .absolute()
+                        .left(px(x))
+                        .top(px((y - 16.0).max(2.0)))
+                        .px(px(3.0))
+                        .rounded(u(3.0))
+                        .bg(colors.panel)
+                        .text_size(u(9.5))
+                        .whitespace_nowrap()
+                        .text_color(colors.text_faint)
+                        .child(label),
                 );
             }
         }
@@ -1995,6 +2102,9 @@ impl RouteflowView {
             );
         }
         layer = layer.child(self.controls(cx));
+        if self.legend {
+            layer = layer.child(self.legend_panel(&colors));
+        }
         layer = layer.children(banner);
         layer
             .id("rf-layer")
