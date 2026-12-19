@@ -1,11 +1,14 @@
 //! Traefik: `traefik_service_*`, labelled with the service Traefik built from a Kubernetes
-//! Service (`<namespace>-<name>-<port>@kubernetes` or `@kubernetescrd`). The numbers are per
+//! Service (`<namespace>-<name>-<port>@kubernetes` for an Ingress, checked against a live
+//! Traefik; `…-svc-<namespace>-<name>-<index>@kubernetesgateway` for a Gateway API route;
+//! `@kubernetescrd` is taken as the Ingress form and not checked). The numbers are per
 //! Service, whichever Ingress or IngressRoute they came by. Names are mapped back to Service
 //! nodes of the graph; the longest Service name that fits wins (`web` and `web-canary`).
 //!
 //! Metric names from Traefik's metrics docs (`traefik_service_requests_total`,
 //! `traefik_service_request_duration_seconds`, `traefik_service_requests_bytes_total`,
-//! `traefik_service_responses_bytes_total`); not yet checked against a live Traefik.
+//! `traefik_service_responses_bytes_total`); the series and names are as a live Traefik
+//! exposes them.
 
 use std::collections::BTreeMap;
 
@@ -102,6 +105,9 @@ impl StatsAdapter for Traefik {
 /// The Service node a Traefik service name (`shop-web-80@kubernetes`) belongs to.
 fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
     let (name, provider) = name.rsplit_once('@')?;
+    if provider == "kubernetesgateway" {
+        return gateway_service(name, services);
+    }
     if !matches!(provider, "kubernetes" | "kubernetescrd") {
         return None;
     }
@@ -135,6 +141,21 @@ fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
     }
 }
 
+/// A Gateway API backend: `httproute-<ns>-<route>-gw-…-svc-<ns>-<service>-<index>`. What follows
+/// `-svc-`, without the backend index, is the Service; two Services that read alike are dropped.
+fn gateway_service(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
+    let (_, tail) = name.rsplit_once("-svc-")?;
+    let (service, index) = tail.rsplit_once('-')?;
+    if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut found = services
+        .iter()
+        .filter(|(ns, svc, _)| format!("{ns}-{svc}") == service);
+    let first = found.next()?;
+    found.next().is_none().then(|| first.2.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::sample;
@@ -151,6 +172,26 @@ mod tests {
             );
         }
         g
+    }
+
+    #[test]
+    fn gateway_api_backends_resolve_through_their_svc_suffix() {
+        // As Traefik names it on a live cluster.
+        let name = "httproute-fpsmeter-fpsmeter-gw-fpsmeter-fpsmeter-ep-websecure-0-b2118f0958145814ca4b-svc-fpsmeter-fpsmeter-0@kubernetesgateway";
+        let id: NodeId = "svc/fpsmeter/fpsmeter".into();
+        let other: NodeId = "svc/fpsmeter/fpsmeter-pg-rw".into();
+        let services = vec![
+            ("fpsmeter", "fpsmeter", &id),
+            ("fpsmeter", "fpsmeter-pg-rw", &other),
+        ];
+        assert_eq!(node_of(name, &services), Some(id.clone()));
+        // Two Services that read alike: no guess.
+        let (a, b): (NodeId, NodeId) = ("svc/a/b-c".into(), "svc/a-b/c".into());
+        let alike = vec![("a", "b-c", &a), ("a-b", "c", &b)];
+        assert_eq!(
+            node_of("httproute-x-y-gw-z-svc-a-b-c-0@kubernetesgateway", &alike),
+            None
+        );
     }
 
     #[test]
