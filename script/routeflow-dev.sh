@@ -27,6 +27,8 @@ CONTEXT="kind-${CLUSTER}"
 CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.21.2}"
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-v1.3.0}"
 ENVOY_GATEWAY_VERSION="${ENVOY_GATEWAY_VERSION:-v1.4.0}"
+# The OpenShift Route CRD (openshift/api, Apache-2.0), pinned to a commit.
+OPENSHIFT_API_REF="${OPENSHIFT_API_REF:-a9b3f04dd8db4c20aacca607afeff8ddbc25d863}"
 INGRESS_NGINX_VERSION="${INGRESS_NGINX_VERSION:-}"
 TRAEFIK_VERSION="${TRAEFIK_VERSION:-}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -77,6 +79,11 @@ EOF
 
 log "Installing Gateway API $GATEWAY_API_VERSION (experimental channel) and Envoy Gateway $ENVOY_GATEWAY_VERSION"
 k apply --server-side -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml" >/dev/null
+
+# OpenShift Routes: only the CRD, there is no router in kind. Applying it again is harmless, so a
+# cluster made before this step gets it on the next run.
+log "Installing the OpenShift Route CRD"
+k apply --server-side -f "https://raw.githubusercontent.com/openshift/api/${OPENSHIFT_API_REF}/route/v1/zz_generated.crd-manifests/routes.crd.yaml" >/dev/null
 # The chart also ships the standard-channel Gateway API CRDs, which would replace the
 # experimental ones (TCPRoute, TLSRoute, UDPRoute): apply only Envoy Gateway's own CRDs.
 h show crds oci://docker.io/envoyproxy/gateway-helm --version "$ENVOY_GATEWAY_VERSION" \
@@ -350,6 +357,54 @@ EOF
 
 log "Waiting for the apps"
 for d in web web-canary api db; do k -n shop rollout status "deployment/$d" --timeout=180s >/dev/null; done
+
+# OpenShift Routes (the CRD only; kind has no router, so the status that a router would write is
+# patched in here): a canary split with a Secret certificate, one the router refused, and one with
+# a certificate inline that is about to expire (its key is thrown away).
+log "Applying OpenShift Routes"
+INLINE_DIR="$(mktemp -d)"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 5 \
+  -keyout /dev/null -out "$INLINE_DIR/tls.crt" -subj "/CN=inline.apps.example.test" \
+  -addext "subjectAltName=DNS:inline.apps.example.test" 2>/dev/null
+k -n shop apply -f - >/dev/null <<ROUTES
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: { name: os-web }
+spec:
+  host: os.apps.example.test
+  path: /
+  to: { kind: Service, name: web, weight: 80 }
+  alternateBackends: [{ kind: Service, name: web-canary, weight: 20 }]
+  port: { targetPort: 80 }
+  tls: { termination: edge, externalCertificate: { name: shop-tls } }
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: { name: os-taken }
+spec:
+  host: taken.apps.example.test
+  to: { kind: Service, name: api }
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata: { name: os-inline }
+spec:
+  host: inline.apps.example.test
+  to: { kind: Service, name: api }
+  port: { targetPort: nope }
+  tls:
+    termination: edge
+    certificate: |
+$(sed 's/^/      /' "$INLINE_DIR/tls.crt")
+ROUTES
+rm -rf "$INLINE_DIR"
+admit() { # route host [True|False] [message]
+  local status="${3:-True}" message="${4:-}"
+  k -n shop patch route "$1" --subresource=status --type=merge -p "{\"status\":{\"ingress\":[{\"host\":\"$2\",\"routerName\":\"default\",\"conditions\":[{\"type\":\"Admitted\",\"status\":\"$status\",\"reason\":\"HostAlreadyClaimed\",\"message\":\"$message\"}]}]}}" >/dev/null
+}
+admit os-web os.apps.example.test
+admit os-inline inline.apps.example.test
+admit os-taken taken.apps.example.test False "route shop/other already exposes taken.apps.example.test"
 
 # NetworkPolicies, for the Policies view. kindnet (kind's default CNI) doesn't enforce them, so
 # traffic keeps flowing; the graph judges the objects: api only takes ingress-nginx (the GRPCRoute

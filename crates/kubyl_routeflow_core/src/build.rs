@@ -10,7 +10,12 @@ use serde_json::Value;
 
 use crate::certs;
 use crate::inputs::{CertLookup, Inputs, Options, Start};
-use crate::model::{Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, PodInfo, Weight};
+use crate::model::{
+    CertSummary, Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, PodInfo, Weight,
+};
+
+/// `spec.controller` of an OpenShift Route: what the OpenShift router serves.
+pub const OPENSHIFT_ROUTER: &str = "openshift.io/ingress-to-route";
 
 type Key = (String, String);
 
@@ -46,6 +51,9 @@ pub fn build(inputs: &Inputs, start: &Start, options: &Options) -> Graph {
     }
     for (kind, route) in &inputs.routes {
         b.route(kind, route);
+    }
+    for route in &inputs.openshift_routes {
+        b.openshift_route(route);
     }
     if seed_services {
         for service in &inputs.services {
@@ -650,6 +658,187 @@ impl<'a> Builder<'a> {
         }
     }
 
+    // ---- OpenShift Route ----------------------------------------------------------------
+
+    /// `route.openshift.io/v1` Route: a host and path on the router, to a Service (and
+    /// alternate Services by weight), optionally terminating TLS.
+    fn openshift_route(&mut self, route: &Value) {
+        let ns = ns_of(route).to_string();
+        let name = name_of(route).to_string();
+        let id = format!("osroute/{ns}/{name}");
+        let mut node = Node::new(&id, Kind::Route, "Route", Some(&ns), &name);
+        node.controller = Some(OPENSHIFT_ROUTER.to_string());
+        let ingresses = array_at(route, "/status/ingress");
+        let host = match str_at(route, "/spec/host") {
+            "" => ingresses.first().map(|i| str_at(i, "/host")).unwrap_or(""),
+            h => h,
+        }
+        .to_string();
+        let path = str_at(route, "/spec/path").to_string();
+        node.info = format!("{host}{path}");
+        node.fact("Host", host.clone());
+        node.fact("Path", path.clone());
+        node.fact("Wildcard policy", str_at(route, "/spec/wildcardPolicy"));
+        match route.pointer("/spec/port/targetPort") {
+            Some(Value::Number(n)) => node.fact("Target port", n.to_string()),
+            Some(Value::String(s)) => node.fact("Target port", s.clone()),
+            _ => {}
+        }
+
+        // The router(s) that took it: `status.ingress[].conditions[Admitted]`.
+        let mut routers: Vec<String> = Vec::new();
+        for ingress in ingresses {
+            let router = str_at(ingress, "/routerName");
+            if !router.is_empty() {
+                routers.push(router.to_string());
+            }
+            for condition in array_at(ingress, "/conditions") {
+                if str_at(condition, "/type") == "Admitted"
+                    && str_at(condition, "/status") == "False"
+                {
+                    let why = match str_at(condition, "/message") {
+                        "" => str_at(condition, "/reason"),
+                        m => m,
+                    };
+                    node.issue(
+                        Health::Broken,
+                        format!(
+                            "Router {} didn't admit this route: {why}",
+                            if router.is_empty() { "?" } else { router }
+                        ),
+                    );
+                }
+            }
+        }
+        if ingresses.is_empty() {
+            node.issue(
+                Health::Warn,
+                "No router has admitted this route yet (no status)",
+            );
+        } else {
+            node.fact("Router", routers.join(", "));
+        }
+
+        // TLS: edge and reencrypt terminate at the router with the route's certificate (inline,
+        // or a Secret); passthrough leaves it to the Pods.
+        let termination = str_at(route, "/spec/tls/termination").to_string();
+        let mut tls_edge: Option<(NodeId, String)> = None;
+        if !termination.is_empty() {
+            node.fact("TLS", termination.clone());
+            node.fact(
+                "Insecure traffic",
+                str_at(route, "/spec/tls/insecureEdgeTerminationPolicy"),
+            );
+        }
+        let wanted: Vec<String> = [host.clone()]
+            .into_iter()
+            .filter(|h| !h.is_empty())
+            .collect();
+        if matches!(termination.as_str(), "edge" | "reencrypt") {
+            let external = str_at(route, "/spec/tls/externalCertificate/name");
+            let inline = str_at(route, "/spec/tls/certificate");
+            if !external.is_empty() {
+                let secret_id = self.secret_node(&ns, external);
+                self.tls_hosts
+                    .entry(secret_id.clone())
+                    .or_default()
+                    .extend(wanted.iter().cloned());
+                tls_edge = Some((secret_id, wanted.join(", ")));
+            } else if !inline.is_empty() {
+                // The key next to it is never looked at.
+                let cert_id = format!("rcert/{ns}/{name}");
+                let mut cert_node =
+                    Node::new(&cert_id, Kind::Certificate, "Route", Some(&ns), &name);
+                match certs::summarize_pem(inline) {
+                    CertLookup::Found(cert) => {
+                        cert_node.info = self.expiry_text(&cert);
+                        for (health, message) in self.cert_issues(&cert, &wanted) {
+                            cert_node.issue(health, message);
+                        }
+                        cert_node.fact("Subject", cert.subject.clone());
+                        cert_node.fact("Issuer", cert.issuer.clone());
+                        cert_node.fact("Names", cert.names.join(", "));
+                        cert_node.fact("Valid until", cert.not_after_date());
+                        cert_node.fact("Fingerprint", cert.fingerprint.clone());
+                        cert_node.fact("Where", "in the Route (spec.tls.certificate)");
+                        cert_node.cert = Some(cert);
+                    }
+                    CertLookup::Invalid(why) => {
+                        cert_node.info = "invalid".into();
+                        cert_node.issue(
+                            Health::Broken,
+                            format!("spec.tls.certificate isn't a certificate: {why}"),
+                        );
+                    }
+                    _ => {}
+                }
+                self.add(cert_node);
+                tls_edge = Some((cert_id, wanted.join(", ")));
+            } else {
+                node.fact("Certificate", "the router's default certificate");
+            }
+        }
+        self.add(node);
+        if let Some((target, label)) = tls_edge {
+            self.graph
+                .connect(Edge::new(&id, &target, EdgeKind::TerminatesTls).label(label));
+        }
+
+        let entry = self.entry(if host.is_empty() { "any host" } else { &host });
+        self.graph.connect(
+            Edge::new(&entry, &id, EdgeKind::Routes).label(if path.is_empty() {
+                String::new()
+            } else {
+                path.clone()
+            }),
+        );
+
+        // The backends: `to`, then `alternateBackends`, by weight (default 100).
+        let mut backends: Vec<(String, i64)> = Vec::new();
+        if let Some(to) = route.pointer("/spec/to") {
+            let weight = to.get("weight").and_then(Value::as_i64).unwrap_or(100);
+            backends.push((str_at(to, "/name").to_string(), weight));
+        }
+        for alt in array_at(route, "/spec/alternateBackends") {
+            let weight = alt.get("weight").and_then(Value::as_i64).unwrap_or(100);
+            backends.push((str_at(alt, "/name").to_string(), weight));
+        }
+        let sum: i64 = backends.iter().map(|(_, w)| (*w).max(0)).sum();
+        let target_port = match route.pointer("/spec/port/targetPort") {
+            Some(Value::Number(n)) => n.as_i64().map(PortRef::Number),
+            Some(Value::String(s)) if !s.is_empty() => Some(PortRef::Name(s.clone())),
+            _ => None,
+        };
+        let many = backends.len() > 1;
+        for (service, weight) in backends {
+            if service.is_empty() {
+                continue;
+            }
+            let target = self.service(&ns, &service);
+            let mut edge = Edge::new(&id, &target, EdgeKind::Routes);
+            if many {
+                edge.weight = Some(Weight {
+                    weight,
+                    share: if sum > 0 {
+                        ((weight.max(0) * 100 + sum / 2) / sum) as u8
+                    } else {
+                        0
+                    },
+                });
+            }
+            // `targetPort` names a port of the Pods behind the Service.
+            if let (Some(port), Some(svc)) = (&target_port, self.services.get(&key(&ns, &service)))
+                && !targets_port(svc, port)
+            {
+                edge = edge.broken(format!(
+                    "Service {service} has no port that targets {}",
+                    port.text()
+                ));
+            }
+            self.graph.connect(edge);
+        }
+    }
+
     // ---- Service and below --------------------------------------------------------------
 
     /// The Service node, with its workloads and Pods below it.
@@ -1041,36 +1230,8 @@ impl<'a> Builder<'a> {
             }
             match lookup {
                 Some(CertLookup::Found(cert)) => {
-                    let days = cert.days_left(self.options.now);
-                    info = if days < 0 {
-                        format!("expired {} days ago", -days)
-                    } else {
-                        format!("expires in {days} days")
-                    };
-                    if days < 0 {
-                        issues.push((
-                            Health::Broken,
-                            format!("Certificate expired on {}", cert.not_after_date()),
-                        ));
-                    } else if days < self.options.cert_warn_days {
-                        issues.push((
-                            Health::Warn,
-                            format!(
-                                "Certificate expires on {} ({days} days)",
-                                cert.not_after_date()
-                            ),
-                        ));
-                    }
-                    if cert.not_before > self.options.now {
-                        issues.push((Health::Broken, "Certificate isn't valid yet".to_string()));
-                    }
-                    let uncovered = certs::uncovered(&cert.names, hosts.iter());
-                    if !uncovered.is_empty() && !cert.names.is_empty() {
-                        issues.push((
-                            Health::Warn,
-                            format!("Certificate doesn't cover {}", uncovered.join(", ")),
-                        ));
-                    }
+                    info = self.expiry_text(cert);
+                    issues.extend(self.cert_issues(cert, &hosts));
                     facts.push(("Subject", cert.subject.clone()));
                     facts.push(("Issuer", cert.issuer.clone()));
                     facts.push(("Names", cert.names.join(", ")));
@@ -1126,6 +1287,48 @@ impl<'a> Builder<'a> {
         if let Some(certificate) = certificate {
             self.certificate(id, &certificate);
         }
+    }
+
+    /// `expires in 40 days`, `expired 3 days ago`.
+    fn expiry_text(&self, cert: &CertSummary) -> String {
+        let days = cert.days_left(self.options.now);
+        if days < 0 {
+            format!("expired {} days ago", -days)
+        } else {
+            format!("expires in {days} days")
+        }
+    }
+
+    /// What is wrong with a certificate: expired, about to expire, not valid yet, not covering
+    /// a host it has to serve.
+    fn cert_issues(&self, cert: &CertSummary, hosts: &[String]) -> Vec<(Health, String)> {
+        let mut issues = Vec::new();
+        let days = cert.days_left(self.options.now);
+        if days < 0 {
+            issues.push((
+                Health::Broken,
+                format!("Certificate expired on {}", cert.not_after_date()),
+            ));
+        } else if days < self.options.cert_warn_days {
+            issues.push((
+                Health::Warn,
+                format!(
+                    "Certificate expires on {} ({days} days)",
+                    cert.not_after_date()
+                ),
+            ));
+        }
+        if cert.not_before > self.options.now {
+            issues.push((Health::Broken, "Certificate isn't valid yet".to_string()));
+        }
+        let uncovered = certs::uncovered(&cert.names, hosts.iter());
+        if !uncovered.is_empty() && !cert.names.is_empty() {
+            issues.push((
+                Health::Warn,
+                format!("Certificate doesn't cover {}", uncovered.join(", ")),
+            ));
+        }
+        issues
     }
 
     fn certificate(&mut self, secret_id: &str, certificate: &Value) {
@@ -1301,6 +1504,20 @@ impl PortRef {
             PortRef::Name(n) => n.clone(),
         }
     }
+}
+
+/// Whether a Route's `targetPort` is what one of the Service's ports forwards to: a number
+/// matches a `targetPort` (or the `port` itself when there is none), a name a port's name.
+fn targets_port(service: &Value, port: &PortRef) -> bool {
+    array_at(service, "/spec/ports").iter().any(|p| match port {
+        PortRef::Number(n) => match p.get("targetPort") {
+            Some(Value::Number(t)) => t.as_i64() == Some(*n),
+            // A named target port can't be compared with a number here.
+            Some(Value::String(_)) => true,
+            _ => int_at(p, "/port") == *n,
+        },
+        PortRef::Name(name) => str_at(p, "/name") == name,
+    })
 }
 
 fn has_port(service: &Value, port: &PortRef) -> bool {

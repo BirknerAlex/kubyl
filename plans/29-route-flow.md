@@ -163,3 +163,21 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
   the same when only the namespace changes. The Route flow request now has the shape of the
   sidebar's, which it didn't before (that was why it opened a tab on every click).
 
+### Follow-up: OpenShift Routes
+
+- `route.openshift.io/v1` Route is a flow start like an Ingress: host and path from the entry,
+  `to` and `alternateBackends` by weight, `port.targetPort` checked against the Service's ports
+  (a named one by name; a number against the Service's `targetPort`), the router's
+  `Admitted=False` condition as a problem (no status at all is a warning). TLS: edge and
+  reencrypt show the certificate, from `externalCertificate` (a Secret node) or inline in
+  `spec.tls.certificate` (a Certificate node "in the Route"; `spec.tls.key` is never read, and a
+  test checks that it isn't kept); passthrough has none at the router.
+- Controller is the OpenShift router: traffic numbers from `haproxy_backend_*` by `route` and
+  `namespace` (no quantiles, the router has no histogram), and the router Pods
+  (`ingresscontroller.operator.openshift.io/deployment-ingresscontroller`) are the source for
+  the network policy verdict.
+- **Not run against OpenShift.** The dev cluster only has the Route CRD (pinned to a commit of
+  openshift/api, applied on every run of `script/routeflow-dev.sh`) and the router's status is
+  patched in by the script. The HAProxy metric and label names are from the router's metrics as
+  remembered; the adapter says so. Check them on a real cluster before relying on the numbers.
+

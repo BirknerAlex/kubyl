@@ -34,6 +34,8 @@ pub struct Inputs {
     /// `(kind, object)`: `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`.
     pub routes: Vec<(String, Arc<Value>)>,
     pub reference_grants: Vec<Arc<Value>>,
+    /// OpenShift `route.openshift.io/v1` Routes.
+    pub openshift_routes: Vec<Arc<Value>>,
     pub services: Vec<Arc<Value>>,
     pub endpoint_slices: Vec<Arc<Value>>,
     pub pods: Vec<Arc<Value>>,

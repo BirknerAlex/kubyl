@@ -449,6 +449,8 @@ pub fn api_resource(kind: &str) -> Option<(&'static str, &'static str)> {
         "StatefulSet" => ("apps", "statefulsets"),
         "DaemonSet" => ("apps", "daemonsets"),
         "Certificate" => ("cert-manager.io", "certificates"),
+        // OpenShift's Route; the Gateway API routes are named by their own kinds.
+        "Route" => ("route.openshift.io", "routes"),
         "Issuer" => ("cert-manager.io", "issuers"),
         "ClusterIssuer" => ("cert-manager.io", "clusterissuers"),
         "Challenge" => ("acme.cert-manager.io", "challenges"),
@@ -477,6 +479,7 @@ pub fn kind_of_resource(plural: &str) -> Option<&'static str> {
         "StatefulSet",
         "DaemonSet",
         "Certificate",
+        "Route",
     ]
     .into_iter()
     .find(|k| api_resource(k).is_some_and(|(_, p)| p == plural))

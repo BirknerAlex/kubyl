@@ -84,6 +84,7 @@ enum Slot {
     TcpRoutes,
     UdpRoutes,
     ReferenceGrants,
+    OpenshiftRoutes,
     Services,
     EndpointSlices,
     Pods,
@@ -103,7 +104,7 @@ enum Slot {
 }
 
 impl Slot {
-    const ALL: [Slot; 26] = [
+    const ALL: [Slot; 27] = [
         Slot::Ingresses,
         Slot::IngressClasses,
         Slot::Gateways,
@@ -114,6 +115,7 @@ impl Slot {
         Slot::TcpRoutes,
         Slot::UdpRoutes,
         Slot::ReferenceGrants,
+        Slot::OpenshiftRoutes,
         Slot::Services,
         Slot::EndpointSlices,
         Slot::Pods,
@@ -146,6 +148,7 @@ impl Slot {
             Slot::TcpRoutes => (GW, "tcproutes", false),
             Slot::UdpRoutes => (GW, "udproutes", false),
             Slot::ReferenceGrants => (GW, "referencegrants", false),
+            Slot::OpenshiftRoutes => ("route.openshift.io", "routes", false),
             Slot::Services => ("", "services", false),
             Slot::EndpointSlices => ("discovery.k8s.io", "endpointslices", false),
             Slot::Pods => ("", "pods", false),
@@ -354,6 +357,7 @@ impl RouteflowView {
             gateway_classes: self.objects(Slot::GatewayClasses, cx),
             routes,
             reference_grants: self.objects(Slot::ReferenceGrants, cx),
+            openshift_routes: self.objects(Slot::OpenshiftRoutes, cx),
             services: self.objects(Slot::Services, cx),
             endpoint_slices: self.objects(Slot::EndpointSlices, cx),
             pods: self.objects(Slot::Pods, cx),

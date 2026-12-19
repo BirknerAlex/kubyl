@@ -92,6 +92,22 @@ async fn the_shop_flows_from_the_ingresses_to_the_pods() {
     // The cross-namespace backend has no ReferenceGrant.
     assert!(text.contains("ReferenceGrant"), "{text}");
 
+    // OpenShift Routes (the CRD only; the status is patched in by the script): a canary split
+    // with a certificate from a Secret, one the router refused, one with an inline certificate
+    // and a named target port nothing forwards to.
+    assert!(text.contains("Route shop/os-web"), "{text}");
+    assert!(text.contains("weight 80 = 80%"), "{text}");
+    assert!(text.contains("didn't admit this route"), "{text}");
+    assert!(
+        text.contains("already exposes taken.apps.example.test"),
+        "{text}"
+    );
+    assert!(text.contains("has no port that targets nope"), "{text}");
+    assert!(
+        text.contains("in the Route (spec.tls.certificate)"),
+        "{text}"
+    );
+
     // The NetworkPolicies: default deny blocks the canary, api only takes ingress-nginx (so the
     // Envoy proxy of the Gateway is blocked), a CIDR rule can't be judged.
     assert!(

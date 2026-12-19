@@ -352,6 +352,14 @@ fn upstream(graph: &Graph, id: &str, ctx: &Context) -> (Vec<(String, Source)>, V
                 }
                 continue;
             }
+            // An OpenShift Route is its own way in; the Gateway API's routes sit below a Gateway.
+            Kind::Route if node.controller.as_deref() == Some(crate::build::OPENSHIFT_ROUTER) => {
+                let source = source_of(node, ctx);
+                if !sources.iter().any(|(n, _)| *n == source.0) {
+                    sources.push(source);
+                }
+                continue;
+            }
             Kind::Service => services.push(node),
             _ => {}
         }
@@ -463,6 +471,16 @@ fn source_of(node: &Node, ctx: &Context) -> (String, Source) {
             pick(&|_, l| {
                 label(l, "app.kubernetes.io/name", "ingress-nginx")
                     && label(l, "app.kubernetes.io/component", "controller")
+            }),
+        )
+    } else if controller == crate::build::OPENSHIFT_ROUTER {
+        // The router Pods of the IngressController (`default`, or a shard).
+        (
+            "OpenShift router".into(),
+            pick(&|_, l| {
+                l.contains_key(
+                    "ingresscontroller.operator.openshift.io/deployment-ingresscontroller",
+                )
             }),
         )
     } else if controller.contains("traefik") {

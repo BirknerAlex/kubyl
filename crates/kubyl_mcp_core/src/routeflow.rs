@@ -20,11 +20,11 @@ use crate::tools::{ToolContext, str_arg};
 pub fn definitions() -> Vec<Value> {
     vec![json!({
         "name": "route_flow",
-        "description": "How traffic gets from a client to the Pods: Ingress or Gateway API route (HTTP, GRPC, TLS, TCP, UDP) → Service → workload → Pods, with the TLS certificates on the way, the NetworkPolicies and Cilium policies that select the Pods and whether they let the controller through, what is broken where, and traffic numbers when the controller's metrics are in Prometheus. Start from an object (`kind` and `name`: Ingress, Gateway, HTTPRoute…, Service, Deployment, Pod, Secret, Certificate) or from a namespace.",
+        "description": "How traffic gets from a client to the Pods: Ingress, OpenShift Route or Gateway API route (HTTP, GRPC, TLS, TCP, UDP) → Service → workload → Pods, with the TLS certificates on the way, the NetworkPolicies and Cilium policies that select the Pods and whether they let the controller through, what is broken where, and traffic numbers when the controller's metrics are in Prometheus. Start from an object (`kind` and `name`: Ingress, Gateway, HTTPRoute…, Service, Deployment, Pod, Secret, Certificate) or from a namespace.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "description": "Ingress, Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, Service, Deployment, StatefulSet, DaemonSet, ReplicaSet, Pod, Secret or Certificate. Leave out to show a whole namespace."},
+                "kind": {"type": "string", "description": "Ingress, Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, Route (OpenShift), Service, Deployment, StatefulSet, DaemonSet, ReplicaSet, Pod, Secret or Certificate. Leave out to show a whole namespace."},
                 "name": {"type": "string", "description": "Name of the object (with `kind`)."},
                 "namespace": {"type": "string", "description": "Default: the namespace Kubyl shows; none shows every namespace."},
             },
@@ -60,6 +60,7 @@ fn kind_named(word: &str) -> Option<&'static str> {
                 "tlsroute" => "TLSRoute",
                 "tcproute" => "TCPRoute",
                 "udproute" => "UDPRoute",
+                "route" => "Route",
                 "service" | "svc" => "Service",
                 "deployment" | "deploy" | "dp" => "Deployment",
                 "statefulset" | "sts" => "StatefulSet",
@@ -86,7 +87,7 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
     let start = match (str_arg(args, "kind"), str_arg(args, "name")) {
         (Some(kind), Some(name)) => {
             let kind = kind_named(kind).ok_or_else(|| {
-                format!("`{kind}` isn't something a flow can start from. Use Ingress, Gateway, a route kind, Service, a workload, Pod, Secret or Certificate.")
+                format!("`{kind}` isn't something a flow can start from. Use Ingress, Gateway, a route kind (an OpenShift Route is `Route`), Service, a workload, Pod, Secret or Certificate.")
             })?;
             Start::Object {
                 kind: kind.to_string(),
@@ -136,6 +137,7 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         gateway_classes: arcs(all("gatewayclasses.gateway.networking.k8s.io", None).await),
         routes,
         reference_grants: arcs(all("referencegrants.gateway.networking.k8s.io", None).await),
+        openshift_routes: arcs(some("routes.route.openshift.io").await),
         services: arcs(all("services", None).await),
         endpoint_slices: arcs(all("endpointslices.discovery.k8s.io", None).await),
         pods: arcs(all("pods", None).await),

@@ -10,6 +10,7 @@
 
 mod envoy;
 mod nginx;
+mod openshift;
 mod traefik;
 
 use std::collections::{BTreeMap, HashMap};
@@ -111,8 +112,13 @@ pub trait StatsAdapter: Sync {
 }
 
 /// The adapters, in the order they were written.
-pub fn adapters() -> [&'static dyn StatsAdapter; 3] {
-    [&nginx::IngressNginx, &envoy::Envoy, &traefik::Traefik]
+pub fn adapters() -> [&'static dyn StatsAdapter; 4] {
+    [
+        &nginx::IngressNginx,
+        &envoy::Envoy,
+        &traefik::Traefik,
+        &openshift::OpenshiftRouter,
+    ]
 }
 
 /// The adapters the graph's controllers need.
@@ -120,7 +126,7 @@ pub fn adapters_for(graph: &Graph) -> Vec<&'static dyn StatsAdapter> {
     let controllers: Vec<&str> = graph
         .nodes
         .values()
-        .filter(|n| matches!(n.kind, Kind::Ingress | Kind::Gateway))
+        .filter(|n| matches!(n.kind, Kind::Ingress | Kind::Gateway | Kind::Route))
         .filter_map(|n| n.controller.as_deref())
         .collect();
     adapters()

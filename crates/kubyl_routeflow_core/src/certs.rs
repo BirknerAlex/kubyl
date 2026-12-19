@@ -26,16 +26,20 @@ pub fn lookup(secret: &Value) -> CertLookup {
     else {
         return CertLookup::NoCertificate;
     };
-    let pem = match pem_from_data(data) {
-        Ok(pem) => pem,
-        Err(e) => return CertLookup::Invalid(e),
-    };
-    // The first certificate of the chain is the leaf.
-    let Some(block) = pem_blocks(&pem)
+    match pem_from_data(data) {
+        Ok(pem) => summarize_pem(&pem),
+        Err(e) => CertLookup::Invalid(e),
+    }
+}
+
+/// What the first certificate of a PEM text shows (the leaf of a chain). Only certificate
+/// blocks are looked at; a key in the same text is never parsed.
+pub fn summarize_pem(pem: &str) -> CertLookup {
+    let Some(block) = pem_blocks(pem)
         .into_iter()
         .find(|b| b.label == "CERTIFICATE")
     else {
-        return CertLookup::Invalid("tls.crt holds no certificate".into());
+        return CertLookup::Invalid("no certificate in the PEM text".into());
     };
     match CertInfo::parse(&block.der) {
         Ok(info) => CertLookup::Found(CertSummary {

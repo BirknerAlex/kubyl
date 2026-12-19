@@ -1042,3 +1042,246 @@ fn policies_are_drawn_only_when_asked_for() {
     );
     assert!(open.positions.contains_key("np/shop/default-deny"));
 }
+
+// ---- OpenShift routes ----------------------------------------------------------------------
+
+fn os_route(ns: &str, name: &str, host: &str, spec_extra: Value) -> Arc<Value> {
+    let mut spec = json!({"host": host, "to": {"kind": "Service", "name": "web", "weight": 100}});
+    for (k, v) in spec_extra.as_object().unwrap() {
+        spec[k] = v.clone();
+    }
+    arc(json!({
+        "metadata": {"namespace": ns, "name": name},
+        "spec": spec,
+        "status": {"ingress": [{"host": host, "routerName": "default",
+                                "conditions": [{"type": "Admitted", "status": "True"}]}]}
+    }))
+}
+
+fn pem_of_test_cert() -> String {
+    kubyl_kubeconfig_core::certs::pem_from_data(CERT_B64).unwrap()
+}
+
+#[test]
+fn an_openshift_route_flows_to_the_pods_with_weights() {
+    let mut inputs = workloads("shop", "web", 2, 2);
+    let canary = workloads("shop", "web-canary", 1, 1);
+    inputs.services.extend(canary.services);
+    inputs.pods.extend(canary.pods);
+    inputs.deployments.extend(canary.deployments);
+    inputs.replica_sets.extend(canary.replica_sets);
+    inputs.openshift_routes = vec![os_route(
+        "shop",
+        "web",
+        "shop.apps.example.com",
+        json!({"path": "/app",
+               "alternateBackends": [{"kind": "Service", "name": "web-canary", "weight": 25}],
+               "to": {"kind": "Service", "name": "web", "weight": 75}}),
+    )];
+    let g = build(&inputs, &Start::Namespace(Some("shop".into())), &options());
+    assert!(has_edge(
+        &g,
+        "entry/shop.apps.example.com",
+        "osroute/shop/web"
+    ));
+    assert!(has_edge(&g, "osroute/shop/web", "svc/shop/web"));
+    assert!(has_edge(&g, "svc/shop/web", "wl/shop/Deployment/web"));
+    let shares: Vec<u8> = g
+        .edges
+        .iter()
+        .filter(|e| e.from == "osroute/shop/web" && e.to.starts_with("svc/"))
+        .map(|e| e.weight.unwrap().share)
+        .collect();
+    assert!(shares.contains(&75) && shares.contains(&25), "{shares:?}");
+    let route = found(&g, "osroute/shop/web");
+    assert_eq!(route.api_kind, "Route");
+    assert_eq!(
+        route.controller.as_deref(),
+        Some("openshift.io/ingress-to-route")
+    );
+    assert_eq!(g.health(), Health::Ok, "{}", to_text(&g));
+}
+
+#[test]
+fn a_route_the_router_refused_or_nobody_admitted_is_flagged() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    let refused = arc(json!({
+        "metadata": {"namespace": "shop", "name": "taken"},
+        "spec": {"host": "a.example.com", "to": {"kind": "Service", "name": "web"}},
+        "status": {"ingress": [{"routerName": "default", "conditions": [
+            {"type": "Admitted", "status": "False", "reason": "HostAlreadyClaimed",
+             "message": "route shop/other already exposes a.example.com"}]}]}
+    }));
+    let silent = arc(json!({
+        "metadata": {"namespace": "shop", "name": "silent"},
+        "spec": {"host": "b.example.com", "to": {"kind": "Service", "name": "web"}}
+    }));
+    inputs.openshift_routes = vec![refused, silent];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let taken = found(&g, "osroute/shop/taken");
+    assert_eq!(taken.health(), Health::Broken);
+    assert!(
+        taken.issues[0]
+            .message
+            .contains("already exposes a.example.com"),
+        "{:?}",
+        taken.issues
+    );
+    assert_eq!(found(&g, "osroute/shop/silent").health(), Health::Warn);
+}
+
+#[test]
+fn a_target_port_nothing_forwards_to_breaks_the_edge() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.openshift_routes = vec![
+        os_route(
+            "shop",
+            "good",
+            "a.example.com",
+            json!({"port": {"targetPort": 8080}}),
+        ),
+        os_route(
+            "shop",
+            "bad",
+            "b.example.com",
+            json!({"port": {"targetPort": 9999}}),
+        ),
+        os_route(
+            "shop",
+            "named",
+            "c.example.com",
+            json!({"port": {"targetPort": "http"}}),
+        ),
+    ];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let broken = |route: &str| {
+        g.edges
+            .iter()
+            .find(|e| e.from == format!("osroute/shop/{route}") && e.to == "svc/shop/web")
+            .unwrap()
+            .health
+            == Health::Broken
+    };
+    assert!(!broken("good"));
+    assert!(broken("bad"));
+    assert!(!broken("named"));
+}
+
+#[test]
+fn an_inline_route_certificate_is_read_without_its_key() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.openshift_routes = vec![
+        os_route(
+            "shop",
+            "secure",
+            "shop.example.com",
+            json!({"tls": {"termination": "edge",
+                           "certificate": pem_of_test_cert(),
+                           "key": "-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----"}}),
+        ),
+        os_route(
+            "shop",
+            "elsewhere",
+            "other.example.test",
+            json!({"tls": {"termination": "reencrypt", "certificate": pem_of_test_cert()}}),
+        ),
+        os_route(
+            "shop",
+            "passthrough",
+            "pt.example.com",
+            json!({"tls": {"termination": "passthrough"}}),
+        ),
+    ];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let cert = found(&g, "rcert/shop/secure");
+    assert_eq!(cert.kind, Kind::Certificate);
+    assert!(cert.info.starts_with("expires in"), "{}", cert.info);
+    assert_eq!(cert.health(), Health::Ok);
+    assert!(has_edge(&g, "osroute/shop/secure", "rcert/shop/secure"));
+    // A host the certificate doesn't cover.
+    assert!(
+        found(&g, "rcert/shop/elsewhere")
+            .issues
+            .iter()
+            .any(|i| i.message.contains("doesn't cover other.example.test"))
+    );
+    // Passthrough has no certificate at the router.
+    assert!(g.node("rcert/shop/passthrough").is_none());
+    assert!(g.cert_badge("osroute/shop/secure").is_some());
+    let text = to_text(&g);
+    assert!(
+        !text.contains("TOPSECRETKEYMATERIAL") && !text.contains("PRIVATE KEY"),
+        "{text}"
+    );
+    assert!(!format!("{g:?}").contains("TOPSECRETKEYMATERIAL"));
+}
+
+#[test]
+fn a_route_can_take_its_certificate_from_a_secret() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.secrets = vec![tls_secret_meta("shop", "route-tls")];
+    inputs.secrets_loaded = true;
+    inputs
+        .certs
+        .insert(("shop".into(), "route-tls".into()), found_cert());
+    inputs.openshift_routes = vec![os_route(
+        "shop",
+        "web",
+        "shop.example.com",
+        json!({"tls": {"termination": "edge", "externalCertificate": {"name": "route-tls"}}}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert!(has_edge(&g, "osroute/shop/web", "secret/shop/route-tls"));
+    assert!(found(&g, "secret/shop/route-tls").cert.is_some());
+}
+
+#[test]
+fn the_openshift_router_pods_are_the_source_for_network_policies() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.openshift_routes = vec![os_route("shop", "web", "shop.example.com", json!({}))];
+    inputs.pods.push(arc(json!({"metadata": {
+        "namespace": "openshift-ingress", "name": "router-default-abc",
+        "labels": {"ingresscontroller.operator.openshift.io/deployment-ingresscontroller": "default"}}})));
+    inputs.namespaces = vec![
+        namespace_object("shop"),
+        arc(json!({"metadata": {"name": "openshift-ingress",
+            "labels": {"kubernetes.io/metadata.name": "openshift-ingress",
+                       "policy-group.network.openshift.io/ingress": ""}}})),
+    ];
+    // The policy OpenShift documents for letting the router in.
+    inputs.network_policies = vec![network_policy(
+        "allow-from-openshift-ingress",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"policy-group.network.openshift.io/ingress": ""}}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let b = badge(&g);
+    assert_eq!(b.verdict, PolicyVerdict::Allows, "{}", to_text(&g));
+    assert!(b.text.contains("OpenShift router"), "{}", b.text);
+
+    inputs.network_policies = vec![network_policy("default-deny", json!([]))];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Blocks);
+}
+
+#[test]
+fn a_flow_can_start_from_an_openshift_route() {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.openshift_routes = vec![
+        os_route("shop", "web", "shop.example.com", json!({})),
+        os_route("shop", "other", "other.example.com", json!({})),
+    ];
+    let start = Start::Object {
+        kind: "Route".into(),
+        namespace: Some("shop".into()),
+        name: "web".into(),
+    };
+    let g = build(&inputs, &start, &options());
+    assert!(g.node("osroute/shop/web").is_some());
+    assert!(g.node("osroute/shop/other").is_none());
+    assert_eq!(
+        found(&g, "osroute/shop/web")
+            .target()
+            .map(|t| (t.group, t.resource)),
+        Some(("route.openshift.io", "routes"))
+    );
+}
