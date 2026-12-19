@@ -215,3 +215,18 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
   (`listener tcp is on port 9000`, `Ingress web is served on ports 80 and 443`). A route for any
   host doesn't make that claim.
 
+### Follow-up: polish after a UX/UI review
+
+Screenshots are made with `KUBYL_SCREENSHOT` against the dev cluster (see AGENTS.md), and a
+read-only subagent reviewed them. Done: the selected card is panned into view next to the panel;
+the graph fits down to 40 % and sits near the top; the result card says how many backends are
+blocked, whether a policy can't be judged (amber), shows the weight of each backend and that every
+namespace was searched; "nothing serves this" is red; edge labels are a weight badge near the
+target (the path is in the panel); dimmed nodes stay readable; Escape closes the dialog, then
+the test, then the selection; the shield on Pods only shows "allowed" while testing; names of
+hosts and hashes are cut in the middle; the side panel lists policies in their own section,
+names the kind of each neighbour and calls a Pod group "Pods (n)"; empty states offer a way out.
+Not done (ideas from the review): a legend for line weights, dashes and badges; a row of tier
+names (Entry, Route, Service…) along the graph; a recent list in the Test URL dialog; the tested
+host as the entry node of a trace; the policy sentence in the panel as one row per verdict.
+

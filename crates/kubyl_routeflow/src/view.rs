@@ -904,8 +904,40 @@ impl RouteflowView {
             self.relayout(cx);
             return;
         }
+        let was_open = self.selected.is_some();
         self.selected = id;
+        self.reveal_selected(was_open);
         cx.notify();
+    }
+
+    /// Pans so the selected card isn't under the panel that opens next to the canvas (or off its
+    /// edge).
+    fn reveal_selected(&mut self, panel_was_open: bool) {
+        let (Some(id), Some(bounds), Some(computed)) =
+            (self.selected.clone(), self.bounds.get(), &self.computed)
+        else {
+            return;
+        };
+        let layout = computed.shown().1;
+        let Some(pos) = layout.positions.get(&id).copied() else {
+            return;
+        };
+        let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        let (scale, offset) = self.transform(size, &layout);
+        let panel = if panel_was_open { 0.0 } else { 320.0 };
+        let visible = size[0] - panel;
+        let left = offset[0] + pos[0] * scale;
+        let right = left + layout::NODE_W * scale;
+        let shift = if right > visible - 24.0 {
+            visible - 24.0 - right
+        } else if left < 24.0 {
+            24.0 - left
+        } else {
+            return;
+        };
+        // Moving pins the zoom, so the graph doesn't refit under the user.
+        self.scale = Some(scale);
+        self.pan[0] += shift;
     }
 
     fn fit(&mut self, cx: &mut Context<Self>) {
@@ -922,6 +954,10 @@ impl RouteflowView {
         if self.test_open {
             self.test_open = false;
             cx.notify();
+            return;
+        }
+        if self.selected.is_none() && self.trace_query.is_some() {
+            self.clear_trace(cx);
             return;
         }
         self.select(None, cx);
@@ -972,7 +1008,7 @@ impl RouteflowView {
         let inset = self.top_inset.get();
         let fit = ((size[0] - 2.0 * margin) / layout.width.max(1.0))
             .min((size[1] - inset - 2.0 * margin) / layout.height.max(1.0))
-            .clamp(0.5, 1.0);
+            .clamp(0.4, 1.0);
         let scale = self.scale.unwrap_or(fit);
         (scale, self.offset(size, layout, scale))
     }
@@ -987,8 +1023,9 @@ impl RouteflowView {
             } else {
                 32.0
             } + self.pan[0],
+            // Centred when it is small; near the top (not in the middle of a big gap) when not.
             if h < size[1] - inset {
-                inset + (size[1] - inset - h) / 2.0
+                inset + ((size[1] - inset - h) / 2.0).min(64.0)
             } else {
                 inset + 32.0
             } + self.pan[1],
@@ -1179,6 +1216,26 @@ fn badge_text(text: &str) -> String {
     text.to_string()
 }
 
+/// How many characters of a name fit a card of this width at this zoom (the dot and icon take
+/// the rest).
+fn name_room(card_w: f32, scale: f32) -> usize {
+    let font = (12.0 * scale).clamp(9.0, 12.0);
+    (((card_w - 40.0) / (font * 0.62)).floor() as usize).max(8)
+}
+
+/// `shop.example.test` → `shop.exam…e.test`: the start and the end of a long name.
+fn middle_cut(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let tail = max / 3;
+    let head = max - tail - 1;
+    let start: String = chars[..head].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{start}…{end}")
+}
+
 fn short(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -1278,7 +1335,7 @@ impl RouteflowView {
         let scope = match &self.start {
             Start::Object { kind, name, .. } => format!("{kind} {name}"),
             Start::Namespace(Some(ns)) => ns.clone(),
-            Start::Namespace(None) => "all namespaces".into(),
+            Start::Namespace(None) => "cluster".into(),
         };
         view_bar()
             .border_b_1()
@@ -1625,7 +1682,8 @@ impl RouteflowView {
                 if let Some(w) = edge.weight {
                     text.push_str(&format!("{}%", w.share));
                 }
-                if !edge.label.is_empty() && edge.kind == EdgeKind::Routes {
+                if edge.weight.is_none() && !edge.label.is_empty() && edge.kind == EdgeKind::Routes
+                {
                     if !text.is_empty() {
                         text.push_str(" · ");
                     }
@@ -1639,9 +1697,11 @@ impl RouteflowView {
                     div()
                         .id(SharedString::from(format!("rf-edge-{n}")))
                         .absolute()
-                        .left(px((a[0] + b[0]) / 2.0 - 70.0))
-                        .top(px((a[1] + b[1]) / 2.0 - 9.0))
-                        .w(px(140.0))
+                        // Nearer the target than the source: edges that leave one card for two
+                        // neighbours then don't put their labels on top of each other.
+                        .left(px(a[0] + (b[0] - a[0]) * 0.72 - 110.0))
+                        .top(px(a[1] + (b[1] - a[1]) * 0.72 - 9.0))
+                        .w(px(220.0))
                         .flex()
                         .justify_center()
                         .child(
@@ -1712,7 +1772,7 @@ impl RouteflowView {
                     .when(dim, |this| this.opacity(0.75))
                     .when(foreign && !is_selected, |this| this.opacity(0.65))
                     .when(tracing && !serving_nodes.contains(&node.id), |this| {
-                        this.opacity(0.45)
+                        this.opacity(0.6)
                     })
                     .map(|this| {
                         if is_selected {
@@ -1755,7 +1815,20 @@ impl RouteflowView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(px((12.0 * scale).clamp(9.0, 12.0)))
                                             .text_color(colors.text)
-                                            .child(node.name.clone()),
+                                            // A host or a hash name keeps its end when it is
+                                            // cut: `shop.exam…e.test`, `web-77d…ddcb89`.
+                                            .child(
+                                                if scale < 0.95
+                                                    && matches!(
+                                                        node.kind,
+                                                        Kind::Entry | Kind::Pods | Kind::ReplicaSet
+                                                    )
+                                                {
+                                                    middle_cut(&node.name, name_room(card_w, scale))
+                                                } else {
+                                                    node.name.clone()
+                                                },
+                                            ),
                                     ),
                             )
                             .when(!compact, |this| {
@@ -1784,28 +1857,43 @@ impl RouteflowView {
                                                     }
                                                 )),
                                         )
-                                        .children(node.policy.as_ref().map(|policy| {
-                                            let (color, word) = match policy.verdict {
-                                                PolicyVerdict::Blocks => (colors.red, "blocked"),
-                                                PolicyVerdict::Allows => (colors.green, "allowed"),
-                                                PolicyVerdict::Unsure => (colors.yellow, "unsure"),
-                                                PolicyVerdict::Open => (colors.text_faint, "open"),
-                                            };
-                                            h_flex()
-                                                .flex_none()
-                                                .gap(u(3.0))
-                                                .child(
-                                                    Icon::new(IconName::Shield)
-                                                        .size(10.0)
-                                                        .color(color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(u(10.5))
-                                                        .text_color(color)
-                                                        .child(word),
-                                                )
-                                        }))
+                                        .children(
+                                            node.policy
+                                                .as_ref()
+                                                .filter(|p| {
+                                                    tracing || p.verdict != PolicyVerdict::Allows
+                                                })
+                                                .map(|policy| {
+                                                    let (color, word) = match policy.verdict {
+                                                        PolicyVerdict::Blocks => {
+                                                            (colors.red, "blocked")
+                                                        }
+                                                        PolicyVerdict::Allows => {
+                                                            (colors.green, "allowed")
+                                                        }
+                                                        PolicyVerdict::Unsure => {
+                                                            (colors.yellow, "unsure")
+                                                        }
+                                                        PolicyVerdict::Open => {
+                                                            (colors.text_faint, "open")
+                                                        }
+                                                    };
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .gap(u(3.0))
+                                                        .child(
+                                                            Icon::new(IconName::Shield)
+                                                                .size(10.0)
+                                                                .color(color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(u(10.5))
+                                                                .text_color(color)
+                                                                .child(word),
+                                                        )
+                                                }),
+                                        )
                                         .children(badge.as_ref().map(|badge| {
                                             let color = match badge.health {
                                                 Health::Broken => colors.red,
@@ -1867,18 +1955,42 @@ impl RouteflowView {
         }
 
         if visible.is_empty() {
+            let scoped = matches!(self.start, Start::Namespace(Some(_)));
             layer = layer.child(
-                div()
+                v_flex()
                     .absolute()
                     .inset_0()
-                    .flex()
                     .items_center()
                     .justify_center()
+                    .gap(u(10.0))
                     .text_color(colors.text_dim)
                     .child(if self.problems_only {
-                        "No problems."
+                        "Nothing is wrong here."
+                    } else if scoped {
+                        "No Ingresses or routes in this namespace."
                     } else {
-                        "No Ingresses or routes here."
+                        "No Ingresses, Routes or Gateway API routes found."
+                    })
+                    .when(self.problems_only, |this| {
+                        this.child(
+                            Button::new("rf-empty-all")
+                                .small()
+                                .label("Show everything")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.problems_only = false;
+                                    this.fit(cx);
+                                })),
+                        )
+                    })
+                    .when(scoped && !self.problems_only, |this| {
+                        this.child(
+                            Button::new("rf-empty-cluster")
+                                .small()
+                                .label("Look in every namespace")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.set_all_namespaces(true, cx);
+                                })),
+                        )
                     }),
             );
         }
@@ -1972,16 +2084,43 @@ impl RouteflowView {
             .iter()
             .flat_map(|m| m.problems.iter().map(|(h, _)| *h))
             .fold(Health::Ok, Health::worst);
-        let (status, color) = if serving.is_empty() {
-            ("Nothing serves this request", colors.yellow)
-        } else if serving.iter().any(|m| m.blocked) {
-            ("Blocked by a network policy", colors.red)
+        let blocked = serving.iter().filter(|m| m.blocked).count();
+        // A path whose policies can't be judged from the objects.
+        let unsure = serving
+            .iter()
+            .filter(|m| {
+                !m.blocked
+                    && m.nodes.iter().any(|id| {
+                        t.graph
+                            .node(id)
+                            .and_then(|n| n.policy.as_ref())
+                            .is_some_and(|p| p.verdict == PolicyVerdict::Unsure)
+                    })
+            })
+            .count();
+        let (status, color): (String, Hsla) = if serving.is_empty() {
+            ("Nothing serves this request".into(), colors.red)
+        } else if blocked == serving.len() {
+            ("Blocked by a network policy".into(), colors.red)
+        } else if blocked > 0 {
+            (
+                format!(
+                    "{blocked} of {} backends blocked by a network policy",
+                    serving.len()
+                ),
+                colors.red,
+            )
         } else if worst == Health::Broken {
-            ("Broken on the way", colors.red)
+            ("Broken on the way".into(), colors.red)
+        } else if unsure > 0 {
+            (
+                "Reachable, but a network policy can't be judged".into(),
+                colors.yellow,
+            )
         } else if worst == Health::Warn {
-            ("Reachable, with warnings", colors.yellow)
+            ("Reachable, with warnings".into(), colors.yellow)
         } else {
-            ("Reachable", colors.green)
+            ("Reachable".into(), colors.green)
         };
         let line = |text: String, color: Hsla| {
             div()
@@ -1992,9 +2131,30 @@ impl RouteflowView {
         };
         let mut lines: Vec<AnyElement> = Vec::new();
         for m in &serving {
+            // The share this backend gets, when the route splits traffic.
+            let share = full
+                .and_then(|g| {
+                    g.edges
+                        .iter()
+                        .find(|e| e.from == m.route && e.to == m.target)
+                })
+                .and_then(|e| e.weight)
+                .map(|w| format!(" · {}%", w.share))
+                .unwrap_or_default();
             lines.push(line(
-                format!("{} ({}) → {}", label(&m.route), m.rule, label(&m.target)),
+                format!(
+                    "{} ({}) → {}{share}",
+                    label(&m.route),
+                    m.rule,
+                    label(&m.target)
+                ),
                 colors.text,
+            ));
+        }
+        if self.namespace.is_some() {
+            lines.push(line(
+                "Searched in every namespace.".into(),
+                colors.text_faint,
             ));
         }
         for m in serving.iter().flat_map(|m| m.problems.iter()).take(6) {
@@ -2231,11 +2391,18 @@ impl RouteflowView {
             .filter(|e| e.to == node.id)
             .filter_map(|e| Some((e, graph.node(&e.from)?)))
             .collect();
+        // Policies guard the Pods; they aren't somewhere traffic goes.
         let outgoing: Vec<(&Edge, &Node)> = graph
             .edges
             .iter()
-            .filter(|e| e.from == node.id)
+            .filter(|e| e.from == node.id && e.kind != EdgeKind::Guards)
             .filter_map(|e| Some((e, graph.node(&e.to)?)))
+            .collect();
+        let policies: Vec<&Node> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from == node.id && e.kind == EdgeKind::Guards)
+            .filter_map(|e| graph.node(&e.to))
             .collect();
         let id = node.id.clone();
         let heading = |text: &str| {
@@ -2247,7 +2414,7 @@ impl RouteflowView {
                 .child(text.to_uppercase())
         };
         let line = |edge: &Edge, other: &Node, arrow: &str| {
-            let mut text = format!("{arrow} {}", other.name);
+            let mut text = format!("{arrow} {} {}", other.kind.label(), other.name);
             if let Some(w) = edge.weight {
                 text.push_str(&format!(" · {}%", w.share));
             }
@@ -2296,7 +2463,9 @@ impl RouteflowView {
                     .gap(u(8.0))
                     .text_size(u(11.5))
                     .text_color(colors.text_faint)
-                    .child(if node.api_kind.is_empty() {
+                    .child(if node.kind == Kind::Pods {
+                        format!("Pods ({})", node.pods.len())
+                    } else if node.api_kind.is_empty() {
                         node.kind.label().to_string()
                     } else {
                         node.api_kind.clone()
@@ -2469,6 +2638,19 @@ impl RouteflowView {
                 panel = panel.child(line(edge, other, "←"));
             }
         }
+        if !policies.is_empty() {
+            panel = panel.child(heading("Network policies"));
+            for policy in &policies {
+                panel = panel.child(
+                    div()
+                        .truncate()
+                        .font_family(fonts::MONO)
+                        .text_size(u(11.5))
+                        .text_color(colors.text_muted)
+                        .child(format!("{} · {}", policy.name, policy.info)),
+                );
+            }
+        }
         if !outgoing.is_empty() {
             panel = panel.child(heading("Sends to"));
             for (edge, other) in &outgoing {
@@ -2612,6 +2794,18 @@ mod tests {
         assert_eq!(badge_text("expires in 40 days"), "40 d");
         assert_eq!(badge_text("expired 3 days ago"), "expired 3 d");
         assert_eq!(badge_text("not found"), "not found");
+    }
+
+    #[test]
+    fn long_names_keep_their_end() {
+        assert_eq!(middle_cut("web", 20), "web");
+        assert_eq!(middle_cut("shop.example.test", 20), "shop.example.test");
+        let cut = middle_cut("web-canary-bd54f4f66-xk2lp-extra", 20);
+        assert_eq!(cut.chars().count(), 20);
+        assert!(
+            cut.starts_with("web-canary-") && cut.ends_with("-extra"),
+            "{cut}"
+        );
     }
 
     #[test]
