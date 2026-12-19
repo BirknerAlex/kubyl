@@ -105,6 +105,8 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         ));
     }
     let url = str_arg(args, "url").map(String::from);
+    // Checked before the cluster is listed.
+    let trace_options = trace_options(args)?;
     // A URL is looked up in every namespace.
     let namespace = if url.is_some() {
         None
@@ -135,10 +137,7 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         Start::Namespace(Some(ns)) => Some(ns.as_str()),
         _ => None,
     };
-    let all = |kind: &'static str, ns: Option<&'static str>| {
-        let _ = ns;
-        list(context, kind, None, ListParams::default())
-    };
+    let all = |kind: &'static str| list(context, kind, None, ListParams::default());
     let some = |kind: &'static str| list(context, kind, scoped, ListParams::default());
     let arcs = |v: Vec<Value>| v.into_iter().map(std::sync::Arc::new).collect::<Vec<_>>();
     let mut routes = Vec::new();
@@ -153,32 +152,32 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
             routes.push((kind.to_string(), std::sync::Arc::new(route)));
         }
     }
-    let mut issuers = arcs(all("issuers.cert-manager.io", None).await);
-    issuers.extend(arcs(all("clusterissuers.cert-manager.io", None).await));
-    let mut cilium_policies = arcs(all("ciliumnetworkpolicies.cilium.io", None).await);
+    let mut issuers = arcs(all("issuers.cert-manager.io").await);
+    issuers.extend(arcs(all("clusterissuers.cert-manager.io").await));
+    let mut cilium_policies = arcs(all("ciliumnetworkpolicies.cilium.io").await);
     cilium_policies.extend(arcs(
-        all("ciliumclusterwidenetworkpolicies.cilium.io", None).await,
+        all("ciliumclusterwidenetworkpolicies.cilium.io").await,
     ));
     let mut inputs = Inputs {
         ingresses: arcs(some("ingresses.networking.k8s.io").await),
-        ingress_classes: arcs(all("ingressclasses.networking.k8s.io", None).await),
-        gateways: arcs(all("gateways.gateway.networking.k8s.io", None).await),
-        gateway_classes: arcs(all("gatewayclasses.gateway.networking.k8s.io", None).await),
+        ingress_classes: arcs(all("ingressclasses.networking.k8s.io").await),
+        gateways: arcs(all("gateways.gateway.networking.k8s.io").await),
+        gateway_classes: arcs(all("gatewayclasses.gateway.networking.k8s.io").await),
         routes,
-        reference_grants: arcs(all("referencegrants.gateway.networking.k8s.io", None).await),
+        reference_grants: arcs(all("referencegrants.gateway.networking.k8s.io").await),
         openshift_routes: arcs(some("routes.route.openshift.io").await),
-        services: arcs(all("services", None).await),
-        endpoint_slices: arcs(all("endpointslices.discovery.k8s.io", None).await),
-        pods: arcs(all("pods", None).await),
-        deployments: arcs(all("deployments.apps", None).await),
-        replica_sets: arcs(all("replicasets.apps", None).await),
-        stateful_sets: arcs(all("statefulsets.apps", None).await),
-        daemon_sets: arcs(all("daemonsets.apps", None).await),
-        certificates: arcs(all("certificates.cert-manager.io", None).await),
+        services: arcs(all("services").await),
+        endpoint_slices: arcs(all("endpointslices.discovery.k8s.io").await),
+        pods: arcs(all("pods").await),
+        deployments: arcs(all("deployments.apps").await),
+        replica_sets: arcs(all("replicasets.apps").await),
+        stateful_sets: arcs(all("statefulsets.apps").await),
+        daemon_sets: arcs(all("daemonsets.apps").await),
+        certificates: arcs(all("certificates.cert-manager.io").await),
         issuers,
-        challenges: arcs(all("challenges.acme.cert-manager.io", None).await),
-        namespaces: arcs(all("namespaces", None).await),
-        network_policies: arcs(all("networkpolicies.networking.k8s.io", None).await),
+        challenges: arcs(all("challenges.acme.cert-manager.io").await),
+        namespaces: arcs(all("namespaces").await),
+        network_policies: arcs(all("networkpolicies.networking.k8s.io").await),
         cilium_policies,
         ..Inputs::default()
     };
@@ -196,7 +195,12 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
     if !wanted.is_empty() {
         for (ns, name) in wanted {
             let lookup = match fetch(context, "secrets", Some(&ns), &name).await {
-                Ok(Some(secret)) => certs::lookup(&secret),
+                // Only `tls.crt` is read; the Secret (with its key) is dropped right here.
+                Ok(Some(secret)) => {
+                    let found = certs::lookup(&secret);
+                    drop(secret);
+                    found
+                }
                 Ok(None) => CertLookup::Missing,
                 Err(_) => CertLookup::Unreadable,
             };
@@ -213,8 +217,7 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         stats::apply(&mut graph, &collected);
     }
     if let Some(url) = url {
-        let options = trace_options(args)?;
-        let trace = kubyl_routeflow_core::trace_with(&graph, &url, &options);
+        let trace = kubyl_routeflow_core::trace_with(&graph, &url, &trace_options);
         return Ok(kubyl_routeflow_core::trace_text(&trace, &graph));
     }
     Ok(to_text(&graph))

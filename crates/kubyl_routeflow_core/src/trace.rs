@@ -108,6 +108,14 @@ impl Request {
     }
 }
 
+/// A port of a URL: 1 to 65535.
+fn parse_port(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("Invalid port {text:?} (use a number from 1 to 65535)."))
+}
+
 /// Reads `shop.example.com`, `https://shop.example.com:8443/api/v1?x=1`,
 /// `grpc://shop.example.com/pkg.Service/Method`, `tcp://db.example.com:5432` and the like.
 pub fn parse(input: &str) -> Result<Request, String> {
@@ -125,12 +133,12 @@ pub fn parse(input: &str) -> Result<Request, String> {
     // An IPv6 literal keeps its brackets; otherwise the port is cut off.
     let (host, port) = if authority.starts_with('[') {
         match authority.rsplit_once("]:") {
-            Some((host, port)) => (format!("{host}]"), port.parse::<u16>().ok()),
+            Some((host, port)) => (format!("{host}]"), Some(parse_port(port)?)),
             None => (authority.to_string(), None),
         }
     } else {
         match authority.split_once(':') {
-            Some((host, port)) => (host.to_string(), port.parse::<u16>().ok()),
+            Some((host, port)) => (host.to_string(), Some(parse_port(port)?)),
             None => (authority.to_string(), None),
         }
     };
@@ -335,12 +343,20 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                 }
                 continue;
             }
-            let mut best: Option<(u8, usize, &PathRule)> = None;
+            // The best plain rule and the best rule that needs more than the path are kept
+            // apart: a conditional rule must not hide the plain one that serves the request.
+            let mut best_plain: Option<(u8, usize, &PathRule)> = None;
+            let mut best_conditional: Option<(u8, usize, &PathRule)> = None;
             for rule in &edge.paths {
                 match path_rank(rule, &request.path) {
                     Some(rank) => {
-                        if best.is_none_or(|b| (rank.0, rank.1) > (b.0, b.1)) {
-                            best = Some((rank.0, rank.1, rule));
+                        let slot = if rule.condition.is_empty() {
+                            &mut best_plain
+                        } else {
+                            &mut best_conditional
+                        };
+                        if slot.is_none_or(|b| (rank.0, rank.1) > (b.0, b.1)) {
+                            *slot = Some((rank.0, rank.1, rule));
                         }
                     }
                     None if rule.kind == PathKind::Regex => unsure.push(format!(
@@ -352,12 +368,12 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                     }
                 }
             }
-            if let Some((kind_rank, len, rule)) = best {
+            for (kind_rank, len, rule) in best_plain.into_iter().chain(best_conditional) {
                 candidates.push(Candidate {
                     route: route.id.clone(),
                     target: edge.to.clone(),
-                    way_in,
-                    group,
+                    way_in: way_in.clone(),
+                    group: group.clone(),
                     score: (host_rank, kind_rank, len),
                     rule: rule.clone(),
                 });
@@ -754,6 +770,21 @@ fn is_tls(kind: EdgeKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_port_is_an_error_not_no_port() {
+        for bad in [
+            "host:80a",
+            "host:99999",
+            "tcp://db.example.com:543200",
+            "host:0",
+            "[::1]:x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse("[::1]").unwrap().port, None);
+        assert_eq!(parse("host:8080").unwrap().port, Some(8080));
+    }
 
     #[test]
     fn urls_are_taken_apart() {

@@ -386,8 +386,17 @@ impl Workspace {
         pane.update(cx, |pane, cx| {
             pane.activate(index, true, window, cx);
             if same {
-                // The same view: only brings it forward (and re-scopes a list's namespaces).
-                pane.add_item(new, true, window, cx);
+                // The same view: only brings it forward, and re-scopes a list's namespaces.
+                // `new` is never added, so no second tab can open.
+                if let Some(wanted) = new.scope_namespaces(cx) {
+                    let tab = &pane.items()[index];
+                    if tab
+                        .scope_namespaces(cx)
+                        .is_some_and(|current| current != wanted)
+                    {
+                        tab.set_scope_namespaces(wanted, window, cx);
+                    }
+                }
             } else {
                 pane.replace_active(new, window, cx);
             }
