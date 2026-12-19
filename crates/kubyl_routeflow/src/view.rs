@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, Focusable, FontWeight, Hsla,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Render, ScrollEvent, SharedString, Subscription, Task, Window, actions,
     canvas, div, point, prelude::*, px,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use kubyl_core::actions::OpenView;
 use kubyl_core::{
     ActionRegistry, ActionSpec, ActiveContext, ClusterId, Gvr, ResourceRef, Tone, ViewKind,
@@ -27,11 +28,11 @@ use kubyl_routeflow_core::settings::{RouteflowSettings, StatsMode, StatsWindow};
 use kubyl_routeflow_core::stats::{self, Collected, RouteStats, Scope};
 use kubyl_routeflow_core::{
     CertLookup, Direction, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, LayoutOptions,
-    Node, Options, PolicyVerdict, Start, build, certs, layout, layout_with,
+    Node, Options, PolicyVerdict, Start, Trace, build, certs, layout, layout_with,
 };
 use kubyl_ui::{
-    ActiveColors, Button, Colors, Icon, IconName, Segment, Segmented, StatusPill, fonts, h_flex, u,
-    v_flex, view_bar, vsep,
+    ActiveColors, Button, Colors, Icon, IconName, Modal, Segment, Segmented, StatusPill, fonts,
+    h_flex, u, v_flex, view_bar, vsep,
 };
 use serde_json::Value;
 
@@ -194,6 +195,60 @@ struct Drag {
 struct Computed {
     graph: Arc<Graph>,
     layout: Arc<Layout>,
+    /// The path a tested URL takes, as a graph of its own.
+    trace: Option<TraceView>,
+}
+
+/// What testing a URL shows: only the nodes of the matching paths, laid out by themselves.
+struct TraceView {
+    trace: Trace,
+    graph: Arc<Graph>,
+    layout: Arc<Layout>,
+}
+
+impl Computed {
+    /// The graph and layout on screen: the traced paths, or everything.
+    fn shown(&self) -> (Arc<Graph>, Arc<Layout>) {
+        match &self.trace {
+            Some(t) => (t.graph.clone(), t.layout.clone()),
+            None => (self.graph.clone(), self.layout.clone()),
+        }
+    }
+
+    /// Traces `query` through the graph (or drops the trace when there is none).
+    fn retrace(&mut self, query: Option<&str>, options: &LayoutOptions) {
+        self.trace = query.map(|query| {
+            let trace = kubyl_routeflow_core::trace(&self.graph, query);
+            let keep = trace.nodes();
+            let graph = Graph {
+                nodes: self
+                    .graph
+                    .nodes
+                    .iter()
+                    .filter(|(id, _)| keep.contains(id.as_str()))
+                    .map(|(id, n)| (id.clone(), n.clone()))
+                    .collect(),
+                edges: self
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|e| {
+                        trace
+                            .matches
+                            .iter()
+                            .any(|m| m.edges.iter().any(|(a, b)| *a == e.from && *b == e.to))
+                    })
+                    .cloned()
+                    .collect(),
+            };
+            let layout = Arc::new(layout_with(&graph, options));
+            TraceView {
+                trace,
+                graph: Arc::new(graph),
+                layout,
+            }
+        });
+    }
 }
 
 pub struct RouteflowView {
@@ -211,6 +266,11 @@ pub struct RouteflowView {
     /// Whether the policies under the Pods are drawn (otherwise a shield on the Pods says what
     /// they decide).
     policies: bool,
+    /// The URL being tested (the graph then shows every namespace and only its paths), the
+    /// dialog that asks for it, and its text field.
+    trace_query: Option<String>,
+    test_open: bool,
+    test_input: Entity<InputState>,
     /// The namespace the tab was opened for; `start` is that, or the whole cluster.
     namespace: Option<String>,
     /// `None`: fitted to the window.
@@ -233,8 +293,26 @@ pub struct RouteflowView {
 }
 
 impl RouteflowView {
-    pub fn new(cluster: ClusterId, start: Start, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        cluster: ClusterId,
+        start: Start,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = Vec::new();
+        let test_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("shop.example.com or https://shop.example.com/api/v1")
+        });
+        subscriptions.push(cx.subscribe_in(
+            &test_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_test(window, cx);
+                }
+            },
+        ));
         // Discovery arrives after the connection: watch what's served as soon as it is.
         if let Some(manager) = ConnectionManager::try_global(cx) {
             subscriptions.push(cx.observe(&manager, |this, _, cx| this.sync(cx)));
@@ -254,6 +332,9 @@ impl RouteflowView {
             direction: Direction::Down,
             certificates: false,
             policies: false,
+            trace_query: None,
+            test_open: false,
+            test_input,
             namespace,
             scale: None,
             pan: [0.0, 0.0],
@@ -412,6 +493,7 @@ impl RouteflowView {
             Computed {
                 graph: Arc::new(graph),
                 layout: Arc::new(positions),
+                trace: None,
             }
         });
         self.computing = Some(cx.spawn(async move |this, cx| {
@@ -429,6 +511,7 @@ impl RouteflowView {
                 if let Some(collected) = &this.collected {
                     stats::apply(Arc::make_mut(&mut computed.graph), collected);
                 }
+                computed.retrace(this.trace_query.as_deref(), &this.layout_options());
                 this.computed = Some(computed);
                 this.read_certs(cx);
                 this.start_stats(cx);
@@ -569,10 +652,13 @@ impl RouteflowView {
                     let alive = this
                         .update(cx, |this, cx| {
                             this.collected = Some(collected);
+                            let (query, options) =
+                                (this.trace_query.clone(), this.layout_options());
                             if let (Some(computed), Some(collected)) =
                                 (&mut this.computed, &this.collected)
                             {
                                 stats::apply(Arc::make_mut(&mut computed.graph), collected);
+                                computed.retrace(query.as_deref(), &options);
                             }
                             cx.notify();
                         })
@@ -611,8 +697,57 @@ impl RouteflowView {
         let options = self.layout_options();
         if let Some(computed) = &mut self.computed {
             computed.layout = Arc::new(layout_with(&computed.graph, &options));
+            computed.retrace(self.trace_query.as_deref(), &options);
         }
         self.fit(cx);
+    }
+
+    /// Asks which way a host name or URL goes: every namespace, only the paths that take it.
+    fn run_trace(&mut self, query: String, cx: &mut Context<Self>) {
+        self.trace_query = Some(query);
+        self.test_open = false;
+        self.selected = None;
+        self.problems_only = false;
+        if self.start == Start::Namespace(None) {
+            let options = self.layout_options();
+            if let Some(computed) = &mut self.computed {
+                computed.retrace(self.trace_query.as_deref(), &options);
+            }
+            self.fit(cx);
+        } else {
+            self.start = Start::Namespace(None);
+            self.fit(cx);
+            self.rebuild(cx);
+        }
+    }
+
+    /// Back to the graph as it was.
+    fn clear_trace(&mut self, cx: &mut Context<Self>) {
+        if self.trace_query.take().is_none() {
+            return;
+        }
+        let start = match &self.namespace {
+            Some(ns) => Start::Namespace(Some(ns.clone())),
+            None => Start::Namespace(None),
+        };
+        let options = self.layout_options();
+        if let Some(computed) = &mut self.computed {
+            computed.retrace(None, &options);
+        }
+        self.selected = None;
+        self.fit(cx);
+        if start != self.start {
+            self.start = start;
+            self.rebuild(cx);
+        }
+    }
+
+    fn submit_test(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.test_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.run_trace(text.trim().to_string(), cx);
     }
 
     /// The route flow of the namespace, or of every namespace.
@@ -621,9 +756,10 @@ impl RouteflowView {
             (Some(ns), false) => Start::Namespace(Some(ns.clone())),
             _ => Start::Namespace(None),
         };
-        if start == self.start {
+        if start == self.start && self.trace_query.is_none() {
             return;
         }
+        self.trace_query = None;
         self.start = start;
         self.selected = None;
         self.fit(cx);
@@ -666,6 +802,11 @@ impl RouteflowView {
     }
 
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.test_open {
+            self.test_open = false;
+            cx.notify();
+            return;
+        }
         self.select(None, cx);
     }
 
@@ -739,7 +880,8 @@ impl RouteflowView {
             return;
         };
         let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-        let (old, offset) = self.transform(size, &computed.layout);
+        let layout = computed.shown().1;
+        let (old, offset) = self.transform(size, &layout);
         let new = (old * factor).clamp(0.25, 2.5);
         let cursor = around.unwrap_or([size[0] / 2.0, size[1] / 2.0]);
         // Keep the point under the cursor where it is.
@@ -747,7 +889,6 @@ impl RouteflowView {
             cursor[0] - (cursor[0] - offset[0]) * new / old,
             cursor[1] - (cursor[1] - offset[1]) * new / old,
         ];
-        let layout = computed.layout.clone();
         self.scale = Some(new);
         let natural = self.offset(size, &layout, new);
         self.pan = [
@@ -1139,6 +1280,18 @@ impl RouteflowView {
                         })),
                 ),
             )
+            .child(
+                Button::new("rf-test")
+                    .small()
+                    .icon(IconName::Search)
+                    .label("Test URL")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.test_open = true;
+                        this.test_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    })),
+            )
             .child(div().flex_1())
             .when(self.has_stats(), |this| {
                 this.child(Segmented::new().children(StatsWindow::ALL.map(|w| {
@@ -1183,9 +1336,36 @@ impl RouteflowView {
                 )
                 .into_any_element();
         };
-        let graph = computed.graph.clone();
-        let positions = computed.layout.clone();
-        let visible = self.visible(&graph);
+        let (graph, positions) = computed.shown();
+        let tracing = computed.trace.is_some();
+        // What serves the tested URL; what else matches is drawn dimmer.
+        let (serving_nodes, serving_edges, blocked_to): (
+            HashSet<String>,
+            HashSet<(String, String)>,
+            HashSet<String>,
+        ) = match &computed.trace {
+            Some(t) => {
+                let mut nodes = HashSet::new();
+                let mut edges = HashSet::new();
+                let mut blocked = HashSet::new();
+                for m in t.trace.serving() {
+                    nodes.extend(m.nodes.iter().cloned());
+                    edges.extend(m.edges.iter().cloned());
+                    blocked.extend(m.blocked_at.iter().cloned());
+                }
+                (nodes, edges, blocked)
+            }
+            None => Default::default(),
+        };
+        let banner = computed
+            .trace
+            .as_ref()
+            .map(|t| self.trace_banner(t, &colors, cx));
+        let visible = if tracing {
+            graph.nodes.keys().cloned().collect()
+        } else {
+            self.visible(&graph)
+        };
         let size = self
             .bounds
             .get()
@@ -1204,8 +1384,14 @@ impl RouteflowView {
                 let (a, b) = positions.edge_ends(&e.from, &e.to)?;
                 let touches = selected
                     .as_ref()
-                    .is_some_and(|s| *s == e.from || *s == e.to);
-                Some((e.clone(), at(a), at(b), touches))
+                    .is_some_and(|s| *s == e.from || *s == e.to)
+                    || serving_edges.contains(&(e.from.clone(), e.to.clone()));
+                let mut edge = e.clone();
+                // The hop into Pods a policy blocks is red.
+                if blocked_to.contains(&e.to) {
+                    edge.health = Health::Broken;
+                }
+                Some((edge, at(a), at(b), touches))
             })
             .collect();
         let paint_colors = colors.clone();
@@ -1408,6 +1594,9 @@ impl RouteflowView {
                     .cursor_pointer()
                     .when(dim, |this| this.opacity(0.75))
                     .when(foreign && !is_selected, |this| this.opacity(0.65))
+                    .when(tracing && !serving_nodes.contains(&node.id), |this| {
+                        this.opacity(0.45)
+                    })
                     .map(|this| {
                         if is_selected {
                             this.border_color(colors.accent)
@@ -1576,6 +1765,7 @@ impl RouteflowView {
             );
         }
         layer = layer.child(self.controls(cx));
+        layer = layer.children(banner);
         layer
             .id("rf-layer")
             .on_mouse_down(
@@ -1608,7 +1798,7 @@ impl RouteflowView {
                         // Panning pins the zoom so the graph doesn't refit under the cursor.
                         if this.scale.is_none() {
                             let s = [f32::from(size.size.width), f32::from(size.size.height)];
-                            this.scale = Some(this.transform(s, &computed.layout).0);
+                            this.scale = Some(this.transform(s, &computed.shown().1).0);
                         }
                     }
                     this.pan = [base[0] + dx, base[1] + dy];
@@ -1640,6 +1830,182 @@ impl RouteflowView {
                 this.zoom_by(factor, Some(cursor), cx);
             }))
             .into_any_element()
+    }
+
+    /// What a tested URL found, on top of the graph.
+    fn trace_banner(&self, t: &TraceView, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let trace = &t.trace;
+        let full = self.graph();
+        let label = |id: &str| {
+            full.and_then(|g| g.node(id))
+                .map(|n| match &n.namespace {
+                    Some(ns) => format!("{} {ns}/{}", n.api_kind_or_label(), n.name),
+                    None => format!("{} {}", n.api_kind_or_label(), n.name),
+                })
+                .unwrap_or_else(|| id.to_string())
+        };
+        let request = trace
+            .request
+            .as_ref()
+            .map(|r| format!("{}{}", r.host, r.path))
+            .unwrap_or_default();
+        let serving: Vec<_> = trace.serving().collect();
+        let worst = serving
+            .iter()
+            .flat_map(|m| m.problems.iter().map(|(h, _)| *h))
+            .fold(Health::Ok, Health::worst);
+        let (status, color) = if serving.is_empty() {
+            ("Nothing serves this request", colors.yellow)
+        } else if serving.iter().any(|m| m.blocked) {
+            ("Blocked by a network policy", colors.red)
+        } else if worst == Health::Broken {
+            ("Broken on the way", colors.red)
+        } else if worst == Health::Warn {
+            ("Reachable, with warnings", colors.yellow)
+        } else {
+            ("Reachable", colors.green)
+        };
+        let line = |text: String, color: Hsla| {
+            div()
+                .text_size(u(11.5))
+                .text_color(color)
+                .child(text)
+                .into_any_element()
+        };
+        let mut lines: Vec<AnyElement> = Vec::new();
+        for m in &serving {
+            lines.push(line(
+                format!("{} ({}) → {}", label(&m.route), m.rule, label(&m.target)),
+                colors.text,
+            ));
+        }
+        for m in serving.iter().flat_map(|m| m.problems.iter()).take(6) {
+            let tone = if m.0 == Health::Broken {
+                colors.red
+            } else {
+                colors.yellow
+            };
+            lines.push(line(short(&m.1, 150), tone));
+        }
+        for m in trace.matches.iter().filter(|m| !m.serves).take(3) {
+            lines.push(line(
+                format!(
+                    "Also matches: {} ({}) — {}",
+                    label(&m.route),
+                    m.rule,
+                    m.note
+                ),
+                colors.text_faint,
+            ));
+        }
+        for note in &trace.notes {
+            lines.push(line(short(note, 200), colors.text_dim));
+        }
+        v_flex()
+            .id("rf-trace-banner")
+            .absolute()
+            .left(u(12.0))
+            .top(u(12.0))
+            .w(px(440.0))
+            .max_w_full()
+            .p(u(10.0))
+            .gap(u(5.0))
+            .rounded(u(10.0))
+            .bg(colors.elevated)
+            .border_1()
+            .border_color(color.opacity(0.7))
+            .shadow_sm()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .gap(u(8.0))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(13.0)
+                            .color(colors.text_dim),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(fonts::MONO)
+                            .text_size(u(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(request),
+                    )
+                    .child(
+                        Button::new("rf-trace-clear")
+                            .small()
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_trace(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(u(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(status),
+            )
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// The dialog that asks for the URL to test.
+    fn test_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.colors().clone();
+        let view = cx.entity();
+        Modal::new("Test a URL")
+            .width(520.0)
+            .on_dismiss({
+                let view = view.clone();
+                move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.test_open = false;
+                        cx.notify();
+                    })
+                }
+            })
+            .child(div().text_size(u(12.5)).text_color(colors.text_dim).child(
+                "A host name or a URL, with a path if you like. It is looked up in every \
+                         namespace: which Ingress, Route or Gateway API route takes it, and \
+                         where the traffic goes from there.",
+            ))
+            .child(
+                div()
+                    .h(u(30.0))
+                    .px(u(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(u(7.0))
+                    .bg(colors.input_background)
+                    .border_1()
+                    .border_color(colors.border)
+                    .font_family(fonts::MONO)
+                    .child(Input::new(&self.test_input).appearance(false)),
+            )
+            .footer(
+                Button::new("rf-test-cancel")
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.test_open = false;
+                        cx.notify();
+                    })),
+            )
+            .footer(
+                Button::new("rf-test-run")
+                    .primary()
+                    .label("Test")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.submit_test(window, cx);
+                    })),
+            )
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1975,8 +2341,14 @@ impl Render for RouteflowView {
                 .children(panel)
                 .into_any_element()
         };
+        let dialog = if self.test_open {
+            Some(self.test_dialog(cx))
+        } else {
+            None
+        };
         v_flex()
             .id("routeflow")
+            .relative()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::fit_action))
@@ -1986,6 +2358,7 @@ impl Render for RouteflowView {
             .bg(colors.background)
             .child(toolbar)
             .child(body)
+            .children(dialog)
     }
 }
 
@@ -2011,6 +2384,47 @@ mod tests {
         assert_eq!(bytes_rate(2048.0), "2.0 KiB/s");
         assert_eq!(seconds(0.25), "250 ms");
         assert_eq!(seconds(1.5), "1.50 s");
+    }
+
+    #[test]
+    fn a_trace_keeps_only_the_nodes_of_the_matching_paths() {
+        use kubyl_routeflow_core::{PathKind, PathRule};
+        let mut graph = Graph::default();
+        for (id, kind, api, name) in [
+            ("entry/a.example.com", Kind::Entry, "", "a.example.com"),
+            ("entry/b.example.com", Kind::Entry, "", "b.example.com"),
+            ("ing/x/a", Kind::Ingress, "Ingress", "a"),
+            ("ing/x/b", Kind::Ingress, "Ingress", "b"),
+            ("svc/x/a", Kind::Service, "Service", "a"),
+            ("svc/x/b", Kind::Service, "Service", "b"),
+        ] {
+            graph
+                .nodes
+                .insert(id.into(), Node::new(id, kind, api, Some("x"), name));
+        }
+        for (entry, ing, svc, host) in [
+            ("entry/a.example.com", "ing/x/a", "svc/x/a", "a.example.com"),
+            ("entry/b.example.com", "ing/x/b", "svc/x/b", "b.example.com"),
+        ] {
+            graph.edges.push(Edge::new(entry, ing, EdgeKind::Routes));
+            graph.edges.push(
+                Edge::new(ing, svc, EdgeKind::Routes)
+                    .hosts(vec![host.into()])
+                    .paths(vec![PathRule::new(PathKind::Prefix, "/")]),
+            );
+        }
+        let mut computed = Computed {
+            graph: Arc::new(graph),
+            layout: Arc::new(Layout::default()),
+            trace: None,
+        };
+        computed.retrace(Some("https://a.example.com/x"), &LayoutOptions::default());
+        let (shown, layout) = computed.shown();
+        assert_eq!(shown.nodes.len(), 3, "{:?}", shown.nodes.keys());
+        assert!(shown.nodes.contains_key("svc/x/a") && !shown.nodes.contains_key("svc/x/b"));
+        assert_eq!(layout.positions.len(), 3);
+        computed.retrace(None, &LayoutOptions::default());
+        assert_eq!(computed.shown().0.nodes.len(), 6);
     }
 
     #[test]

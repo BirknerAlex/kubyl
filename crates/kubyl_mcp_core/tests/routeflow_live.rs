@@ -170,3 +170,31 @@ async fn traffic_numbers_come_from_the_controllers() {
     let traefik = traffic_of("Service shop/web [").expect("numbers on Service shop/web");
     assert!(traefik.contains("service-wide"), "{traefik}");
 }
+
+#[tokio::test]
+#[ignore = "needs the cluster of script/routeflow-dev.sh"]
+async fn a_url_is_followed_to_the_pods() {
+    let context = context(false).await;
+    // `/api` of the `web` Ingress goes to the `api` Service, and its policy lets nginx in.
+    let text = flow(&context, json!({"url": "https://shop.example.test/api/v1"})).await;
+    assert!(text.contains("Served by Ingress shop/web"), "{text}");
+    assert!(text.contains("-> Service shop/api"), "{text}");
+    assert!(
+        text.contains("Pod shop/api-") || text.contains("Pods shop/api"),
+        "{text}"
+    );
+    assert!(!text.contains("BLOCKED"), "{text}");
+    // The root goes to `web`, and `/api` of the Gateway's host doesn't exist.
+    let text = flow(&context, json!({"url": "shop.example.test/"})).await;
+    assert!(text.contains("-> Service shop/web"), "{text}");
+    // The OpenShift Route.
+    let text = flow(&context, json!({"url": "os.apps.example.test/anything"})).await;
+    assert!(text.contains("Served by Route shop/os-web"), "{text}");
+    // Through the Gateway 10% go to the canary, whose Pods a default-deny policy shuts.
+    let text = flow(&context, json!({"url": "http://gw.example.test/"})).await;
+    assert!(text.contains("Served by HTTPRoute shop/web"), "{text}");
+    assert!(text.contains("BLOCKED by a network policy"), "{text}");
+    // Nothing claims this host.
+    let text = flow(&context, json!({"url": "nobody.example.org"})).await;
+    assert!(text.contains("Nothing claims the host"), "{text}");
+}

@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{EdgeKind, Graph, Health, Kind, NodeId, PathKind, PathRule, PolicyVerdict};
+use crate::model::{
+    EdgeKind, Graph, Health, Kind, NodeId, POLICY_BLOCKS, PathKind, PathRule, PolicyVerdict,
+};
 
 /// A request, taken apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +82,8 @@ pub struct TraceMatch {
     pub problems: Vec<(Health, String)>,
     /// A policy lets nothing through to the Pods on this path.
     pub blocked: bool,
+    /// The Pod groups a policy blocks this request's traffic to.
+    pub blocked_at: Vec<NodeId>,
 }
 
 impl Trace {
@@ -352,10 +356,22 @@ fn follow(graph: &Graph, c: &Candidate) -> TraceMatch {
         .collect();
 
     let mut problems: Vec<(Health, String)> = Vec::new();
-    let mut blocked = false;
+    let mut blocked_at: Vec<NodeId> = Vec::new();
+    // The nodes this request's traffic comes from: the Ingress or Route, or the Gateway.
+    let mut senders: Vec<&str> = vec![c.route.as_str()];
+    senders.extend(
+        nodes
+            .iter()
+            .filter(|id| graph.node(id).is_some_and(|n| n.kind == Kind::Gateway))
+            .map(String::as_str),
+    );
     for id in &nodes {
         let Some(node) = graph.node(id) else { continue };
         for issue in &node.issues {
+            // A policy problem is about one source; only this request's own is reported.
+            if issue.message.starts_with(POLICY_BLOCKS) {
+                continue;
+            }
             if matches!(issue.health, Health::Broken | Health::Warn) {
                 problems.push((
                     issue.health,
@@ -363,12 +379,16 @@ fn follow(graph: &Graph, c: &Candidate) -> TraceMatch {
                 ));
             }
         }
-        if node
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.verdict == PolicyVerdict::Blocks)
-        {
-            blocked = true;
+        for source in node.policy.iter().flat_map(|p| p.sources.iter()) {
+            if source.verdict == PolicyVerdict::Blocks
+                && source.nodes.iter().any(|n| senders.contains(&n.as_str()))
+            {
+                blocked_at.push(node.id.clone());
+                problems.push((
+                    Health::Broken,
+                    format!("{POLICY_BLOCKS} {} to the Pods {}", source.name, node.name),
+                ));
+            }
         }
     }
     for (from, to) in &edges {
@@ -397,8 +417,63 @@ fn follow(graph: &Graph, c: &Candidate) -> TraceMatch {
         serves: false,
         note: String::new(),
         problems,
-        blocked,
+        blocked: !blocked_at.is_empty(),
+        blocked_at,
     }
+}
+
+/// The answer as text, for the agent tool and the logs.
+pub fn to_text(trace: &Trace, graph: &Graph) -> String {
+    use std::fmt::Write as _;
+    let label = |id: &str| {
+        graph
+            .node(id)
+            .map(|n| match &n.namespace {
+                Some(ns) => format!("{} {ns}/{}", n.api_kind_or_label(), n.name),
+                None => format!("{} {}", n.api_kind_or_label(), n.name),
+            })
+            .unwrap_or_else(|| id.to_string())
+    };
+    let mut out = String::new();
+    if let Some(r) = &trace.request {
+        let _ = writeln!(out, "Request: {}{}", r.host, r.path);
+    }
+    let serving: Vec<&TraceMatch> = trace.serving().collect();
+    if serving.is_empty() {
+        let _ = writeln!(out, "Nothing serves this request.");
+    }
+    for m in &serving {
+        let _ = writeln!(
+            out,
+            "Served by {} (rule {}) -> {}",
+            label(&m.route),
+            m.rule,
+            label(&m.target)
+        );
+        let path: Vec<String> = m.nodes.iter().map(|n| label(n)).collect();
+        let _ = writeln!(out, "  Path: {}", path.join(", "));
+        if m.blocked {
+            let _ = writeln!(out, "  BLOCKED by a network policy.");
+        }
+        for (health, problem) in &m.problems {
+            let mark = if *health == Health::Broken { "!" } else { "~" };
+            let _ = writeln!(out, "  {mark} {problem}");
+        }
+    }
+    for m in trace.matches.iter().filter(|m| !m.serves) {
+        let _ = writeln!(
+            out,
+            "Also matches: {} (rule {}) -> {}: {}",
+            label(&m.route),
+            m.rule,
+            label(&m.target),
+            m.note
+        );
+    }
+    for note in &trace.notes {
+        let _ = writeln!(out, "{note}");
+    }
+    out
 }
 
 fn is_tls(kind: EdgeKind) -> bool {

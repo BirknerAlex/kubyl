@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 
 use crate::inputs::Inputs;
-use crate::model::{Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, PolicyBadge, PolicyVerdict};
+use crate::model::{
+    Edge, EdgeKind, Graph, Health, Kind, Node, NodeId, POLICY_BLOCKS, PolicyBadge, PolicySource,
+    PolicyVerdict,
+};
 
 type Labels = BTreeMap<String, String>;
 
@@ -85,6 +88,10 @@ struct Peer {
     namespace: String,
     labels: Labels,
 }
+
+/// A source of traffic: its name, what sends it, and the Ingresses, Gateways or Routes it
+/// carries traffic for.
+type SourceOf = (String, Source, Vec<NodeId>);
 
 /// A destination port of the Service's Pods.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,7 +220,8 @@ pub fn apply(graph: &mut Graph, inputs: &Inputs) {
         let mut worst = PolicyVerdict::Open;
         let mut says: Vec<String> = Vec::new();
         let mut unsure: BTreeSet<&'static str> = BTreeSet::new();
-        for (source_name, source) in &sources {
+        let mut per_source: Vec<PolicySource> = Vec::new();
+        for (source_name, source, source_nodes) in &sources {
             let mut allowed: BTreeSet<NodeId> = BTreeSet::new();
             let mut verdict = PolicyVerdict::Open;
             for pod in &pods {
@@ -241,6 +249,11 @@ pub fn apply(graph: &mut Graph, inputs: &Inputs) {
                 PolicyVerdict::Open => {}
             }
             worst = merge(worst, verdict);
+            per_source.push(PolicySource {
+                name: source_name.clone(),
+                nodes: source_nodes.clone(),
+                verdict,
+            });
         }
         if sources.is_empty() {
             // Nothing to judge against: only say which policies select the Pods.
@@ -275,6 +288,7 @@ pub fn apply(graph: &mut Graph, inputs: &Inputs) {
             verdict: worst,
             text: text_line.clone(),
             policies: selecting.len(),
+            sources: per_source,
         });
         node.fact("Network policy", text_line);
         match worst {
@@ -285,10 +299,7 @@ pub fn apply(graph: &mut Graph, inputs: &Inputs) {
                     .collect();
                 node.issue(
                     Health::Broken,
-                    format!(
-                        "Network policy blocks traffic from {} to these Pods",
-                        who.join(", ")
-                    ),
+                    format!("{POLICY_BLOCKS} {} to these Pods", who.join(", ")),
                 );
             }
             PolicyVerdict::Unsure if !unsure.is_empty() => {
@@ -332,10 +343,10 @@ fn merge(a: PolicyVerdict, b: PolicyVerdict) -> PolicyVerdict {
 
 /// The sources that send traffic to a Pod group (the controllers upstream of it, named) and the
 /// ports of the Service(s) in front of it.
-fn upstream(graph: &Graph, id: &str, ctx: &Context) -> (Vec<(String, Source)>, Vec<Port>) {
+fn upstream(graph: &Graph, id: &str, ctx: &Context) -> (Vec<SourceOf>, Vec<Port>) {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut queue = vec![id];
-    let mut sources: Vec<(String, Source)> = Vec::new();
+    let mut sources: Vec<SourceOf> = Vec::new();
     let mut services: Vec<&Node> = Vec::new();
     while let Some(next) = queue.pop() {
         if !seen.insert(next) {
@@ -346,18 +357,12 @@ fn upstream(graph: &Graph, id: &str, ctx: &Context) -> (Vec<(String, Source)>, V
         };
         match node.kind {
             Kind::Ingress | Kind::Gateway => {
-                let source = source_of(node, ctx);
-                if !sources.iter().any(|(n, _)| *n == source.0) {
-                    sources.push(source);
-                }
+                add_source(&mut sources, source_of(node, ctx), &node.id);
                 continue;
             }
             // An OpenShift Route is its own way in; the Gateway API's routes sit below a Gateway.
             Kind::Route if node.controller.as_deref() == Some(crate::build::OPENSHIFT_ROUTER) => {
-                let source = source_of(node, ctx);
-                if !sources.iter().any(|(n, _)| *n == source.0) {
-                    sources.push(source);
-                }
+                add_source(&mut sources, source_of(node, ctx), &node.id);
                 continue;
             }
             Kind::Service => services.push(node),
@@ -404,6 +409,13 @@ fn upstream(graph: &Graph, id: &str, ctx: &Context) -> (Vec<(String, Source)>, V
     }
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     (sources, ports)
+}
+
+fn add_source(sources: &mut Vec<SourceOf>, (name, source): (String, Source), node: &NodeId) {
+    match sources.iter_mut().find(|(n, _, _)| *n == name) {
+        Some((_, _, nodes)) => nodes.push(node.clone()),
+        None => sources.push((name, source, vec![node.clone()])),
+    }
 }
 
 /// The number of a named container port, found on a Pod the Service selects.

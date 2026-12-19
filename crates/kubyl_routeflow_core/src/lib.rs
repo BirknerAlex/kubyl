@@ -21,11 +21,11 @@ pub use build::build;
 pub use inputs::{CertLookup, Inputs, Options, Start};
 pub use layout::{Direction, Layout, LayoutOptions, layout, layout_with};
 pub use model::{
-    CertBadge, CertSummary, Edge, EdgeKind, Graph, Health, Issue, Kind, Node, NodeId, PodInfo,
-    PolicyBadge, PolicyVerdict, Target, Weight, api_resource, kind_of_resource,
+    CertBadge, CertSummary, Edge, EdgeKind, Graph, Health, Issue, Kind, Node, NodeId, PathKind,
+    PathRule, PodInfo, PolicyBadge, PolicyVerdict, Target, Weight, api_resource, kind_of_resource,
 };
 pub use text::to_text;
-pub use trace::{Trace, TraceMatch, trace};
+pub use trace::{Trace, TraceMatch, to_text as trace_text, trace};
 
 #[cfg(test)]
 mod tests;

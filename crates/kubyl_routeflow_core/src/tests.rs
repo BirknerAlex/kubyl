@@ -1463,3 +1463,79 @@ fn an_openshift_route_takes_its_host_and_path_prefix() {
     );
     assert!(trace(&g, "shop.apps.example.com/other").matches.is_empty());
 }
+
+#[test]
+fn a_block_for_one_way_in_does_not_color_another() {
+    // `web` is served by ingress-nginx (allowed) and by a Gateway's Envoy proxy (blocked).
+    let mut inputs = two_ingresses();
+    inputs.pods.push(controller_pod());
+    inputs.pods.push(arc(json!({"metadata": {
+        "namespace": "infra", "name": "envoy-edge-1",
+        "labels": {"gateway.envoyproxy.io/owning-gateway-name": "edge",
+                   "gateway.envoyproxy.io/owning-gateway-namespace": "infra"}}})));
+    inputs.namespaces = vec![
+        namespace_object("shop"),
+        namespace_object("ingress-nginx"),
+        namespace_object("infra"),
+    ];
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "infra",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}}]),
+    )];
+    inputs.routes = vec![(
+        "HTTPRoute".into(),
+        http_route(
+            "shop",
+            "web",
+            "edge",
+            "infra",
+            json!([{"name": "web", "port": 80}]),
+        ),
+    )];
+    inputs.network_policies = vec![network_policy(
+        "only-nginx",
+        json!([{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    // Through the Ingress the Pods are reachable; through the Gateway they are not.
+    let via_ingress = trace(&g, "shop.example.com/about");
+    assert!(
+        !via_ingress.serving().next().unwrap().blocked,
+        "{via_ingress:?}"
+    );
+    let via_gateway = trace(&g, "http://shop.example.com/api/x");
+    let m = via_gateway
+        .serving()
+        .find(|m| m.route.starts_with("route/HTTPRoute"))
+        .expect("the gateway route serves it");
+    assert!(m.blocked, "{m:?}");
+    assert!(
+        m.problems
+            .iter()
+            .any(|(_, p)| p.contains("Envoy proxy of edge"))
+    );
+    assert_eq!(m.blocked_at, ["pods/shop/web-7d9"]);
+}
+
+#[test]
+fn tcp_routes_do_not_answer_an_http_request() {
+    let mut inputs = workloads("shop", "db", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "shop",
+        "edge",
+        json!([{"name": "tcp", "protocol": "TCP", "port": 9000, "allowedRoutes": {"kinds": [{"kind": "TCPRoute"}]}}]),
+    )];
+    inputs.routes = vec![(
+        "TCPRoute".into(),
+        arc(json!({
+            "metadata": {"namespace": "shop", "name": "tcp"},
+            "spec": {"parentRefs": [{"name": "edge", "sectionName": "tcp"}],
+                     "rules": [{"backendRefs": [{"name": "db", "port": 80}]}]}
+        })),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert!(trace(&g, "anything.example.com/").matches.is_empty());
+}

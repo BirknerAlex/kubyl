@@ -6065,6 +6065,7 @@ name = "kubyl_routeflow"
 version = "0.14.0"
 dependencies = [
  "gpui",
+ "gpui-component",
  "kubyl_core",
  "kubyl_explorer",
  "kubyl_kube",

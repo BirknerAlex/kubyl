@@ -525,6 +525,8 @@ impl<'a> Builder<'a> {
                     format!("{label} [{filters}]")
                 };
             }
+            // TCP and UDP routes don't look at a host or a path.
+            let l7 = !matches!(route.kind.as_str(), "TCPRoute" | "UDPRoute");
             let paths: Vec<PathRule> = rule
                 .paths
                 .iter()
@@ -541,6 +543,7 @@ impl<'a> Builder<'a> {
                         condition: p.condition.clone(),
                     }
                 })
+                .filter(|_| l7)
                 .collect();
             for backend in &rule.backends {
                 let weight = Weight {

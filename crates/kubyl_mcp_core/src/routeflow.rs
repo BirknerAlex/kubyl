@@ -27,6 +27,7 @@ pub fn definitions() -> Vec<Value> {
                 "kind": {"type": "string", "description": "Ingress, Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, Route (OpenShift), Service, Deployment, StatefulSet, DaemonSet, ReplicaSet, Pod, Secret or Certificate. Leave out to show a whole namespace."},
                 "name": {"type": "string", "description": "Name of the object (with `kind`)."},
                 "namespace": {"type": "string", "description": "Default: the namespace Kubyl shows; none shows every namespace."},
+                "url": {"type": "string", "description": "A host name or URL (with a path) to look up in every namespace: which Ingress, Route or Gateway API route serves it, the path to the Pods, and what is wrong on it (including a blocking network policy). Other arguments are ignored."},
             },
             "required": [],
             "additionalProperties": false,
@@ -81,9 +82,15 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
             context.cluster_name
         ));
     }
-    let namespace = str_arg(args, "namespace")
-        .map(String::from)
-        .or_else(|| context.namespace.clone());
+    let url = str_arg(args, "url").map(String::from);
+    // A URL is looked up in every namespace.
+    let namespace = if url.is_some() {
+        None
+    } else {
+        str_arg(args, "namespace")
+            .map(String::from)
+            .or_else(|| context.namespace.clone())
+    };
     let start = match (str_arg(args, "kind"), str_arg(args, "name")) {
         (Some(kind), Some(name)) => {
             let kind = kind_named(kind).ok_or_else(|| {
@@ -182,6 +189,10 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
     if let Some(client) = &context.prometheus {
         let collected = stats::collect(client, &graph, StatsWindow::FiveMinutes).await;
         stats::apply(&mut graph, &collected);
+    }
+    if let Some(url) = url {
+        let trace = kubyl_routeflow_core::trace(&graph, &url);
+        return Ok(kubyl_routeflow_core::trace_text(&trace, &graph));
     }
     Ok(to_text(&graph))
 }

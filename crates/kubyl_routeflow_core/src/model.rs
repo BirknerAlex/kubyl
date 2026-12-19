@@ -229,6 +229,19 @@ pub enum PolicyVerdict {
     Unsure,
 }
 
+/// The start of the problem a blocking policy adds to a Pod group.
+pub const POLICY_BLOCKS: &str = "Network policy blocks traffic from";
+
+/// What the policies say about traffic from one controller (or Gateway proxy, or router).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySource {
+    /// `ingress-nginx`, `Envoy proxy of edge`.
+    pub name: String,
+    /// The Ingresses, Gateways or OpenShift Routes whose traffic it is.
+    pub nodes: Vec<NodeId>,
+    pub verdict: PolicyVerdict,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyBadge {
     pub verdict: PolicyVerdict,
@@ -236,6 +249,8 @@ pub struct PolicyBadge {
     pub text: String,
     /// How many policies select the Pods.
     pub policies: usize,
+    /// The verdict per source of traffic (the badge's is the worst of them).
+    pub sources: Vec<PolicySource>,
 }
 
 /// The folded certificate lane of a hop (see [`Graph::cert_badge`]).
@@ -535,6 +550,15 @@ pub fn kind_of_resource(plural: &str) -> Option<&'static str> {
 }
 
 impl Node {
+    /// The Kubernetes kind, or what the node is when it has none (an entry).
+    pub fn api_kind_or_label(&self) -> &str {
+        if self.api_kind.is_empty() {
+            self.kind.label()
+        } else {
+            &self.api_kind
+        }
+    }
+
     /// The object behind the node: a Listener opens its Gateway, a Pod group its first Pod.
     /// Entries have no page.
     pub fn target(&self) -> Option<Target> {

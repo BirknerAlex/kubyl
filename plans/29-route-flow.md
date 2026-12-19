@@ -181,3 +181,22 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
   patched in by the script. The HAProxy metric and label names are from the router's metrics as
   remembered; the adapter says so. Check them on a real cluster before relying on the numbers.
 
+### Follow-up: "Test URL"
+
+- Toolbar button "Test URL" opens a dialog for a host name or URL (path allowed). The tab then
+  shows every namespace and only the paths that take the request; a card at the top left says
+  what serves it, what is wrong on the way and which other rules match but lose. "Clear" goes
+  back to the namespace graph.
+- `trace()` (core) reads the host and path rules the graph keeps on its edges: most specific
+  host (exact, wildcard, any), then exact path over the longest prefix (whole path elements),
+  per controller (Ingresses), per Gateway (Gateway API routes), per router (OpenShift). Rules
+  that also need a header, method or query, and regex paths, are listed as alternatives and
+  never win. TCP and UDP routes don't answer an HTTP request.
+- A network policy is judged per way in: the Pod group keeps a verdict per source (ingress-nginx,
+  the Gateway's proxy, the OpenShift router), so a path through ingress-nginx isn't red because
+  the same Pods are blocked for Envoy. A blocked hop is drawn red.
+- Not done: scheme/port against the listener (an `http://` request to an HTTPS-only listener),
+  Ingress annotations that rewrite paths or redirect, `ImplementationSpecific` regex paths of
+  ingress-nginx (`use-regex`), Gateway API rule precedence beyond path (method, header count).
+  The `route_flow` tool takes a `url` for the same lookup.
+
