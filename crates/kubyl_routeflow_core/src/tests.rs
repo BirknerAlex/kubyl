@@ -1539,3 +1539,229 @@ fn tcp_routes_do_not_answer_an_http_request() {
     let g = build(&inputs, &Start::Namespace(None), &options());
     assert!(trace(&g, "anything.example.com/").matches.is_empty());
 }
+
+// ---- protocols and ports in the URL test ---------------------------------------------------
+
+/// A Gateway with an HTTP, an HTTPS, a gRPC-capable, a TCP, a UDP and a TLS listener, and a
+/// route of every kind to one Service.
+fn every_protocol() -> Inputs {
+    let mut inputs = workloads("shop", "web", 1, 1);
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "shop",
+        "edge",
+        json!([
+            {"name": "http", "protocol": "HTTP", "port": 80, "allowedRoutes": {"namespaces": {"from": "All"}}},
+            {"name": "https", "protocol": "HTTPS", "port": 443, "hostname": "*.example.com",
+             "tls": {"mode": "Terminate", "certificateRefs": [{"name": "edge-tls"}]},
+             "allowedRoutes": {"namespaces": {"from": "All"}}},
+            {"name": "tcp", "protocol": "TCP", "port": 9000,
+             "allowedRoutes": {"kinds": [{"kind": "TCPRoute"}]}},
+            {"name": "udp", "protocol": "UDP", "port": 5353,
+             "allowedRoutes": {"kinds": [{"kind": "UDPRoute"}]}},
+            {"name": "tls", "protocol": "TLS", "port": 8443, "hostname": "sni.example.com",
+             "tls": {"mode": "Passthrough"},
+             "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}}
+        ]),
+    )];
+    let parent = |section: &str| json!([{"name": "edge", "sectionName": section}]);
+    let status = |section: &str| {
+        json!({"parents": [{"parentRef": {"name": "edge", "sectionName": section},
+            "conditions": [{"type": "Accepted", "status": "True"}, {"type": "ResolvedRefs", "status": "True"}]}]})
+    };
+    let route = |kind: &str, name: &str, section: &str, spec: Value| {
+        let mut spec = spec;
+        spec["parentRefs"] = parent(section);
+        (
+            kind.to_string(),
+            arc(
+                json!({"metadata": {"namespace": "shop", "name": name}, "spec": spec,
+                       "status": status(section)}),
+            ),
+        )
+    };
+    inputs.routes = vec![
+        route(
+            "HTTPRoute",
+            "web",
+            "https",
+            json!({"hostnames": ["shop.example.com"],
+                   "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                              "backendRefs": [{"name": "web", "port": 80}]}]}),
+        ),
+        route(
+            "GRPCRoute",
+            "rpc",
+            "https",
+            json!({"hostnames": ["rpc.example.com"],
+                   "rules": [
+                       {"matches": [{"method": {"service": "pkg.Orders", "method": "Create"}}],
+                        "backendRefs": [{"name": "web", "port": 80}]},
+                       {"matches": [{"method": {"service": "pkg.Orders"}}],
+                        "backendRefs": [{"name": "web", "port": 80}]}]}),
+        ),
+        route(
+            "TCPRoute",
+            "db",
+            "tcp",
+            json!({"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}),
+        ),
+        route(
+            "UDPRoute",
+            "dns",
+            "udp",
+            json!({"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}),
+        ),
+        route(
+            "TLSRoute",
+            "sni",
+            "tls",
+            json!({"hostnames": ["sni.example.com"],
+                   "rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}),
+        ),
+    ];
+    inputs
+}
+
+fn route_of(t: &Trace) -> Vec<String> {
+    t.serving().map(|m| m.route.clone()).collect()
+}
+
+fn with(protocol: Protocol, port: Option<u16>) -> TraceOptions {
+    TraceOptions { protocol, port }
+}
+
+#[test]
+fn the_scheme_picks_the_protocol() {
+    let r = trace::parse("grpcs://rpc.example.com:8443/pkg.Orders/Create").unwrap();
+    assert_eq!(
+        (r.protocol, r.secure, r.port),
+        (Protocol::Grpc, Some(true), Some(8443))
+    );
+    let r = trace::parse("tcp://db.example.com:5432").unwrap();
+    assert_eq!((r.protocol, r.port), (Protocol::Tcp, Some(5432)));
+    assert!(trace::parse("ftp://x.example.com").is_err());
+    assert_eq!(trace::parse("[::1]:8080/x").unwrap().port, Some(8080));
+}
+
+#[test]
+fn http_and_grpc_requests_find_their_routes() {
+    let g = build(&every_protocol(), &Start::Namespace(None), &options());
+    assert_eq!(
+        route_of(&trace(&g, "https://shop.example.com/cart")),
+        ["route/HTTPRoute/shop/web"]
+    );
+    // A plain host asks for web traffic: HTTP and gRPC.
+    assert_eq!(
+        route_of(&trace(&g, "shop.example.com/cart")),
+        ["route/HTTPRoute/shop/web"]
+    );
+    // gRPC: the exact method beats the service prefix.
+    let t = trace_with(
+        &g,
+        "rpc.example.com/pkg.Orders/Create",
+        &with(Protocol::Grpc, None),
+    );
+    assert_eq!(route_of(&t), ["route/GRPCRoute/shop/rpc"], "{t:?}");
+    assert_eq!(t.serving().next().unwrap().rule, "= /pkg.Orders/Create");
+    let t = trace_with(
+        &g,
+        "rpc.example.com/pkg.Orders/List",
+        &with(Protocol::Grpc, None),
+    );
+    assert_eq!(t.serving().next().unwrap().rule, "/pkg.Orders");
+    // gRPC asked of an HTTP-only host finds nothing, and says why.
+    let t = trace_with(&g, "shop.example.com/x", &with(Protocol::Grpc, None));
+    assert!(t.matches.is_empty());
+    assert!(t.notes[0].contains("but not for gRPC"), "{:?}", t.notes);
+}
+
+#[test]
+fn tcp_and_udp_are_found_by_port() {
+    let g = build(&every_protocol(), &Start::Namespace(None), &options());
+    let t = trace(&g, "tcp://anything.example.com:9000");
+    assert_eq!(route_of(&t), ["route/TCPRoute/shop/db"], "{t:?}");
+    assert!(
+        t.serving()
+            .next()
+            .unwrap()
+            .nodes
+            .contains(&"lis/shop/edge/tcp".to_string())
+    );
+    // Without a port every TCP listener's route answers; the wrong port finds none.
+    assert_eq!(
+        route_of(&trace_with(&g, "db", &with(Protocol::Tcp, None))),
+        ["route/TCPRoute/shop/db"]
+    );
+    let t = trace_with(&g, "db", &with(Protocol::Tcp, Some(9999)));
+    assert!(t.matches.is_empty());
+    assert!(
+        t.notes[0].contains("listener tcp is on port 9000"),
+        "{:?}",
+        t.notes
+    );
+    // UDP never lands on a TCP route, nor TCP on a UDP one.
+    assert_eq!(
+        route_of(&trace_with(&g, "dns", &with(Protocol::Udp, Some(5353)))),
+        ["route/UDPRoute/shop/dns"]
+    );
+    assert!(
+        trace_with(&g, "dns", &with(Protocol::Udp, Some(9000)))
+            .matches
+            .is_empty()
+    );
+    assert!(
+        trace_with(&g, "dns", &with(Protocol::Tcp, Some(5353)))
+            .matches
+            .is_empty()
+    );
+}
+
+#[test]
+fn tls_is_matched_by_server_name_and_a_port_must_fit_the_listener() {
+    let g = build(&every_protocol(), &Start::Namespace(None), &options());
+    let t = trace(&g, "tls://sni.example.com:8443");
+    assert_eq!(route_of(&t), ["route/TLSRoute/shop/sni"], "{t:?}");
+    assert!(trace(&g, "tls://other.example.com:8443").matches.is_empty());
+    // The HTTPS listener is on 443; 8443 is the TLS one.
+    assert_eq!(
+        route_of(&trace(&g, "https://shop.example.com:443/")),
+        ["route/HTTPRoute/shop/web"]
+    );
+    let t = trace(&g, "https://shop.example.com:8443/");
+    assert!(t.matches.is_empty(), "{t:?}");
+}
+
+#[test]
+fn http_to_an_https_only_listener_is_not_answered() {
+    let g = build(&every_protocol(), &Start::Namespace(None), &options());
+    // The route sits on the HTTPS listener: plain http doesn't reach it.
+    let t = trace(&g, "http://shop.example.com/");
+    assert!(t.matches.is_empty(), "{t:?}");
+    assert!(t.notes[0].contains("takes HTTPS only"), "{:?}", t.notes);
+}
+
+#[test]
+fn ingresses_and_routes_are_served_on_80_and_443() {
+    let g = build(&two_ingresses(), &Start::Namespace(None), &options());
+    assert!(
+        !trace(&g, "https://shop.example.com:443/")
+            .matches
+            .is_empty()
+    );
+    assert!(!trace(&g, "http://shop.example.com:80/").matches.is_empty());
+    assert!(trace(&g, "https://shop.example.com:80/").matches.is_empty());
+    let t = trace(&g, "shop.example.com:8080/");
+    assert!(t.matches.is_empty());
+    assert!(
+        t.notes[0].contains("ports 80 and 443, not 8080"),
+        "{:?}",
+        t.notes
+    );
+    // TCP isn't something an Ingress does.
+    assert!(
+        trace_with(&g, "shop.example.com", &with(Protocol::Tcp, None))
+            .matches
+            .is_empty()
+    );
+}

@@ -359,6 +359,8 @@ impl<'a> Builder<'a> {
                     format!(" {}", listener.hostname)
                 }
             );
+            ln.fact("Protocol", &listener.protocol);
+            ln.fact("Port", listener.port.to_string());
             ln.fact("Hostname", &listener.hostname);
             ln.fact("Routes from", &listener.allowed_namespaces);
             if let Some(n) = listener.attached_routes {
@@ -525,8 +527,6 @@ impl<'a> Builder<'a> {
                     format!("{label} [{filters}]")
                 };
             }
-            // TCP and UDP routes don't look at a host or a path.
-            let l7 = !matches!(route.kind.as_str(), "TCPRoute" | "UDPRoute");
             let paths: Vec<PathRule> = rule
                 .paths
                 .iter()
@@ -543,7 +543,6 @@ impl<'a> Builder<'a> {
                         condition: p.condition.clone(),
                     }
                 })
-                .filter(|_| l7)
                 .collect();
             for backend in &rule.backends {
                 let weight = Weight {

@@ -200,3 +200,18 @@ The global definition of done in `plans/README.md`, plus: no code in `*_core` de
   ingress-nginx (`use-regex`), Gateway API rule precedence beyond path (method, header count).
   The `route_flow` tool takes a `url` for the same lookup.
 
+### Follow-up: protocols and ports in the URL test
+
+- The dialog has a protocol (Auto, HTTP, gRPC, TCP, UDP, TLS) and an optional port; a scheme in
+  the text (`grpcs://`, `tcp://`, `udp://`, `tls://`, `https://`) says the same, and the dialog
+  wins when both are given. `route_flow` takes `protocol` and `port` next to `url`.
+- Which route takes which traffic: HTTP (and Auto) Ingress, OpenShift Route, HTTPRoute (and a
+  TLSRoute for `https`); gRPC GRPCRoute, whose `method` rule is the path `/<service>/<method>`
+  (exact method over service prefix); TCP TCPRoute; UDP UDPRoute; TLS TLSRoute by server name.
+  TCP and UDP have no host: the listener's port is what is asked. A Gateway route needs a
+  Listener of the right protocol (`https://` only reaches HTTPS listeners, `http://` HTTP ones)
+  and, when given, the port; an Ingress or Route is served on 80 and 443.
+- When the host is claimed but not for this protocol or port, the note says which route and why
+  (`listener tcp is on port 9000`, `Ingress web is served on ports 80 and 443`). A route for any
+  host doesn't make that claim.
+

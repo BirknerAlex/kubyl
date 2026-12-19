@@ -28,7 +28,8 @@ use kubyl_routeflow_core::settings::{RouteflowSettings, StatsMode, StatsWindow};
 use kubyl_routeflow_core::stats::{self, Collected, RouteStats, Scope};
 use kubyl_routeflow_core::{
     CertLookup, Direction, Edge, EdgeKind, Graph, Health, Inputs, Kind, Layout, LayoutOptions,
-    Node, Options, PolicyVerdict, Start, Trace, build, certs, layout, layout_with,
+    Node, Options, PolicyVerdict, Protocol, Start, Trace, TraceOptions, TraceQuery, build, certs,
+    layout, layout_with,
 };
 use kubyl_ui::{
     ActiveColors, Button, Colors, Icon, IconName, Modal, Segment, Segmented, StatusPill, fonts,
@@ -216,9 +217,9 @@ impl Computed {
     }
 
     /// Traces `query` through the graph (or drops the trace when there is none).
-    fn retrace(&mut self, query: Option<&str>, options: &LayoutOptions) {
+    fn retrace(&mut self, query: Option<&TraceQuery>, options: &LayoutOptions) {
         self.trace = query.map(|query| {
-            let trace = kubyl_routeflow_core::trace(&self.graph, query);
+            let trace = kubyl_routeflow_core::trace_with(&self.graph, &query.text, &query.options);
             let keep = trace.nodes();
             let graph = Graph {
                 nodes: self
@@ -268,9 +269,13 @@ pub struct RouteflowView {
     policies: bool,
     /// The URL being tested (the graph then shows every namespace and only its paths), the
     /// dialog that asks for it, and its text field.
-    trace_query: Option<String>,
+    trace_query: Option<TraceQuery>,
     test_open: bool,
     test_input: Entity<InputState>,
+    /// The protocol and the optional port the dialog asks for next to the text.
+    test_protocol: Protocol,
+    test_port: Entity<InputState>,
+    test_error: Option<String>,
     /// The namespace the tab was opened for; `start` is that, or the whole cluster.
     namespace: Option<String>,
     /// `None`: fitted to the window.
@@ -304,6 +309,17 @@ impl RouteflowView {
             InputState::new(window, cx)
                 .placeholder("shop.example.com or https://shop.example.com/api/v1")
         });
+        let test_port =
+            cx.new(|cx| InputState::new(window, cx).placeholder("any (443, 9000, 5353…)"));
+        subscriptions.push(cx.subscribe_in(
+            &test_port,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_test(window, cx);
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &test_input,
             window,
@@ -335,6 +351,9 @@ impl RouteflowView {
             trace_query: None,
             test_open: false,
             test_input,
+            test_protocol: Protocol::Auto,
+            test_port,
+            test_error: None,
             namespace,
             scale: None,
             pan: [0.0, 0.0],
@@ -511,7 +530,7 @@ impl RouteflowView {
                 if let Some(collected) = &this.collected {
                     stats::apply(Arc::make_mut(&mut computed.graph), collected);
                 }
-                computed.retrace(this.trace_query.as_deref(), &this.layout_options());
+                computed.retrace(this.trace_query.as_ref(), &this.layout_options());
                 this.computed = Some(computed);
                 this.read_certs(cx);
                 this.start_stats(cx);
@@ -658,7 +677,7 @@ impl RouteflowView {
                                 (&mut this.computed, &this.collected)
                             {
                                 stats::apply(Arc::make_mut(&mut computed.graph), collected);
-                                computed.retrace(query.as_deref(), &options);
+                                computed.retrace(query.as_ref(), &options);
                             }
                             cx.notify();
                         })
@@ -697,13 +716,13 @@ impl RouteflowView {
         let options = self.layout_options();
         if let Some(computed) = &mut self.computed {
             computed.layout = Arc::new(layout_with(&computed.graph, &options));
-            computed.retrace(self.trace_query.as_deref(), &options);
+            computed.retrace(self.trace_query.as_ref(), &options);
         }
         self.fit(cx);
     }
 
     /// Asks which way a host name or URL goes: every namespace, only the paths that take it.
-    fn run_trace(&mut self, query: String, cx: &mut Context<Self>) {
+    fn run_trace(&mut self, query: TraceQuery, cx: &mut Context<Self>) {
         self.trace_query = Some(query);
         self.test_open = false;
         self.selected = None;
@@ -711,7 +730,7 @@ impl RouteflowView {
         if self.start == Start::Namespace(None) {
             let options = self.layout_options();
             if let Some(computed) = &mut self.computed {
-                computed.retrace(self.trace_query.as_deref(), &options);
+                computed.retrace(self.trace_query.as_ref(), &options);
             }
             self.fit(cx);
         } else {
@@ -743,11 +762,34 @@ impl RouteflowView {
     }
 
     fn submit_test(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let text = self.test_input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        let text = self.test_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
             return;
         }
-        self.run_trace(text.trim().to_string(), cx);
+        let port_text = self.test_port.read(cx).value().trim().to_string();
+        let port = if port_text.is_empty() {
+            None
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(port) if port > 0 => Some(port),
+                _ => {
+                    self.test_error = Some(format!("{port_text} isn't a port (1 to 65535)."));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.test_error = None;
+        self.run_trace(
+            TraceQuery {
+                text,
+                options: TraceOptions {
+                    protocol: self.test_protocol,
+                    port,
+                },
+            },
+            cx,
+        );
     }
 
     /// The route flow of the namespace, or of every namespace.
@@ -1847,7 +1889,7 @@ impl RouteflowView {
         let request = trace
             .request
             .as_ref()
-            .map(|r| format!("{}{}", r.host, r.path))
+            .map(|r| r.describe())
             .unwrap_or_default();
         let serving: Vec<_> = trace.serving().collect();
         let worst = serving
@@ -1973,9 +2015,10 @@ impl RouteflowView {
                 }
             })
             .child(div().text_size(u(12.5)).text_color(colors.text_dim).child(
-                "A host name or a URL, with a path if you like. It is looked up in every \
-                         namespace: which Ingress, Route or Gateway API route takes it, and \
-                         where the traffic goes from there.",
+                "A host name or a URL, with a path if you like (a gRPC method is \
+                         /package.Service/Method). It is looked up in every namespace: which \
+                         Ingress, Route or Gateway API route takes it, and where the traffic \
+                         goes from there.",
             ))
             .child(
                 div()
@@ -1989,6 +2032,60 @@ impl RouteflowView {
                     .border_color(colors.border)
                     .font_family(fonts::MONO)
                     .child(Input::new(&self.test_input).appearance(false)),
+            )
+            .child(
+                h_flex()
+                    .gap(u(10.0))
+                    .child(
+                        div()
+                            .w(u(70.0))
+                            .text_size(u(12.0))
+                            .text_color(colors.text_dim)
+                            .child("Protocol"),
+                    )
+                    .child(Segmented::new().children(Protocol::ALL.map(|protocol| {
+                        Segment::new(
+                            SharedString::from(format!("rf-proto-{}", protocol.label())),
+                            protocol.label(),
+                        )
+                        .selected(self.test_protocol == protocol)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.test_protocol = protocol;
+                            cx.notify();
+                        }))
+                    }))),
+            )
+            .child(
+                h_flex()
+                    .gap(u(10.0))
+                    .child(
+                        div()
+                            .w(u(70.0))
+                            .text_size(u(12.0))
+                            .text_color(colors.text_dim)
+                            .child("Port"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(u(30.0))
+                            .px(u(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(u(7.0))
+                            .bg(colors.input_background)
+                            .border_1()
+                            .border_color(colors.border)
+                            .font_family(fonts::MONO)
+                            .child(Input::new(&self.test_port).appearance(false)),
+                    ),
+            )
+            .child(
+                div().children(
+                    self.test_error
+                        .clone()
+                        .map(|error| div().text_size(u(12.0)).text_color(colors.red).child(error)),
+                ),
             )
             .footer(
                 Button::new("rf-test-cancel")
@@ -2418,7 +2515,13 @@ mod tests {
             layout: Arc::new(Layout::default()),
             trace: None,
         };
-        computed.retrace(Some("https://a.example.com/x"), &LayoutOptions::default());
+        computed.retrace(
+            Some(&TraceQuery {
+                text: "https://a.example.com/x".into(),
+                options: TraceOptions::default(),
+            }),
+            &LayoutOptions::default(),
+        );
         let (shown, layout) = computed.shown();
         assert_eq!(shown.nodes.len(), 3, "{:?}", shown.nodes.keys());
         assert!(shown.nodes.contains_key("svc/x/a") && !shown.nodes.contains_key("svc/x/b"));

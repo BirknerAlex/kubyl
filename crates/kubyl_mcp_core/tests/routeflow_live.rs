@@ -194,6 +194,39 @@ async fn a_url_is_followed_to_the_pods() {
     let text = flow(&context, json!({"url": "http://gw.example.test/"})).await;
     assert!(text.contains("Served by HTTPRoute shop/web"), "{text}");
     assert!(text.contains("BLOCKED by a network policy"), "{text}");
+    // Other protocols: gRPC by service and method, TCP by listener port.
+    let text = flow(
+        &context,
+        json!({"url": "grpcs://grpc.example.test/shop.Checkout/Pay"}),
+    )
+    .await;
+    assert!(text.contains("Served by GRPCRoute shop/grpc"), "{text}");
+    let text = flow(
+        &context,
+        json!({"url": "grpc.example.test/shop.Checkout/Pay", "protocol": "grpc"}),
+    )
+    .await;
+    assert!(text.contains("Served by GRPCRoute shop/grpc"), "{text}");
+    let text = flow(&context, json!({"url": "tcp://any.example.test:9000"})).await;
+    assert!(text.contains("Served by TCPRoute shop/tcp"), "{text}");
+    assert!(text.contains("-> Service shop/db"), "{text}");
+    let text = flow(
+        &context,
+        json!({"url": "db.example.test", "protocol": "tcp", "port": 9001}),
+    )
+    .await;
+    assert!(text.contains("listener tcp is on port 9000"), "{text}");
+    let out = tools::call(
+        &context,
+        "route_flow",
+        &json!({"url": "x.example.test", "protocol": "ftp"}),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("isn't a protocol"),
+        "{}",
+        out.text
+    );
     // Nothing claims this host.
     let text = flow(&context, json!({"url": "nobody.example.org"})).await;
     assert!(text.contains("Nothing claims the host"), "{text}");

@@ -25,7 +25,9 @@ pub use model::{
     PathRule, PodInfo, PolicyBadge, PolicyVerdict, Target, Weight, api_resource, kind_of_resource,
 };
 pub use text::to_text;
-pub use trace::{Trace, TraceMatch, to_text as trace_text, trace};
+pub use trace::{
+    Protocol, Trace, TraceMatch, TraceOptions, TraceQuery, to_text as trace_text, trace, trace_with,
+};
 
 #[cfg(test)]
 mod tests;

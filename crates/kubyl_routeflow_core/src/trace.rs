@@ -10,18 +10,106 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::{
-    EdgeKind, Graph, Health, Kind, NodeId, POLICY_BLOCKS, PathKind, PathRule, PolicyVerdict,
+    EdgeKind, Graph, Health, Kind, Node, NodeId, POLICY_BLOCKS, PathKind, PathRule, PolicyVerdict,
 };
+
+/// What kind of traffic is being asked about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    /// Whatever the URL says; a plain host is web traffic (HTTP and gRPC).
+    #[default]
+    Auto,
+    Http,
+    Grpc,
+    Tcp,
+    Udp,
+    /// TLS by server name (a TLSRoute), without looking inside.
+    Tls,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 6] = [
+        Protocol::Auto,
+        Protocol::Http,
+        Protocol::Grpc,
+        Protocol::Tcp,
+        Protocol::Udp,
+        Protocol::Tls,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Auto => "Auto",
+            Protocol::Http => "HTTP",
+            Protocol::Grpc => "gRPC",
+            Protocol::Tcp => "TCP",
+            Protocol::Udp => "UDP",
+            Protocol::Tls => "TLS",
+        }
+    }
+
+    /// `http`, `grpc`, `tcp`… (case doesn't matter).
+    pub fn from_word(word: &str) -> Option<Protocol> {
+        Some(match word.to_ascii_lowercase().as_str() {
+            "auto" | "" => Protocol::Auto,
+            "http" | "https" | "web" => Protocol::Http,
+            "grpc" | "grpcs" => Protocol::Grpc,
+            "tcp" => Protocol::Tcp,
+            "udp" => Protocol::Udp,
+            "tls" => Protocol::Tls,
+            _ => return None,
+        })
+    }
+}
+
+/// What the dialog (or the tool's arguments) adds to the text: both override what the URL says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceOptions {
+    pub protocol: Protocol,
+    pub port: Option<u16>,
+}
+
+/// The question: the text, and what to assume besides it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceQuery {
+    pub text: String,
+    pub options: TraceOptions,
+}
 
 /// A request, taken apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub scheme: String,
+    pub protocol: Protocol,
+    /// `Some(true)` for `https`, `grpcs`, `tls`; `Some(false)` for `http`, `grpc`; unknown
+    /// otherwise.
+    pub secure: Option<bool>,
     pub host: String,
+    pub port: Option<u16>,
     pub path: String,
 }
 
-/// Reads `shop.example.com`, `https://shop.example.com:8443/api/v1?x=1` and the like.
+impl Request {
+    /// `gRPC shop.example.com:8443/pkg.Service/Method`, as asked.
+    pub fn describe(&self) -> String {
+        let mut text = String::new();
+        if self.protocol != Protocol::Auto {
+            text.push_str(self.protocol.label());
+            text.push(' ');
+        }
+        text.push_str(&self.host);
+        if let Some(port) = self.port {
+            text.push_str(&format!(":{port}"));
+        }
+        if !matches!(self.protocol, Protocol::Tcp | Protocol::Udp) {
+            text.push_str(&self.path);
+        }
+        text
+    }
+}
+
+/// Reads `shop.example.com`, `https://shop.example.com:8443/api/v1?x=1`,
+/// `grpc://shop.example.com/pkg.Service/Method`, `tcp://db.example.com:5432` and the like.
 pub fn parse(input: &str) -> Result<Request, String> {
     let input = input.trim();
     if input.is_empty() {
@@ -35,12 +123,33 @@ pub fn parse(input: &str) -> Result<Request, String> {
     let (authority, tail) = rest.split_at(end);
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     // An IPv6 literal keeps its brackets; otherwise the port is cut off.
-    let host = if authority.starts_with('[') {
-        authority.to_string()
+    let (host, port) = if authority.starts_with('[') {
+        match authority.rsplit_once("]:") {
+            Some((host, port)) => (format!("{host}]"), port.parse::<u16>().ok()),
+            None => (authority.to_string(), None),
+        }
     } else {
-        authority.split(':').next().unwrap_or("").to_string()
-    }
-    .to_ascii_lowercase();
+        match authority.split_once(':') {
+            Some((host, port)) => (host.to_string(), port.parse::<u16>().ok()),
+            None => (authority.to_string(), None),
+        }
+    };
+    let host = host.to_ascii_lowercase();
+    let (protocol, secure) = match scheme.as_str() {
+        "" => (Protocol::Auto, None),
+        "http" | "ws" => (Protocol::Http, Some(false)),
+        "https" | "wss" => (Protocol::Http, Some(true)),
+        "grpc" => (Protocol::Grpc, Some(false)),
+        "grpcs" => (Protocol::Grpc, Some(true)),
+        "tcp" => (Protocol::Tcp, None),
+        "udp" => (Protocol::Udp, None),
+        "tls" => (Protocol::Tls, Some(true)),
+        other => {
+            return Err(format!(
+                "Unknown protocol {other}:// (use http, https, grpc, grpcs, tcp, udp or tls)."
+            ));
+        }
+    };
     if host.is_empty() {
         return Err("The URL has no host name.".into());
     }
@@ -50,7 +159,14 @@ pub fn parse(input: &str) -> Result<Request, String> {
         .filter(|p| !p.is_empty())
         .unwrap_or("/")
         .to_string();
-    Ok(Request { scheme, host, path })
+    Ok(Request {
+        scheme,
+        protocol,
+        secure,
+        host,
+        port,
+        path,
+    })
 }
 
 /// What a request finds in the graph.
@@ -113,7 +229,12 @@ struct Candidate {
 }
 
 pub fn trace(graph: &Graph, input: &str) -> Trace {
-    let request = match parse(input) {
+    trace_with(graph, input, &TraceOptions::default())
+}
+
+/// What the routes of the graph do with a request of this protocol (and port, when given).
+pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
+    let mut request = match parse(input) {
         Ok(r) => r,
         Err(e) => {
             return Trace {
@@ -122,6 +243,16 @@ pub fn trace(graph: &Graph, input: &str) -> Trace {
             };
         }
     };
+    if options.protocol != Protocol::Auto {
+        request.protocol = options.protocol;
+    }
+    if options.port.is_some() {
+        request.port = options.port;
+    }
+    // gRPC paths are `/<service>/<method>`.
+    if request.protocol == Protocol::Grpc && !request.path.starts_with('/') {
+        request.path.insert(0, '/');
+    }
     let mut out = Trace {
         request: Some(request.clone()),
         ..Trace::default()
@@ -131,6 +262,9 @@ pub fn trace(graph: &Graph, input: &str) -> Trace {
     // Rules whose host matches but whose path doesn't, for saying why nothing answers.
     let mut same_host: BTreeSet<String> = BTreeSet::new();
     let mut unsure: Vec<String> = Vec::new();
+    // Routes that take the host but not this protocol or port.
+    let mut other_protocol: BTreeSet<String> = BTreeSet::new();
+    let addressed_by_host = !matches!(request.protocol, Protocol::Tcp | Protocol::Udp);
     for edge in &graph.edges {
         if edge.kind != EdgeKind::Routes || edge.paths.is_empty() {
             continue;
@@ -184,9 +318,21 @@ pub fn trace(graph: &Graph, input: &str) -> Trace {
             }
         }
         for (pattern, way_in, group) in ways {
-            let Some(host_rank) = host_rank(&pattern, &request.host) else {
+            // TCP and UDP routes have no host; the listener's port is what is asked.
+            let Some(host_rank) = (if addressed_by_host {
+                host_rank(&pattern, &request.host)
+            } else {
+                Some(1)
+            }) else {
                 continue;
             };
+            if let Err(why) = way_ok(graph, route, way_in.as_deref(), &request) {
+                // A rule for any host says nothing about this one; only a named host is a claim.
+                if host_rank > 1 || !addressed_by_host {
+                    other_protocol.insert(why);
+                }
+                continue;
+            }
             let mut best: Option<(u8, usize, &PathRule)> = None;
             for rule in &edge.paths {
                 match path_rank(rule, &request.path) {
@@ -253,7 +399,17 @@ pub fn trace(graph: &Graph, input: &str) -> Trace {
     matches.dedup_by(|a, b| a.route == b.route && a.target == b.target && a.rule == b.rule);
     out.matches = matches;
 
-    if out.matches.is_empty() {
+    if out.matches.is_empty() && !other_protocol.is_empty() {
+        out.notes.push(format!(
+            "The host is claimed, but not for {}: {}.",
+            request.describe(),
+            other_protocol
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    } else if out.matches.is_empty() {
         let host_known = graph.nodes.values().any(|n| {
             n.kind == Kind::Entry && host_rank(&n.name, &request.host).is_some_and(|r| r > 1)
         });
@@ -272,6 +428,114 @@ pub fn trace(graph: &Graph, input: &str) -> Trace {
     unsure.dedup();
     out.notes.extend(unsure);
     out
+}
+
+/// What a route is, for deciding which protocol it takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// Ingress, OpenShift Route, HTTPRoute.
+    Http,
+    Grpc,
+    Tls,
+    Tcp,
+    Udp,
+}
+
+fn family_of(node: &Node) -> Option<Family> {
+    Some(match node.api_kind.as_str() {
+        "Ingress" | "Route" | "HTTPRoute" => Family::Http,
+        "GRPCRoute" => Family::Grpc,
+        "TLSRoute" => Family::Tls,
+        "TCPRoute" => Family::Tcp,
+        "UDPRoute" => Family::Udp,
+        _ => return None,
+    })
+}
+
+fn family_word(family: Family) -> &'static str {
+    match family {
+        Family::Http => "HTTP",
+        Family::Grpc => "gRPC",
+        Family::Tls => "TLS",
+        Family::Tcp => "TCP",
+        Family::Udp => "UDP",
+    }
+}
+
+/// Whether a route of this kind takes the request's protocol, and the way in (a Listener of the
+/// right protocol and port, or port 80 and 443 for an Ingress or Route) fits. `Err` says why not.
+fn way_ok(
+    graph: &Graph,
+    route: &Node,
+    way_in: Option<&str>,
+    request: &Request,
+) -> Result<(), String> {
+    let Some(family) = family_of(route) else {
+        return Ok(());
+    };
+    let takes = match request.protocol {
+        Protocol::Auto => {
+            matches!(family, Family::Http | Family::Grpc)
+                || (family == Family::Tls && request.secure == Some(true))
+        }
+        Protocol::Http => {
+            family == Family::Http || (family == Family::Tls && request.secure == Some(true))
+        }
+        Protocol::Grpc => family == Family::Grpc,
+        Protocol::Tcp => family == Family::Tcp,
+        Protocol::Udp => family == Family::Udp,
+        Protocol::Tls => family == Family::Tls,
+    };
+    if !takes {
+        return Err(format!(
+            "{} {} takes {} traffic",
+            route.api_kind_or_label(),
+            route.name,
+            family_word(family)
+        ));
+    }
+    match way_in.and_then(|id| graph.node(id)) {
+        Some(listener) if listener.kind == Kind::Listener => {
+            let fact = |key: &str| {
+                listener
+                    .facts
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("")
+            };
+            let protocol = fact("Protocol").to_ascii_uppercase();
+            let fits = match family {
+                Family::Tcp => matches!(protocol.as_str(), "TCP" | "TLS" | ""),
+                Family::Udp => matches!(protocol.as_str(), "UDP" | ""),
+                Family::Tls => matches!(protocol.as_str(), "TLS" | ""),
+                Family::Http | Family::Grpc => match request.secure {
+                    Some(true) => matches!(protocol.as_str(), "HTTPS" | ""),
+                    Some(false) => matches!(protocol.as_str(), "HTTP" | ""),
+                    None => matches!(protocol.as_str(), "HTTP" | "HTTPS" | ""),
+                },
+            };
+            if !fits {
+                return Err(format!("listener {} takes {protocol} only", listener.name));
+            }
+            if let (Some(wanted), Ok(port)) = (request.port, fact("Port").parse::<u16>())
+                && wanted != port
+            {
+                return Err(format!("listener {} is on port {port}", listener.name));
+            }
+            Ok(())
+        }
+        _ => match request.port {
+            None => Ok(()),
+            Some(80) if request.secure != Some(true) => Ok(()),
+            Some(443) if request.secure != Some(false) => Ok(()),
+            Some(port) => Err(format!(
+                "{} {} is served on ports 80 and 443, not {port}",
+                route.api_kind_or_label(),
+                route.name
+            )),
+        },
+    }
 }
 
 /// How well a host rule fits the request's host: 3 exact, 2 wildcard, 1 any host.
@@ -436,7 +700,7 @@ pub fn to_text(trace: &Trace, graph: &Graph) -> String {
     };
     let mut out = String::new();
     if let Some(r) = &trace.request {
-        let _ = writeln!(out, "Request: {}{}", r.host, r.path);
+        let _ = writeln!(out, "Request: {}", r.describe());
     }
     let serving: Vec<&TraceMatch> = trace.serving().collect();
     if serving.is_empty() {

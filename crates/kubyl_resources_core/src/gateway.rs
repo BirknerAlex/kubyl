@@ -490,14 +490,6 @@ fn path_match(m: &Value) -> PathMatch {
     if !method.is_empty() {
         condition.push(method.to_string());
     }
-    // GRPCRoute: `method: {service, method}`.
-    if let Some(grpc) = m.get("method").filter(|v| v.is_object()) {
-        condition.push(format!(
-            "gRPC {}/{}",
-            str_at(grpc, "/service"),
-            str_at(grpc, "/method")
-        ));
-    }
     for header in array_at(m, "/headers") {
         condition.push(format!(
             "header {}={}",
@@ -511,6 +503,22 @@ fn path_match(m: &Value) -> PathMatch {
             str_at(query, "/name"),
             str_at(query, "/value")
         ));
+    }
+    // GRPCRoute: `method: {service, method}` is the request path `/<service>/<method>`.
+    if let Some(grpc) = m.get("method").filter(|v| v.is_object()) {
+        let (service, method) = (str_at(grpc, "/service"), str_at(grpc, "/method"));
+        let regex = str_at(grpc, "/type") == "RegularExpression";
+        let (kind, value) = match (service, method) {
+            _ if regex => ("RegularExpression", format!("/{service}/{method}")),
+            ("", "") => ("", String::new()),
+            (s, "") => ("PathPrefix", format!("/{s}")),
+            (s, m) => ("Exact", format!("/{s}/{m}")),
+        };
+        return PathMatch {
+            kind: kind.to_string(),
+            value,
+            condition: condition.join(" · "),
+        };
     }
     let (kind, value) = match m.get("path") {
         Some(path) => (

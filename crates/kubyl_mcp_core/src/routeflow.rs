@@ -27,6 +27,8 @@ pub fn definitions() -> Vec<Value> {
                 "kind": {"type": "string", "description": "Ingress, Gateway, HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, Route (OpenShift), Service, Deployment, StatefulSet, DaemonSet, ReplicaSet, Pod, Secret or Certificate. Leave out to show a whole namespace."},
                 "name": {"type": "string", "description": "Name of the object (with `kind`)."},
                 "namespace": {"type": "string", "description": "Default: the namespace Kubyl shows; none shows every namespace."},
+                "protocol": {"type": "string", "description": "With `url`: auto (default; web traffic), http, grpc, tcp, udp or tls. A scheme in the URL (grpc://, tcp://, udp://, tls://) says the same."},
+                "port": {"type": "integer", "description": "With `url`: the port asked for (a Gateway listener's port; 80 and 443 for Ingresses and Routes). Leave out to ignore ports."},
                 "url": {"type": "string", "description": "A host name or URL (with a path) to look up in every namespace: which Ingress, Route or Gateway API route serves it, the path to the Pods, and what is wrong on it (including a blocking network policy). Other arguments are ignored."},
             },
             "required": [],
@@ -73,6 +75,26 @@ fn kind_named(word: &str) -> Option<&'static str> {
                 _ => return None,
             })
         })
+}
+
+/// `protocol` and `port` of the arguments.
+fn trace_options(args: &Value) -> Result<kubyl_routeflow_core::TraceOptions, String> {
+    let protocol = match str_arg(args, "protocol") {
+        Some(word) => kubyl_routeflow_core::Protocol::from_word(word).ok_or_else(|| {
+            format!("`{word}` isn't a protocol. Use auto, http, grpc, tcp, udp or tls.")
+        })?,
+        None => kubyl_routeflow_core::Protocol::Auto,
+    };
+    let port = match args.get("port") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .ok_or("`port` must be a number from 1 to 65535.")?,
+        ),
+    };
+    Ok(kubyl_routeflow_core::TraceOptions { protocol, port })
 }
 
 async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, String> {
@@ -191,7 +213,8 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
         stats::apply(&mut graph, &collected);
     }
     if let Some(url) = url {
-        let trace = kubyl_routeflow_core::trace(&graph, &url);
+        let options = trace_options(args)?;
+        let trace = kubyl_routeflow_core::trace_with(&graph, &url, &options);
         return Ok(kubyl_routeflow_core::trace_text(&trace, &graph));
     }
     Ok(to_text(&graph))
