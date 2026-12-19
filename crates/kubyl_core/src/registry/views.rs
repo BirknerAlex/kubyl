@@ -177,6 +177,8 @@ pub struct ViewRegistry {
     list_views: HashMap<(String, String), ViewKind>,
     /// Views that replace the generic details for an object of a kind.
     object_views: HashMap<(String, String), ViewKind>,
+    /// Views that exist once per window.
+    single: std::collections::HashSet<ViewKind>,
 }
 
 impl Global for ViewRegistry {}
@@ -196,6 +198,18 @@ impl ViewRegistry {
         {
             tracing::warn!(kind = kind.as_str(), "view factory replaced");
         }
+    }
+
+    /// Marks `kind` as a view that exists once: opening it again, for another cluster or
+    /// namespace, moves the open tab there instead of adding a second one (Security, Events,
+    /// Network flows, Prometheus, Cost, Route flow, the insight views of the sidebar).
+    pub fn register_single_instance(cx: &mut App, kind: ViewKind) {
+        cx.default_global::<Self>().single.insert(kind);
+    }
+
+    pub fn is_single_instance(cx: &App, kind: &ViewKind) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|r| r.single.contains(kind))
     }
 
     pub fn is_registered(cx: &App, kind: &ViewKind) -> bool {

@@ -69,6 +69,8 @@ pub fn init(cx: &mut App) {
         }
         Some(tab)
     });
+    ViewRegistry::register_single_instance(cx, ViewKind::Events);
+    ViewRegistry::register_single_instance(cx, ViewKind::Overview);
     ViewRegistry::register(cx, ViewKind::Events, |request, window, cx| {
         let target = target_or_active(request, cx)?;
         let target = ResourceRef::list(

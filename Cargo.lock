@@ -4830,6 +4830,7 @@ dependencies = [
  "kubyl_prometheus",
  "kubyl_pulses",
  "kubyl_resources",
+ "kubyl_routeflow",
  "kubyl_security",
  "kubyl_selfupdate",
  "kubyl_settings",
@@ -5626,6 +5627,7 @@ dependencies = [
  "kubyl_metrics_core",
  "kubyl_portforward_core",
  "kubyl_resources_core",
+ "kubyl_routeflow_core",
  "kubyl_settings_core",
  "kubyl_yaml_core",
  "parking_lot",
@@ -6056,6 +6058,39 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "kubyl_routeflow"
+version = "0.14.0"
+dependencies = [
+ "gpui",
+ "gpui-component",
+ "kubyl_core",
+ "kubyl_explorer",
+ "kubyl_kube",
+ "kubyl_metrics",
+ "kubyl_resources",
+ "kubyl_resources_core",
+ "kubyl_routeflow_core",
+ "kubyl_settings",
+ "kubyl_ui",
+ "serde_json",
+]
+
+[[package]]
+name = "kubyl_routeflow_core"
+version = "0.14.0"
+dependencies = [
+ "jiff 0.2.38",
+ "kubyl_base",
+ "kubyl_kubeconfig_core",
+ "kubyl_metrics_core",
+ "kubyl_resources_core",
+ "kubyl_settings_core",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

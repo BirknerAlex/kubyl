@@ -85,6 +85,7 @@ pub fn open(cluster: &ClusterId, tab: Option<Tab>, window: &mut Window, cx: &mut
 }
 
 pub(crate) fn init(cx: &mut App) {
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),

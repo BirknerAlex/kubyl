@@ -101,6 +101,7 @@ pub fn open(
 }
 
 pub(crate) fn init(cx: &mut App) {
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),

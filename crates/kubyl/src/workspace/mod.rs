@@ -348,12 +348,64 @@ impl Workspace {
     /// Opens `request` in the active pane (or activates the tab that already shows it, in the
     /// requested scope).
     pub fn open(&mut self, request: &ViewRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_single_instance(request, window, cx) {
+            return;
+        }
         let item = build_view(request, window, cx);
         self.active_pane
             .update(cx, |pane, cx| pane.add_item(item, true, window, cx));
         // The tab may have been active already and re-scoped: the title bar shows its scope.
         self.followed_tab = None;
         self.follow_active_tab(cx);
+    }
+
+    /// A view that exists once (see [`kubyl_core::ViewRegistry::register_single_instance`]) is
+    /// moved to what `request` asks for, in the tab it already has, wherever that is. Returns
+    /// whether there was such a tab.
+    fn move_single_instance(
+        &mut self,
+        request: &ViewRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !kubyl_core::ViewRegistry::is_single_instance(cx, &request.kind) {
+            return false;
+        }
+        let found = self.center.panes().into_iter().find_map(|pane| {
+            let index = pane.read(cx).items().iter().position(|item| {
+                item.view_request(cx)
+                    .is_some_and(|r| r.kind == request.kind)
+            })?;
+            Some((pane, index))
+        });
+        let Some((pane, index)) = found else {
+            return false;
+        };
+        let new = build_view(request, window, cx);
+        let same = pane.read(cx).items()[index].view_request(cx) == new.view_request(cx);
+        pane.update(cx, |pane, cx| {
+            pane.activate(index, true, window, cx);
+            if same {
+                // The same view: only brings it forward, and re-scopes a list's namespaces.
+                // `new` is never added, so no second tab can open.
+                if let Some(wanted) = new.scope_namespaces(cx) {
+                    let tab = &pane.items()[index];
+                    if tab
+                        .scope_namespaces(cx)
+                        .is_some_and(|current| current != wanted)
+                    {
+                        tab.set_scope_namespaces(wanted, window, cx);
+                    }
+                }
+            } else {
+                pane.replace_active(new, window, cx);
+            }
+        });
+        self.active_pane = pane;
+        self.followed_tab = None;
+        self.follow_active_tab(cx);
+        cx.notify();
+        true
     }
 
     /// The scope card, the pickers and recent scopes change the active tab's scope only: a list
@@ -390,8 +442,22 @@ impl Workspace {
                     self.followed_tab = None;
                     self.follow_active_tab(cx);
                 }
-                // Overview, Nodes, one object: the namespace new tabs start in.
-                _ => set_shown_namespace(namespaces, cx),
+                // Overview, Nodes, one object: the namespace new tabs start in. A view that
+                // exists once and shows a namespace moves to it.
+                _ => {
+                    set_shown_namespace(namespaces.clone(), cx);
+                    if let (Some(request), Some(mut target)) = (request, target)
+                        && target.name.is_none()
+                        && kubyl_core::ViewRegistry::is_single_instance(cx, &request.kind)
+                    {
+                        target.namespace = match namespaces.as_slice() {
+                            [one] => Some(one.clone()),
+                            _ => None,
+                        };
+                        let moved = ViewRequest::for_resource(request.kind, target);
+                        self.move_single_instance(&moved, window, cx);
+                    }
+                }
             }
             cx.notify();
             return;
@@ -1365,6 +1431,81 @@ mod tests {
                 workspace.open(&request, window, cx);
                 workspace.open(&request, window, cx);
                 assert_eq!(workspace.active_pane.read(cx).items().len(), 2);
+            })
+            .unwrap();
+    }
+
+    /// A tab that shows exactly what its request says.
+    struct Plain {
+        request: ViewRequest,
+        focus: gpui::FocusHandle,
+    }
+
+    impl Render for Plain {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl gpui::Focusable for Plain {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl kubyl_core::TabView for Plain {
+        fn tab_title(&self, _: &App) -> SharedString {
+            "plain".into()
+        }
+
+        fn view_request(&self, _: &App) -> Option<ViewRequest> {
+            Some(self.request.clone())
+        }
+    }
+
+    /// Security, Events, Route flow…: one tab, which moves to the cluster and namespace asked
+    /// for instead of a second tab opening.
+    #[gpui::test]
+    fn a_single_instance_view_moves_instead_of_opening_again(cx: &mut TestAppContext) {
+        use kubyl_core::{ClusterId, Gvr, ResourceRef, ViewKind, ViewRegistry};
+        let _dir = init(cx);
+        let kind = ViewKind::Custom("single".into());
+        cx.update(|cx| {
+            ViewRegistry::register(cx, kind.clone(), |request, _, cx| {
+                let request = request.clone();
+                Some(Box::new(cx.new(|cx| Plain {
+                    request,
+                    focus: cx.focus_handle(),
+                })))
+            });
+            ViewRegistry::register_single_instance(cx, kind.clone());
+        });
+        let window = open(cx, WorkspaceLayout::default());
+        let request = |cluster: &str, namespace: Option<&str>| {
+            ViewRequest::for_resource(
+                kind.clone(),
+                ResourceRef::list(
+                    ClusterId::new(cluster),
+                    Gvr::new("", "", ""),
+                    namespace.map(str::to_string),
+                ),
+            )
+        };
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.open(&request("a", None), window, cx);
+                let before = workspace.active_pane.read(cx).items().len();
+                workspace.open(&request("b", Some("shop")), window, cx);
+                workspace.open(&request("b", Some("blog")), window, cx);
+                let pane = workspace.active_pane.read(cx);
+                assert_eq!(pane.items().len(), before, "no second tab");
+                let target = pane
+                    .active_item()
+                    .and_then(|i| i.view_request(cx))
+                    .and_then(|r| r.target)
+                    .unwrap();
+                assert_eq!(target.cluster.as_str(), "b");
+                assert_eq!(target.namespace.as_deref(), Some("blog"));
             })
             .unwrap();
     }
