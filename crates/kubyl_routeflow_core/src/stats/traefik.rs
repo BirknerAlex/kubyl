@@ -146,8 +146,13 @@ fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
 fn gateway_service(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
     // A Service name can hold `-svc-` itself, so every `-svc-` is a possible start of
     // `<ns>-<service>`; only a complete match counts.
+    // Only after the Gateway part (`-gw-`): the route's own name may hold `-svc-` too.
+    let after_gateway = name.find("-gw-").unwrap_or(0);
     let mut found: Vec<&NodeId> = Vec::new();
-    for (at, marker) in name.match_indices("-svc-") {
+    for (at, marker) in name
+        .match_indices("-svc-")
+        .filter(|(at, _)| *at > after_gateway)
+    {
         let tail = &name[at + marker.len()..];
         let Some((service, index)) = tail.rsplit_once('-') else {
             continue;

@@ -624,11 +624,12 @@ fn path_rank(rule: &PathRule, path: &str) -> Option<(u8, usize)> {
                 .then_some((2, prefix.len()))
         }
         PathKind::Any => Some((1, 0)),
-        // `/pkg.Orders/Create`: the last of exactly two segments.
+        // `/pkg.Orders/Create`: the last of exactly two segments. Below any rule that names a
+        // service (a prefix `/pkg.Orders` is longer than 1), above a catch-all.
         PathKind::Method => {
             let mut parts = path.trim_start_matches('/').split('/');
             let (_, method, rest) = (parts.next(), parts.next(), parts.next());
-            (rest.is_none() && method == Some(rule.value.as_str())).then_some((3, 0))
+            (rest.is_none() && method == Some(rule.value.as_str())).then_some((2, 1))
         }
         PathKind::Regex => None,
     }
@@ -897,5 +898,12 @@ mod tests {
         assert!(path_rank(&method, "/pkg.Orders/Delete").is_none());
         assert!(path_rank(&method, "/Create").is_none());
         assert!(path_rank(&method, "/a/b/Create").is_none());
+        // A rule that names the service is more specific; a catch-all is less.
+        let service = PathRule::new(PathKind::Prefix, "/pkg.Orders");
+        assert!(
+            path_rank(&service, "/pkg.Orders/Create") > path_rank(&method, "/pkg.Orders/Create")
+        );
+        let all = PathRule::new(PathKind::Prefix, "/");
+        assert!(path_rank(&method, "/pkg.Orders/Create") > path_rank(&all, "/pkg.Orders/Create"));
     }
 }

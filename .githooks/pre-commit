@@ -26,7 +26,8 @@ cd "$root" || exit 0
 if [ -n "$KUBYL_HOOK_FILES" ]; then
   files=$KUBYL_HOOK_FILES
 else
-  files=$(git diff --cached --name-only --diff-filter=ACMR)
+  # quotePath off: a name like café.rs stays as it is, not "caf\303\251.rs".
+  files=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR)
 fi
 [ -n "$files" ] || exit 0
 
@@ -55,7 +56,8 @@ for f in $files; do
     Cargo.lock|rust-toolchain.toml|deny.toml|Cargo.toml) whole=1; manifests=1; continue ;;
     */Cargo.toml) manifests=1 ;;
     script/check-core-crates.sh) manifests=1 ;;
-    *.rs) [ -f "$f" ] && rs_files="$rs_files
+    # The index decides, not the working tree: a staged file may be gone from disk.
+    *.rs) rs_files="$rs_files
 $f" ;;
     *) continue ;;
   esac
@@ -77,17 +79,16 @@ fi
 # 1. Formatting of the staged content.
 if [ -n "$rs_files" ]; then
   bad=""
+  tmp=$(mktemp) || fail "can't create a temporary file" "check TMPDIR"
+  trap 'rm -f "$tmp"' EXIT
   IFS='
 '
   for f in $rs_files; do
     [ -n "$f" ] || continue
-    if [ -n "$KUBYL_HOOK_FILES" ]; then
-      rustfmt --check --edition 2024 --config skip_children=true "$f" >/dev/null 2>&1 || bad="$bad
+    if [ -n "$KUBYL_HOOK_FILES" ]; then cat "$f" >"$tmp"; else git show ":$f" >"$tmp"; fi
+    # Format the staged content and compare: rustfmt's exit status on stdin isn't a verdict.
+    rustfmt --edition 2024 --emit stdout <"$tmp" 2>/dev/null | cmp -s - "$tmp" || bad="$bad
   $f"
-    else
-      git show ":$f" | rustfmt --check --edition 2024 >/dev/null 2>&1 || bad="$bad
-  $f"
-    fi
   done
   IFS=$IFS_SAVE
   [ -z "$bad" ] || fail "not formatted:$bad" "cargo fmt --all   (then git add the files)"
@@ -98,13 +99,21 @@ scope="--workspace"
 if [ "$whole" = 0 ] && [ -n "$crates" ]; then
   all=""
   for c in $(printf '%s\n' "$crates" | sort -u); do
-    deps=$(cargo tree -i "$c" -e all --prefix none --offline 2>/dev/null |
-      sed -n 's/^\([A-Za-z0-9_-]*\) v[0-9][^ ]* .*/\1/p')
-    all="$all $c $deps"
+    # --locked: never rewrites Cargo.lock. A failure checks the whole workspace instead of
+    # silently checking nothing.
+    if tree=$(cargo tree -i "$c" -e all --prefix none --locked --offline 2>/dev/null); then
+      deps=$(printf '%s\n' "$tree" | sed -n 's/^\([A-Za-z0-9_-]*\) v[0-9][^ ]* .*/\1/p')
+      all="$all $c $deps"
+    else
+      all=""
+      break
+    fi
   done
-  pkgs=""
-  for c in $(printf '%s\n' $all | sort -u); do pkgs="$pkgs -p $c"; done
-  scope=$pkgs
+  if [ -n "$all" ]; then
+    pkgs=""
+    for c in $(printf '%s\n' $all | sort -u); do pkgs="$pkgs -p $c"; done
+    scope=$pkgs
+  fi
 elif [ "$whole" = 0 ]; then
   scope=""
 fi
@@ -116,8 +125,17 @@ if [ -n "$scope" ]; then
     fail "clippy found problems" "cargo clippy $scope --all-targets --locked -- -D warnings"
   echo "pre-commit: unit tests" >&2
   # shellcheck disable=SC2086
-  cargo test $scope --lib --bins --locked ||
-    fail "unit tests failed" "cargo test $scope --lib --bins --locked"
+  # --lib errors when none of the selected packages has a library (only `kubyl` changed).
+  if out=$(cargo test $scope --lib --locked 2>&1); then
+    printf '%s\n' "$out" >&2
+  else
+    case "$out" in
+      *"no library targets found"*) ;;
+      *) printf '%s\n' "$out" >&2; fail "unit tests failed" "cargo test $scope --lib --locked" ;;
+    esac
+  fi
+  cargo test $scope --bins --locked ||
+    fail "unit tests failed" "cargo test $scope --bins --locked"
 fi
 
 # 3. Dependency rules, when the manifests changed.
