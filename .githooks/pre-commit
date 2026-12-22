@@ -1,0 +1,135 @@
+#!/bin/sh
+# Pre-commit hook: the fast checks of CI (.github/workflows/ci.yml), so lint problems are
+# caught before they are committed. POSIX sh; runs under Git for Windows' bundled sh too.
+#
+# Runs, with the same flags as CI:
+#   - rustfmt check on the staged .rs files (their staged content), like `cargo fmt --all --check`
+#   - clippy `--all-targets --locked -- -D warnings` on the touched crates and their dependents
+#   - unit tests (`--lib --bins`) of those crates
+#   - script/check-core-crates.sh when a Cargo.toml / Cargo.lock / script changes
+#   - cargo deny `bans licenses sources` when Cargo.toml / Cargo.lock / deny.toml change
+#     (only if cargo-deny is installed; advisories need the network and are left to CI)
+# A change to Cargo.toml, Cargo.lock, rust-toolchain.toml or deny.toml checks the whole workspace.
+#
+# Not run here (too slow or needs more than a checkout): the three-OS matrix, integration and
+# live_* tests (clusters, web views), the cloud-provider feature build, release builds.
+#
+# Skip once: SKIP_HOOKS=1 git commit ...   or   git commit --no-verify
+# Dry run on a file list: KUBYL_HOOK_FILES="crates/x/src/lib.rs" .githooks/pre-commit
+# Install: script/install-hooks.sh (or script/install-hooks.ps1 on Windows).
+
+[ -n "$SKIP_HOOKS" ] && exit 0
+
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+
+if [ -n "$KUBYL_HOOK_FILES" ]; then
+  files=$KUBYL_HOOK_FILES
+else
+  files=$(git diff --cached --name-only --diff-filter=ACMR)
+fi
+[ -n "$files" ] || exit 0
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "pre-commit: cargo not found, checks skipped (CI will run them)" >&2
+  exit 0
+fi
+
+fail() {
+  echo "" >&2
+  echo "pre-commit: $1" >&2
+  echo "pre-commit: fix: $2" >&2
+  echo "pre-commit: skip once with SKIP_HOOKS=1 or git commit --no-verify" >&2
+  exit 1
+}
+
+rs_files=""
+crates=""
+whole=0
+manifests=0
+IFS_SAVE=$IFS
+IFS='
+'
+for f in $files; do
+  case "$f" in
+    Cargo.lock|rust-toolchain.toml|deny.toml|Cargo.toml) whole=1; manifests=1; continue ;;
+    */Cargo.toml) manifests=1 ;;
+    script/check-core-crates.sh) manifests=1 ;;
+    *.rs) [ -f "$f" ] && rs_files="$rs_files
+$f" ;;
+    *) continue ;;
+  esac
+  # Nearest crate: walk up from the file to a Cargo.toml.
+  d=$(dirname "$f")
+  while [ "$d" != "." ] && [ "$d" != "/" ] && [ ! -f "$d/Cargo.toml" ]; do d=$(dirname "$d"); done
+  if [ -f "$d/Cargo.toml" ] && [ "$d" != "." ]; then
+    name=$(sed -n 's/^name *= *"\(.*\)".*/\1/p' "$d/Cargo.toml" | head -n 1)
+    [ -n "$name" ] && crates="$crates
+$name"
+  fi
+done
+IFS=$IFS_SAVE
+
+if [ -z "$rs_files" ] && [ -z "$crates" ] && [ "$whole" = 0 ] && [ "$manifests" = 0 ]; then
+  exit 0
+fi
+
+# 1. Formatting of the staged content.
+if [ -n "$rs_files" ]; then
+  bad=""
+  IFS='
+'
+  for f in $rs_files; do
+    [ -n "$f" ] || continue
+    if [ -n "$KUBYL_HOOK_FILES" ]; then
+      rustfmt --check --edition 2024 --config skip_children=true "$f" >/dev/null 2>&1 || bad="$bad
+  $f"
+    else
+      git show ":$f" | rustfmt --check --edition 2024 >/dev/null 2>&1 || bad="$bad
+  $f"
+    fi
+  done
+  IFS=$IFS_SAVE
+  [ -z "$bad" ] || fail "not formatted:$bad" "cargo fmt --all   (then git add the files)"
+fi
+
+# 2. Which crates: the touched ones plus everything that depends on them.
+scope="--workspace"
+if [ "$whole" = 0 ] && [ -n "$crates" ]; then
+  all=""
+  for c in $(printf '%s\n' "$crates" | sort -u); do
+    deps=$(cargo tree -i "$c" -e all --prefix none --offline 2>/dev/null |
+      sed -n 's/^\([A-Za-z0-9_-]*\) v[0-9][^ ]* .*/\1/p')
+    all="$all $c $deps"
+  done
+  pkgs=""
+  for c in $(printf '%s\n' $all | sort -u); do pkgs="$pkgs -p $c"; done
+  scope=$pkgs
+elif [ "$whole" = 0 ]; then
+  scope=""
+fi
+
+if [ -n "$scope" ]; then
+  echo "pre-commit: clippy ($scope)" >&2
+  # shellcheck disable=SC2086
+  cargo clippy $scope --all-targets --locked -- -D warnings ||
+    fail "clippy found problems" "cargo clippy $scope --all-targets --locked -- -D warnings"
+  echo "pre-commit: unit tests" >&2
+  # shellcheck disable=SC2086
+  cargo test $scope --lib --bins --locked ||
+    fail "unit tests failed" "cargo test $scope --lib --bins --locked"
+fi
+
+# 3. Dependency rules, when the manifests changed.
+if [ "$manifests" = 1 ]; then
+  if [ -x script/check-core-crates.sh ] && command -v bash >/dev/null 2>&1; then
+    bash script/check-core-crates.sh >/dev/null ||
+      fail "a core crate depends on GPUI or the UI crates" "./script/check-core-crates.sh"
+  fi
+  if cargo deny --version >/dev/null 2>&1; then
+    cargo deny check bans licenses sources >/dev/null 2>&1 ||
+      fail "cargo-deny found problems" "cargo deny check bans licenses sources"
+  fi
+fi
+
+exit 0

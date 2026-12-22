@@ -136,6 +136,10 @@ cargo test --workspace
 cargo deny check
 ```
 
+Enable the pre-commit hook once with `script/install-hooks.sh` (`script/install-hooks.ps1` on
+Windows). It runs the fast CI checks (rustfmt, clippy `-D warnings`, unit tests) on the crates you
+touched and their dependents. Skip it once with `SKIP_HOOKS=1` or `git commit --no-verify`.
+
 Dev builds on macOS aren't signed with the provisioning profile the data protection keychain
 needs, so they trigger keychain prompts. Use a different credential store while developing:
 
