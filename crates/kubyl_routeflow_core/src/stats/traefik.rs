@@ -145,13 +145,13 @@ fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
 /// `-svc-`, without the backend index, is the Service; two Services that read alike are dropped.
 fn gateway_service(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
     // A Service name can hold `-svc-` itself, so every `-svc-` is a possible start of
-    // `<ns>-<service>`; only a complete match counts.
-    // Only after the Gateway part (`-gw-`): the route's own name may hold `-svc-` too.
-    let after_gateway = name.find("-gw-").unwrap_or(0);
+    // `<ns>-<service>`; only a complete match counts. The real marker follows the rule's
+    // 20-digit hex hash (`…-ep-websecure-0-b2118f0958145814ca4b-svc-…`, read from a k3s
+    // cluster running Traefik): a `-svc-` in a route or Service name doesn't.
     let mut found: Vec<&NodeId> = Vec::new();
     for (at, marker) in name
         .match_indices("-svc-")
-        .filter(|(at, _)| *at > after_gateway)
+        .filter(|(at, _)| follows_hash(&name[..*at]))
     {
         let tail = &name[at + marker.len()..];
         let Some((service, index)) = tail.rsplit_once('-') else {
@@ -170,6 +170,12 @@ fn gateway_service(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<Nod
         [id] => Some((*id).clone()),
         _ => None,
     }
+}
+
+/// Whether `head` ends in `-<20 hex digits>`: the hash Traefik puts before a backend's Service.
+fn follows_hash(head: &str) -> bool {
+    head.rsplit_once('-')
+        .is_some_and(|(_, h)| h.len() == 20 && h.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -270,21 +276,35 @@ mod tests {
     fn a_service_name_with_svc_in_it_is_matched_whole() {
         let web = "svc/shop/web-svc-other-api".to_string();
         let other = "svc/other/api".to_string();
-        let name = "httproute-shop-r-gw-x-svc-shop-web-svc-other-api-0";
+        let name = "httproute-shop-r-gw-shop-edge-ep-web-0-b2118f0958145814ca4b-svc-shop-web-svc-other-api-0";
         // Only the long reading exists: that Service.
         let one = [("shop", "web-svc-other-api", &web)];
         assert_eq!(gateway_service(name, &one), Some(web.clone()));
-        // Both readings exist: ambiguous, so neither gets the numbers.
+        // The hash marks where the Service starts, so a Service `other/api` doesn't compete.
         let both = [
             ("shop", "web-svc-other-api", &web),
             ("other", "api", &other),
         ];
-        assert_eq!(gateway_service(name, &both), None);
+        assert_eq!(gateway_service(name, &both), Some(web.clone()));
         // Only the short one exists, and the backend isn't for it.
         let short = [("other", "api", &other)];
         assert_eq!(
-            gateway_service("httproute-shop-r-gw-x-svc-other-api-0", &short),
+            gateway_service(
+                "httproute-shop-r-gw-shop-edge-ep-web-0-b2118f0958145814ca4b-svc-other-api-0",
+                &short
+            ),
             Some(other.clone())
         );
+    }
+
+    #[test]
+    fn the_name_read_from_a_real_traefik_is_matched() {
+        let id = "svc/fpsmeter/fpsmeter".to_string();
+        let services = [("fpsmeter", "fpsmeter", &id)];
+        let real = "httproute-fpsmeter-fpsmeter-gw-fpsmeter-fpsmeter-ep-websecure-0-b2118f0958145814ca4b-svc-fpsmeter-fpsmeter-0";
+        assert_eq!(gateway_service(real, &services), Some(id.clone()));
+        // A route named like a backend marker doesn't count.
+        let tricky = "httproute-a-x-svc-fpsmeter-fpsmeter-0-gw-a-b-ep-web-0-b2118f0958145814ca4b-svc-other-thing-0";
+        assert_eq!(gateway_service(tricky, &services), None);
     }
 }
