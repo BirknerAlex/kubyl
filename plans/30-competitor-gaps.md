@@ -33,12 +33,13 @@ From the four pages (what Kubyl lacks or only partly has) and the competitors' o
 | 2 | **Create resources**: templates for common kinds, then guided forms (Deployment, Service, ConfigMap, Ingress, CronJob, Secret) | Kubernetic | build, templates first |
 | 3 | **Jump to owner** key (`Shift-J` in the k9s preset) | k9s | build, small |
 | 4 | **Resource diagram**: namespace to workload to pod, interactive | Kubeli | build on `kubyl_xray_core` and the route-flow graph widgets |
-| 5 | **Interface languages** (German, Simplified Chinese) | Kubeli | decide: message catalog first, German as pilot |
+| 5 | **Interface languages** (German, Simplified Chinese) | Kubeli | **not now** (decided 2026-12-22: DevOps read English); maybe later |
 | 6 | **k9s config import**: aliases, hotkeys, plugins (k9s files are not read) | k9s | build aliases and hotkeys import; plugins see 7 |
-| 7 | **Custom actions / plugins**: run a command on a selected row with variables (k9s plugins, Lens extensions in spirit) | k9s, Lens | build as settings-defined actions, no extension API |
+| 7 | **Custom actions** (k9s plugins in spirit): run a command on a selected row with variables | k9s | build now, settings-defined |
+| 7b | **Plugin system**: third parties add views (sidebar entry with icon, table, details tab, actions) | Lens extensions | **later**, after 7; design below |
 | 8 | **Benchmark runner** for services (k9s `hey`) | k9s | skip: out of scope, say so on the page |
 | 9 | **Skins** | k9s | skip: Graphite and Paper only (design system, phase 27) |
-| 10 | **Tekton** Tasks and Pipelines | Kubernetic (Team) | decide: only on demand |
+| 10 | **Tekton** Tasks and Pipelines | Kubernetic (Team) | follow-up, after the tasks above (decided 2026-12-22) |
 | 11 | **Port-forward tray menu** | Kubeli (macOS) | decide: small, after the platform shell work |
 | 12 | **More agents out of the box** (OpenCode, Droid, others over ACP) | Kubeli | check they work over ACP, document, add presets |
 | 13 | **Browser UI / team edition with SSO** | Lens (Pro), Kubernetic (Team) | not in this repo; the page already says it is coming |
@@ -76,10 +77,8 @@ tab, command palette, k9s keymap, routes as a flow graph.
 - [ ] Core: a graph from objects the explorer caches (reuse `kubyl_xray_core::build` and the routeflow graph model, no new cluster reads)
 - [ ] View with pan, zoom, health colours, click to open details, namespace and kind filters; stays smooth at 2,000 nodes (cluster with many pods: collapse to ReplicaSet counts)
 
-### 5. Languages (decision, then pilot)
-- [ ] Decide: catalog format (Fluent or gettext-style), how GPUI strings are looked up, who translates; no string concatenation for sentences
-- [ ] Extract strings of one view as a spike; if it costs more than 2 days, defer
-- [ ] German pilot; setting `ui.language`; English stays the fallback for every missing key
+### 5. Languages
+- Not planned. English only; revisit if someone asks (decided 2026-12-22).
 
 ### 6. k9s migration
 - [ ] Import `aliases.yaml` (aliases to palette commands) and `hotkeys.yaml` (key to command) from `~/.config/k9s` on request: `App: Import k9s Configuration…`; shows what maps and what does not
@@ -88,7 +87,21 @@ tab, command palette, k9s keymap, routes as a flow graph.
 ### 7. Custom actions
 - [ ] Settings-defined actions per kind: name, command, arguments with `$NAME`, `$NAMESPACE`, `$CONTEXT`, `$KUBECONFIG`, shown in the row menu and palette
 - [ ] Runs in a terminal tab (phase 05) with the cluster's context; confirm dialog on production; never expands Secret data; documented in `docs/`
-- [ ] No extension API, no in-process plugins
+- [ ] No extension API in this task; plugins are 7b
+
+### 7b. Plugin system (later, design first)
+Decision to take before any code: **fixed contribution points, not free-form UI.** A plugin does not draw; it fills slots the host renders with its own components, so every plugin looks like Kubyl (design system, phase 27) and cannot break layout or steal input. Slots, all of which exist as registries already (`catalog::register_view_row`, `ViewRegistry`, details sections, `ActionRegistry`):
+- sidebar row (label, icon from a fixed set, where it goes), per cluster, with a `visible` rule (CRD present)
+- a **table view**: columns, rows, row status/tone, sort and filter, row menu; data from a Kubernetes query (kind, selector) or from the plugin
+- a **details tab or section** for given kinds: key/value blocks, a table, a chart, text, YAML, links to objects
+- **actions**: palette, row menu, toolbar, with confirm and production rules enforced by the host
+- settings schema (JSON Schema) rendered by the host
+When that is not enough (own layout, graphs like Route flow), start with a core-built view, not a plugin: more power means a bigger trust and API surface.
+- [ ] Transport: out of process, JSON over stdio (the pattern of ACP and MCP, already in the app), declarative manifest `plugin.toml` with name, version, capabilities, contribution points; WASM (wasmtime) only if sandboxing a downloaded plugin turns out to matter
+- [ ] Permissions: a plugin asks for the kinds it reads and the verbs it uses; the host runs them through the user's RBAC, never hands out the kubeconfig or tokens; Secret data never goes to a plugin
+- [ ] Distribution: a folder in the config dir first; no store
+- [ ] Versioned API (`plugin_api = 1`), unknown manifest keys ignored
+- [ ] A first-party plugin built the same way as proof (e.g. Tekton, task 10)
 
 ### 8. Smaller decisions
 - [ ] 10 Tekton: wait for a request; if built, read-only views of PipelineRuns and TaskRuns first
@@ -102,15 +115,15 @@ tab, command palette, k9s keymap, routes as a flow graph.
 ## Order
 
 0, then 1 and 3 (small, daily use), 6 and 7 (they decide whether k9s users stay), 2 (the biggest
-Kubernetic gap), 4, then 5 as a decision. 8 as requests come.
+Kubernetic gap), 4. Then 7b (plugins), and Tekton (10) as its first plugin. 8 as requests come.
 
 ## Definition of done
 
 The global definition of done in `plans/README.md`; a live check on kind per feature; the matching
 compare-page row updated; for UI work a mockup and a look in the running app.
 
-## Open questions
+## Decisions (2026-12-22)
 
-1. Languages: worth the maintenance for a one-person project, or later?
-2. Custom actions (7): is "run a command with variables" enough, or do you want a real plugin story?
-3. Tekton: skip until someone asks?
+1. Languages: no, maybe later.
+2. Plugin system: yes, later, with fixed contribution points (task 7b); custom actions (7) come first.
+3. Tekton: follow-up, ideally as the first plugin.
