@@ -144,16 +144,27 @@ fn node_of(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
 /// A Gateway API backend: `httproute-<ns>-<route>-gw-…-svc-<ns>-<service>-<index>`. What follows
 /// `-svc-`, without the backend index, is the Service; two Services that read alike are dropped.
 fn gateway_service(name: &str, services: &[(&str, &str, &NodeId)]) -> Option<NodeId> {
-    let (_, tail) = name.rsplit_once("-svc-")?;
-    let (service, index) = tail.rsplit_once('-')?;
-    if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+    // A Service name can hold `-svc-` itself, so every `-svc-` is a possible start of
+    // `<ns>-<service>`; only a complete match counts.
+    let mut found: Vec<&NodeId> = Vec::new();
+    for (at, marker) in name.match_indices("-svc-") {
+        let tail = &name[at + marker.len()..];
+        let Some((service, index)) = tail.rsplit_once('-') else {
+            continue;
+        };
+        if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        for (ns, svc, id) in services {
+            if format!("{ns}-{svc}") == service && !found.contains(id) {
+                found.push(id);
+            }
+        }
     }
-    let mut found = services
-        .iter()
-        .filter(|(ns, svc, _)| format!("{ns}-{svc}") == service);
-    let first = found.next()?;
-    found.next().is_none().then(|| first.2.clone())
+    match found.as_slice() {
+        [id] => Some((*id).clone()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +259,27 @@ mod tests {
         assert_eq!(stats["svc/shop/web-canary"].rps, 3.0);
         assert_eq!(stats.len(), 2);
         assert_eq!(stats["svc/shop/web"].scope, Scope::Service);
+    }
+
+    #[test]
+    fn a_service_name_with_svc_in_it_is_matched_whole() {
+        let web = "svc/shop/web-svc-other-api".to_string();
+        let other = "svc/other/api".to_string();
+        let name = "httproute-shop-r-gw-x-svc-shop-web-svc-other-api-0";
+        // Only the long reading exists: that Service.
+        let one = [("shop", "web-svc-other-api", &web)];
+        assert_eq!(gateway_service(name, &one), Some(web.clone()));
+        // Both readings exist: ambiguous, so neither gets the numbers.
+        let both = [
+            ("shop", "web-svc-other-api", &web),
+            ("other", "api", &other),
+        ];
+        assert_eq!(gateway_service(name, &both), None);
+        // Only the short one exists, and the backend isn't for it.
+        let short = [("other", "api", &other)];
+        assert_eq!(
+            gateway_service("httproute-shop-r-gw-x-svc-other-api-0", &short),
+            Some(other.clone())
+        );
     }
 }

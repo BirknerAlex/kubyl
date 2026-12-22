@@ -541,6 +541,7 @@ impl<'a> Builder<'a> {
                         "" => PathKind::Any,
                         "Exact" => PathKind::Exact,
                         "PathPrefix" => PathKind::Prefix,
+                        "Method" => PathKind::Method,
                         _ => PathKind::Regex,
                     };
                     PathRule {
@@ -689,7 +690,13 @@ impl<'a> Builder<'a> {
             let raw = raw_listeners
                 .iter()
                 .find(|l| str_at(l, "/name") == listener.name);
-            if listener_takes(listener, raw, route, &parent.namespace) {
+            if listener_takes(
+                listener,
+                raw,
+                route,
+                &parent.namespace,
+                crate::policy::namespace_labels(self.inputs, &route.namespace).as_ref(),
+            ) {
                 targets.push(listener.name.as_str());
             }
         }
@@ -718,26 +725,28 @@ impl<'a> Builder<'a> {
                 .find(|l| l.name == listener)
                 .map(|l| l.hostname.clone())
                 .unwrap_or_default();
-            let hosts: Vec<String> = if route.hostnames.is_empty() {
-                vec![listener_host]
+            let (hosts, rank_hosts): (Vec<String>, Vec<String>) = if route.hostnames.is_empty() {
+                (vec![listener_host], Vec::new())
             } else {
                 // Only the names both accept: `*.example.com` on a Listener for
-                // `shop.example.com` is `shop.example.com`.
+                // `shop.example.com` is `shop.example.com`. The route's own name stays
+                // behind it, because an exact route name beats a wildcard one.
                 route
                     .hostnames
                     .iter()
                     .filter_map(|h| {
                         if listener_host.is_empty() {
-                            Some(h.clone())
+                            Some((h.clone(), h.clone()))
                         } else {
-                            hostname_intersection(&listener_host, h)
+                            hostname_intersection(&listener_host, h).map(|i| (i, h.clone()))
                         }
                     })
-                    .collect()
+                    .unzip()
             };
             let mut edge = Edge::new(&lid, route_id, EdgeKind::Routes)
                 .label(label.clone())
-                .hosts(hosts);
+                .hosts(hosts)
+                .rank_hosts(rank_hosts);
             if let Some(reason) = &refused {
                 edge = edge.broken(reason.clone());
             }
@@ -1696,6 +1705,7 @@ fn listener_takes(
     raw: Option<&Value>,
     route: &Route,
     gateway_ns: &str,
+    namespace_labels: Option<&crate::policy::Labels>,
 ) -> bool {
     let protocol_ok = match route.kind.as_str() {
         "HTTPRoute" | "GRPCRoute" => matches!(listener.protocol.as_str(), "HTTP" | "HTTPS"),
@@ -1716,9 +1726,16 @@ fn listener_takes(
     {
         return false;
     }
-    // Same namespace by default; All and Selector allow others (a selector can't be checked
-    // without the namespace's labels, so it counts as allowed).
+    // Same namespace by default; All allows others; Selector asks the Namespace's labels, and
+    // counts as allowed while those aren't known (the controller's status then decides).
     if listener.allowed_namespaces == "Same" && route.namespace != gateway_ns {
+        return false;
+    }
+    if listener.allowed_namespaces == "Selector"
+        && let Some(selector) = raw.and_then(|l| l.pointer("/allowedRoutes/namespaces/selector"))
+        && let Some(labels) = namespace_labels
+        && !crate::policy::selector_matches(selector, labels)
+    {
         return false;
     }
     if !listener.hostname.is_empty() && !route.hostnames.is_empty() {

@@ -236,6 +236,16 @@ async fn route_flow(context: &ToolContext, args: &Value) -> Result<String, Strin
     Ok(to_text(&graph))
 }
 
+/// A failed Secret read: a refusal, or another reason.
+fn lookup_failed(error: &str) -> CertLookup {
+    let lower = error.to_lowercase();
+    if lower.contains("forbidden") || lower.contains("403") || lower.contains("cannot get") {
+        CertLookup::Unreadable
+    } else {
+        CertLookup::Failed(error.chars().take(120).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,15 +266,5 @@ mod tests {
         assert_eq!(defs[0]["name"], "route_flow");
         assert_eq!(defs[0]["annotations"]["readOnlyHint"], true);
         assert_eq!(defs[0]["inputSchema"]["required"], json!([]));
-    }
-}
-
-/// A failed Secret read: a refusal, or another reason.
-fn lookup_failed(error: &str) -> CertLookup {
-    let lower = error.to_lowercase();
-    if lower.contains("forbidden") || lower.contains("403") || lower.contains("cannot get") {
-        CertLookup::Unreadable
-    } else {
-        CertLookup::Failed(error.chars().take(120).collect())
     }
 }

@@ -1811,3 +1811,93 @@ fn ingresses_and_routes_are_served_on_80_and_443() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_namespace_that_is_not_visible_is_unknown_not_empty() {
+    let mut inputs = shop_with_nginx();
+    // The controller's Namespace object isn't among the inputs.
+    inputs.namespaces = vec![namespace_object("shop")];
+    inputs.network_policies = vec![network_policy(
+        "by-label",
+        json!([{"from": [{"namespaceSelector": {"matchExpressions": [
+            {"key": "team", "operator": "NotIn", "values": ["restricted"]}]}}]}]),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure, "{}", to_text(&g));
+}
+
+#[test]
+fn cilium_l7_and_denies_stay_visible_without_default_deny() {
+    let selector = json!({"matchLabels": {"app": "web"}});
+    let mut inputs = shop_with_nginx();
+    // A deny that might match is the only policy.
+    inputs.cilium_policies = vec![cilium_policy(
+        "deny-cidr",
+        json!({"endpointSelector": selector, "ingressDeny": [{"fromCIDR": ["10.0.0.0/8"]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure, "{}", to_text(&g));
+    // L7 rules on the port of the Service, with default deny turned off.
+    inputs.cilium_policies = vec![cilium_policy(
+        "l7",
+        json!({"endpointSelector": selector, "enableDefaultDeny": {"ingress": false},
+               "ingress": [{"toPorts": [{"ports": [{"port": "8080"}],
+                   "rules": {"http": [{"method": "GET", "path": "/health"}]}}]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Unsure, "{}", to_text(&g));
+}
+
+#[test]
+fn cilium_l7_belongs_to_the_clause_of_its_port() {
+    let selector = json!({"matchLabels": {"app": "web"}});
+    let mut inputs = shop_with_nginx();
+    // 8080 is open; only 9090 is limited to GET /health.
+    inputs.cilium_policies = vec![cilium_policy(
+        "ports",
+        json!({"endpointSelector": selector, "ingress": [{"toPorts": [
+            {"ports": [{"port": "8080"}]},
+            {"ports": [{"port": "9090"}],
+             "rules": {"http": [{"method": "GET", "path": "/health"}]}}]}]}),
+    )];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    assert_eq!(badge(&g).verdict, PolicyVerdict::Allows, "{}", to_text(&g));
+}
+
+fn host_route(name: &str, host: &str, service: &str) -> (String, Arc<Value>) {
+    (
+        "HTTPRoute".into(),
+        arc(json!({
+            "metadata": {"namespace": "shop", "name": name},
+            "spec": {"parentRefs": [{"name": "edge", "namespace": "shop"}],
+                     "hostnames": [host],
+                     "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                                "backendRefs": [{"name": service, "port": 80}]}]},
+            "status": {"parents": [{"parentRef": {"name": "edge", "namespace": "shop"},
+                                    "conditions": [{"type": "Accepted", "status": "True"},
+                                                   {"type": "ResolvedRefs", "status": "True"}]}]}
+        })),
+    )
+}
+
+#[test]
+fn an_exact_route_host_beats_a_wildcard_one_behind_the_same_listener() {
+    let mut inputs = two_ingresses();
+    inputs.ingresses.clear();
+    inputs.gateway_classes = vec![envoy_class()];
+    inputs.gateways = vec![gateway(
+        "shop",
+        "edge",
+        json!([{"name": "http", "protocol": "HTTP", "port": 80, "hostname": "shop.example.com"}]),
+    )];
+    inputs.routes = vec![
+        host_route("any", "*.example.com", "web"),
+        host_route("exact", "shop.example.com", "api"),
+    ];
+    let g = build(&inputs, &Start::Namespace(None), &options());
+    let t = trace(&g, "http://shop.example.com/x");
+    assert_eq!(served(&t), ["svc/shop/api"], "{t:?}");
+    // The listener doesn't take other names of the wildcard.
+    let t = trace(&g, "http://blog.example.com/x");
+    assert!(served(&t).is_empty(), "{t:?}");
+}

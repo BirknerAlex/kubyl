@@ -302,6 +302,10 @@ pub struct Edge {
     /// Route. Empty when the host isn't decided here (a Gateway API route's hostnames sit on the
     /// edge from its Listener); `""` in the list means any host.
     pub hosts: Vec<String>,
+    /// For a Gateway API route: the route's own hostname behind each of `hosts` (same order),
+    /// which decides precedence between routes; `hosts` holds only the names the Listener also
+    /// accepts. Empty when `hosts` is what ranks.
+    pub rank_hosts: Vec<String>,
 }
 
 /// How a path rule compares with a request path.
@@ -310,6 +314,8 @@ pub enum PathKind {
     Exact,
     /// Whole path elements: `/api` takes `/api` and `/api/x`, not `/apix`.
     Prefix,
+    /// A gRPC method of any service: `/<service>/<method>` with this method.
+    Method,
     /// Can't be evaluated here.
     Regex,
     /// No path in the rule: every path.
@@ -354,6 +360,7 @@ impl Edge {
             rps: None,
             paths: Vec::new(),
             hosts: Vec::new(),
+            rank_hosts: Vec::new(),
         }
     }
 
@@ -364,6 +371,11 @@ impl Edge {
 
     pub fn hosts(mut self, hosts: Vec<String>) -> Self {
         self.hosts = hosts;
+        self
+    }
+
+    pub fn rank_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.rank_hosts = hosts;
         self
     }
 

@@ -292,7 +292,8 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
             continue;
         };
         // How the request gets to this route: through a host name, or through Listeners.
-        let mut ways: Vec<(String, Option<NodeId>, String)> = Vec::new();
+        // (host pattern, way in, group, the pattern that ranks it)
+        let mut ways: Vec<(String, Option<NodeId>, String, String)> = Vec::new();
         if !edge.hosts.is_empty() {
             let group = match route.kind {
                 Kind::Ingress => {
@@ -302,7 +303,7 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
             };
             for host in &edge.hosts {
                 let entry = format!("entry/{}", if host.is_empty() { "any host" } else { host });
-                ways.push((host.clone(), Some(entry), group.clone()));
+                ways.push((host.clone(), Some(entry), group.clone(), host.clone()));
             }
         } else {
             for into in graph
@@ -328,30 +329,41 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                     .find(|e| e.to == listener.id && e.kind == EdgeKind::Contains)
                     .map(|e| e.from.clone())
                     .unwrap_or_default();
-                for host in &into.hosts {
+                for (i, host) in into.hosts.iter().enumerate() {
+                    let ranked = into.rank_hosts.get(i).unwrap_or(host);
                     ways.push((
                         host.clone(),
                         Some(listener.id.clone()),
-                        format!("gateway:{gateway}"),
+                        format!("gateway:{gateway}/{}", listener.id),
+                        ranked.clone(),
                     ));
                 }
                 if into.hosts.is_empty() {
                     ways.push((
                         String::new(),
                         Some(listener.id.clone()),
-                        format!("gateway:{gateway}"),
+                        format!("gateway:{gateway}/{}", listener.id),
+                        String::new(),
                     ));
                 }
             }
         }
-        for (pattern, way_in, group) in ways {
+        for (pattern, way_in, group, ranked) in ways {
             // TCP and UDP routes have no host; the listener's port is what is asked.
-            let Some(host_rank) = (if addressed_by_host {
-                host_rank(&pattern, &request.host, route.kind == Kind::Ingress)
+            let single_label = route.kind == Kind::Ingress;
+            let Some(admitted) = (if addressed_by_host {
+                host_rank(&pattern, &request.host, single_label)
             } else {
                 Some(1)
             }) else {
                 continue;
+            };
+            // Precedence goes by the route's own host name, not the narrower one the Listener
+            // leaves of it.
+            let host_rank = if addressed_by_host {
+                host_rank_of(&ranked, &request.host, single_label).unwrap_or(admitted)
+            } else {
+                admitted
             };
             if let Err(why) = way_ok(graph, route, way_in.as_deref(), &request) {
                 // A rule for any host says nothing about this one; only a named host is a claim.
@@ -449,8 +461,13 @@ pub fn trace_with(graph: &Graph, input: &str, options: &TraceOptions) -> Trace {
                 .join("; ")
         ));
     } else if out.matches.is_empty() {
+        // An Ingress host is one label per `*`; an OpenShift Route's isn't.
         let host_known = graph.nodes.values().any(|n| {
-            n.kind == Kind::Entry && host_rank(&n.name, &request.host, false).is_some_and(|r| r > 1)
+            let for_ingress = graph.edges.iter().any(|e| {
+                e.from == n.id && graph.node(&e.to).is_some_and(|t| t.kind == Kind::Ingress)
+            });
+            n.kind == Kind::Entry
+                && host_rank(&n.name, &request.host, for_ingress).is_some_and(|r| r > 1)
         });
         out.notes.push(if same_host.is_empty() && !host_known {
             format!("Nothing claims the host {}.", request.host)
@@ -580,6 +597,10 @@ fn way_ok(
 /// How well a host rule fits the request's host: 3 exact, 2 wildcard, 1 any host.
 /// `single_label`: an Ingress wildcard stands for exactly one label (`*.example.com` is not
 /// `a.b.example.com`); a Gateway API one for one or more.
+fn host_rank_of(pattern: &str, host: &str, single_label: bool) -> Option<u8> {
+    host_rank(pattern, host, single_label)
+}
+
 fn host_rank(pattern: &str, host: &str, single_label: bool) -> Option<u8> {
     let pattern = pattern.to_ascii_lowercase();
     if pattern.is_empty() || pattern == "any host" || pattern == "*" {
@@ -603,6 +624,12 @@ fn path_rank(rule: &PathRule, path: &str) -> Option<(u8, usize)> {
                 .then_some((2, prefix.len()))
         }
         PathKind::Any => Some((1, 0)),
+        // `/pkg.Orders/Create`: the last of exactly two segments.
+        PathKind::Method => {
+            let mut parts = path.trim_start_matches('/').split('/');
+            let (_, method, rest) = (parts.next(), parts.next(), parts.next());
+            (rest.is_none() && method == Some(rule.value.as_str())).then_some((3, 0))
+        }
         PathKind::Regex => None,
     }
 }
@@ -611,6 +638,7 @@ fn describe(rule: &PathRule) -> String {
     match rule.kind {
         PathKind::Exact => format!("= {}", rule.value),
         PathKind::Prefix => rule.value.clone(),
+        PathKind::Method => format!("method {}", rule.value),
         PathKind::Regex => format!("~ {}", rule.value),
         PathKind::Any => "any path".into(),
     }
@@ -859,5 +887,15 @@ mod tests {
         assert!(path_rank(&prefix("/"), "/anything").is_some());
         assert!(path_rank(&PathRule::new(PathKind::Exact, "/a"), "/a/b").is_none());
         assert!(path_rank(&PathRule::new(PathKind::Regex, "/a.*"), "/a").is_none());
+    }
+
+    #[test]
+    fn a_grpc_method_matches_for_any_service() {
+        let method = PathRule::new(PathKind::Method, "Create");
+        assert!(path_rank(&method, "/pkg.Orders/Create").is_some());
+        assert!(path_rank(&method, "/pkg.Users/Create").is_some());
+        assert!(path_rank(&method, "/pkg.Orders/Delete").is_none());
+        assert!(path_rank(&method, "/Create").is_none());
+        assert!(path_rank(&method, "/a/b/Create").is_none());
     }
 }

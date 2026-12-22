@@ -15,7 +15,7 @@ use crate::model::{
     PolicyVerdict,
 };
 
-type Labels = BTreeMap<String, String>;
+pub(crate) type Labels = BTreeMap<String, String>;
 
 fn labels_at(v: &Value, pointer: &str) -> Labels {
     v.pointer(pointer)
@@ -137,6 +137,20 @@ enum PolicyKind {
 /// Adds what the policies say to every Pod group of the graph: a badge on the group, a problem
 /// when nothing lets the controller through, and the policies themselves as nodes under it
 /// (which the view draws on request).
+/// The labels of a Namespace, when its object is among the inputs (with the name label the API
+/// server sets).
+pub(crate) fn namespace_labels(inputs: &Inputs, name: &str) -> Option<Labels> {
+    let object = inputs
+        .namespaces
+        .iter()
+        .find(|n| text(n, "/metadata/name") == name)?;
+    let mut labels = labels_at(object, "/metadata/labels");
+    labels
+        .entry("kubernetes.io/metadata.name".into())
+        .or_insert_with(|| name.to_string());
+    Some(labels)
+}
+
 pub fn apply(graph: &mut Graph, inputs: &Inputs) {
     if inputs.network_policies.is_empty() && inputs.cilium_policies.is_empty() {
         return;
@@ -637,35 +651,70 @@ fn peer_matches(ctx: &Context, peer: &Value, policy_ns: &str, source: &Source) -
     };
     let namespace_selector = peer.get("namespaceSelector");
     let pod_selector = peer.get("podSelector");
-    // A selector on other labels than the name can't be judged for a Namespace that isn't
-    // visible.
-    let mut guessed = false;
-    let matched = pods.iter().any(|p| {
-        let ns_ok = match namespace_selector {
+    let mut matched = false;
+    // A Namespace that isn't visible has labels nobody knows: a selector on anything but the
+    // name label can't be judged for it (`NotIn` would accept the missing key).
+    let mut unknown = false;
+    for p in pods {
+        let namespace_ok = match namespace_selector {
             Some(sel) => match ctx.namespaces.get(&p.namespace) {
-                Some(labels) => selector_matches(sel, labels),
+                Some(labels) => Some(selector_matches(sel, labels)),
                 None => {
-                    if !selects_only_the_name(sel) {
-                        guessed = true;
+                    let name_only =
+                        Labels::from([(NAMESPACE_NAME.to_string(), p.namespace.clone())]);
+                    if !selector_matches(&name_part(sel), &name_only) {
+                        Some(false)
+                    } else if selects_only_the_name(sel) {
+                        Some(true)
+                    } else {
+                        None
                     }
-                    selector_matches(
-                        sel,
-                        &Labels::from([(
-                            "kubernetes.io/metadata.name".to_string(),
-                            p.namespace.clone(),
-                        )]),
-                    )
                 }
             },
             // Only a podSelector: the policy's own namespace.
-            None => p.namespace == policy_ns,
+            None => Some(p.namespace == policy_ns),
         };
-        ns_ok && pod_selector.is_none_or(|sel| selector_matches(sel, &p.labels))
-    });
-    if !matched && guessed {
-        return None;
+        if namespace_ok == Some(false)
+            || !pod_selector.is_none_or(|sel| selector_matches(sel, &p.labels))
+        {
+            continue;
+        }
+        match namespace_ok {
+            Some(_) => matched = true,
+            None => unknown = true,
+        }
     }
-    Some(matched)
+    if matched {
+        Some(true)
+    } else if unknown {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+const NAMESPACE_NAME: &str = "kubernetes.io/metadata.name";
+
+/// The part of a selector that looks at the name label every Namespace has.
+fn name_part(selector: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = selector.get("matchLabels").and_then(Value::as_object) {
+        let kept: serde_json::Map<String, Value> = m
+            .iter()
+            .filter(|(k, _)| k.as_str() == NAMESPACE_NAME)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        out.insert("matchLabels".into(), Value::Object(kept));
+    }
+    if let Some(l) = selector.get("matchExpressions").and_then(Value::as_array) {
+        let kept: Vec<Value> = l
+            .iter()
+            .filter(|e| e.get("key").and_then(Value::as_str) == Some(NAMESPACE_NAME))
+            .cloned()
+            .collect();
+        out.insert("matchExpressions".into(), Value::Array(kept));
+    }
+    Value::Object(out)
 }
 
 /// Whether a selector only looks at the name label every Namespace has.
@@ -794,11 +843,13 @@ fn cilium_policy(
             j.selecting.insert(policy.id.clone());
         }
         for rule in allow.into_iter().flatten() {
-            let (from_ok, from_unsure, l7) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
-            let (ports_ok, ports_unsure) = cilium_ports(rule.get("toPorts"), ports);
+            let (from_ok, from_unsure) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
+            let (ports_ok, ports_unsure, l7) = cilium_ports(rule.get("toPorts"), ports);
             if from_ok && ports_ok {
                 if l7 {
-                    // Only some requests (a method, a path) are let through.
+                    // Only some requests (a method, a path) are let through. The L7 proxy
+                    // enforces this also when default deny is off, so the policy counts.
+                    j.selecting.insert(policy.id.clone());
                     j.unsure.push("L7 rules");
                 } else {
                     j.allowed_by.insert(policy.id.clone());
@@ -808,12 +859,14 @@ fn cilium_policy(
             }
         }
         for rule in deny.into_iter().flatten() {
-            let (from_ok, from_unsure, _) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
-            let (ports_ok, ports_unsure) = cilium_ports(rule.get("toPorts"), ports);
+            let (from_ok, from_unsure) = cilium_rule(ctx, rule, policy_ns, source, &pod_labels);
+            let (ports_ok, ports_unsure, _) = cilium_ports(rule.get("toPorts"), ports);
             if from_ok && ports_ok {
                 j.selecting.insert(policy.id.clone());
                 j.denied_by.insert(policy.id.clone());
             } else if (from_ok || from_unsure) && (ports_ok || ports_unsure) {
+                // A deny that might match still shows, as unsure: not as a definite one.
+                j.selecting.insert(policy.id.clone());
                 j.deny_unsure = true;
                 j.unsure.push("CIDR, entity or L7 rules");
             }
@@ -821,20 +874,14 @@ fn cilium_policy(
     }
 }
 
-/// Whether a Cilium ingress rule covers the source: `(matches, unsure, has L7 rules)`.
+/// Whether a Cilium ingress rule covers the source: `(matches, unsure)`.
 fn cilium_rule(
     ctx: &Context,
     rule: &Value,
     policy_ns: Option<&str>,
     source: &Source,
     pod_labels: &dyn Fn(&Labels, &str) -> Labels,
-) -> (bool, bool, bool) {
-    let l7 = rule
-        .get("toPorts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|p| p.get("rules").is_some());
+) -> (bool, bool) {
     let has = |key: &str| rule.get(key).is_some_and(|v| !v.is_null());
     let peers = [
         "fromEndpoints",
@@ -846,7 +893,7 @@ fn cilium_rule(
     ];
     if !peers.iter().any(|k| has(k)) {
         // Only `toPorts`: from anywhere.
-        return (true, false, l7);
+        return (true, false);
     }
     let mut matched = false;
     let mut unsure = ["fromCIDR", "fromCIDRSet", "fromRequires", "fromGroups"]
@@ -898,48 +945,71 @@ fn cilium_rule(
         }
     }
     let _ = ctx;
-    (matched, unsure && !matched, l7)
+    (matched, unsure && !matched)
 }
 
-fn cilium_ports(to_ports: Option<&Value>, ports: &[Port]) -> (bool, bool) {
+/// Whether a Cilium rule's `toPorts` let the target ports through:
+/// `(allowed, unsure, only some requests (L7 rules))`. The L7 flag belongs to the clause that
+/// matched the port, not to any other clause of the rule.
+fn cilium_ports(to_ports: Option<&Value>, ports: &[Port]) -> (bool, bool, bool) {
     let Some(list) = to_ports.and_then(Value::as_array).filter(|l| !l.is_empty()) else {
-        return (true, false);
+        return (true, false, false);
     };
     if ports.is_empty() {
-        return (false, true);
+        return (false, true, false);
     }
     let mut unsure = false;
+    let mut l7_match = false;
     for wanted in ports {
         for entry in list {
-            let declared = entry.get("ports").and_then(Value::as_array);
-            let Some(declared) = declared.filter(|d| !d.is_empty()) else {
-                return (true, false);
-            };
-            for port in declared {
-                let number = text(port, "/port");
-                let end = text(port, "/endPort");
-                match wanted {
-                    Port::Number(w) => match number.parse::<u32>() {
-                        Ok(start) => {
-                            let end = end.parse::<u32>().unwrap_or(start);
-                            if (start..=end).contains(w) {
-                                return (true, false);
+            let l7 = entry.get("rules").is_some_and(|v| !v.is_null());
+            let hit = match entry
+                .get("ports")
+                .and_then(Value::as_array)
+                .filter(|d| !d.is_empty())
+            {
+                // No ports named: every port.
+                None => true,
+                Some(declared) => declared.iter().any(|port| {
+                    let number = text(port, "/port");
+                    let end = text(port, "/endPort");
+                    match wanted {
+                        Port::Number(w) => match number.parse::<u32>() {
+                            Ok(start) => {
+                                let end = end.parse::<u32>().unwrap_or(start);
+                                (start..=end).contains(w)
+                            }
+                            // A named port.
+                            Err(_) => {
+                                unsure = true;
+                                false
+                            }
+                        },
+                        Port::Named(name) => {
+                            if number == *name {
+                                true
+                            } else {
+                                unsure = true;
+                                false
                             }
                         }
-                        // A named port.
-                        Err(_) => unsure = true,
-                    },
-                    Port::Named(name) => {
-                        if number == name {
-                            return (true, false);
-                        }
-                        unsure = true;
                     }
+                }),
+            };
+            if hit {
+                if l7 {
+                    l7_match = true;
+                } else {
+                    return (true, false, false);
                 }
             }
         }
     }
-    (false, unsure)
+    if l7_match {
+        (true, false, true)
+    } else {
+        (false, unsure, false)
+    }
 }
 
 /// The node of a policy.

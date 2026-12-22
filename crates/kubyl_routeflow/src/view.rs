@@ -261,8 +261,38 @@ fn narrow_policies(graph: &mut Graph, trace: &Trace) {
                         ),
                     );
                 }
+                // The panel lists what the policies say about the senders of this trace only.
+                let mut says: Vec<String> = own
+                    .iter()
+                    .filter_map(|s| match s.verdict {
+                        PolicyVerdict::Blocks => Some(format!("blocked from {}", s.name)),
+                        PolicyVerdict::Unsure => Some(format!("unsure for {}", s.name)),
+                        PolicyVerdict::Allows => Some(format!("allows {}", s.name)),
+                        PolicyVerdict::Open => None,
+                    })
+                    .collect();
+                says.sort();
+                says.dedup();
+                let sources: Vec<_> = own.into_iter().cloned().collect();
                 if let Some(p) = &mut node.policy {
                     p.verdict = verdict;
+                    p.sources = sources;
+                    if !says.is_empty() {
+                        p.text = format!(
+                            "{} {}: {}",
+                            p.policies,
+                            if p.policies == 1 {
+                                "policy"
+                            } else {
+                                "policies"
+                            },
+                            says.join(", ")
+                        );
+                    }
+                    let text = p.text.clone();
+                    if let Some(fact) = node.facts.iter_mut().find(|(k, _)| k == "Network policy") {
+                        fact.1 = text;
+                    }
                 }
             }
             None => node.policy = None,
@@ -735,6 +765,7 @@ impl RouteflowView {
                 this.update(cx, |this, cx| {
                     this.reading.remove(&key);
                     let failed = matches!(lookup, CertLookup::Failed(_));
+                    let failed_version = version.clone();
                     this.certs.insert(key.clone(), (version, lookup));
                     this.schedule(cx);
                     if failed {
@@ -744,8 +775,15 @@ impl RouteflowView {
                                 .timer(Duration::from_secs(20))
                                 .await;
                             this.update(cx, |this, cx| {
-                                this.certs.remove(&key);
-                                this.schedule(cx);
+                                // Only the failure this timer was started for: a newer
+                                // version's read may have succeeded since.
+                                let same = this.certs.get(&key).is_some_and(|(v, l)| {
+                                    *v == failed_version && matches!(l, CertLookup::Failed(_))
+                                });
+                                if same {
+                                    this.certs.remove(&key);
+                                    this.schedule(cx);
+                                }
                             })
                             .ok();
                         })
@@ -1548,10 +1586,13 @@ impl RouteflowView {
             })
     }
 
-    /// Whether any node in the graph has traffic numbers.
+    /// Whether the graph has traffic numbers, or a controller whose numbers are being read:
+    /// the window picker stays while a new window is collected (every node's figures are
+    /// cleared meanwhile).
     fn has_stats(&self) -> bool {
-        self.graph()
-            .is_some_and(|g| g.nodes.values().any(|n| n.stats.is_some()))
+        self.graph().is_some_and(|g| {
+            g.nodes.values().any(|n| n.stats.is_some()) || !stats::adapters_for(g).is_empty()
+        })
     }
 
     /// What the lines and shields mean, bottom left.

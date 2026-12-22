@@ -54,6 +54,7 @@ pub fn init(cx: &mut App) {
             // (only the namespace of that cluster: the one of another cluster isn't wanted here)
             let active = kubyl_core::ActiveContext::global(cx);
             if start == Start::Namespace(None)
+                && target.gvr.resource.is_empty()
                 && active
                     .cluster
                     .as_ref()
@@ -85,6 +86,10 @@ pub fn init(cx: &mut App) {
     );
     init_actions(cx);
 }
+
+/// The marker resource of a request that wants every namespace, as opposed to the sidebar row's
+/// (empty) one, which follows the picked namespace.
+const ALL_NAMESPACES: &str = "*";
 
 /// What the tab starts from: the named object, else the namespace (or the cluster).
 pub fn start_of(target: &ResourceRef) -> Start {
@@ -119,8 +124,16 @@ pub fn target_of(cluster: &ClusterId, start: &Start) -> ResourceRef {
             )
         }
         // The shape of the sidebar row's request, so the open tab is found again.
-        Start::Namespace(namespace) => {
-            ResourceRef::list(cluster.clone(), Gvr::new("", "", ""), namespace.clone())
+        // The sidebar row asks for the cluster with no resource at all and follows the
+        // namespace picked there; a tab that was cluster-wide on purpose says so with `*`, so a
+        // restored one keeps every namespace.
+        Start::Namespace(Some(namespace)) => ResourceRef::list(
+            cluster.clone(),
+            Gvr::new("", "", ""),
+            Some(namespace.clone()),
+        ),
+        Start::Namespace(None) => {
+            ResourceRef::list(cluster.clone(), Gvr::new("", "", ALL_NAMESPACES), None)
         }
     }
 }

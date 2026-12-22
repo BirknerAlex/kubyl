@@ -511,8 +511,8 @@ fn path_match(m: &Value) -> PathMatch {
         let (kind, value) = match (service, method) {
             _ if regex => ("RegularExpression", format!("/{service}/{method}")),
             ("", "") => ("", String::new()),
-            // A method for any service: only a pattern says that (shown as an alternative).
-            ("", m) => ("RegularExpression", format!("^/[^/]+/{m}$")),
+            // An exact method for any service (where the controller supports it).
+            ("", m) => ("Method", m.to_string()),
             (s, "") => ("PathPrefix", format!("/{s}")),
             (s, m) => ("Exact", format!("/{s}/{m}")),
         };
