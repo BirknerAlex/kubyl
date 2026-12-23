@@ -55,6 +55,9 @@ cargo deny check
 cargo run -p kubyl
 ```
 
+Pre-commit hook (`.githooks/pre-commit`, enable with `script/install-hooks.sh`): fmt on staged files,
+clippy `-D warnings` and unit tests for touched crates and their dependents. Don't bypass it; fix the cause.
+
 - Screenshots: `KUBYL_SCREENSHOT=out.png KUBYL_CONFIG_DIR=<tmp> cargo run -p kubyl --features screenshot`.
   To avoid showing real clusters, also set `HOME=<tmp>/home` (run the built binary, not
   `cargo run`, when overriding `HOME`) and `KUBYL_CREDENTIAL_STORE=memory`. A `state.json` in the

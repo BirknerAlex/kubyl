@@ -8,6 +8,7 @@
 //! - [`fixes`]: the small fixing tools (rollback, cordon, remove a Pod, CronJobs).
 //! - [`handler`]: [`handler::ToolsHandler`] puts the tools behind a server, for one cluster (an
 //!   agent thread) or for all of them (outside clients).
+//! - [`routeflow`]: `route_flow`, the graph from the client to the Pods.
 //! - [`inspect`]: the diagnosing tools (`diagnose_pod`, `related_resources`, rollouts, nodes).
 //! - [`net`]: `http_request` and `list_ports`, HTTP to anything a port-forward reaches.
 //! - [`gitops`]: Flux and Argo CD for agents (status; reconcile, refresh and sync).
@@ -29,6 +30,7 @@ pub mod helm;
 pub mod hub;
 pub mod inspect;
 pub mod net;
+pub mod routeflow;
 pub mod rpc;
 pub mod server;
 pub mod settings;

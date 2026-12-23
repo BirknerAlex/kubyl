@@ -293,8 +293,20 @@ pub struct Rule {
     pub name: String,
     /// `PathPrefix /api · header x-canary=true`, `GET Exact /healthz`, `shop.Checkout/Pay`.
     pub matches: Vec<String>,
+    /// The path of each match, for deciding which rule a request falls under.
+    pub paths: Vec<PathMatch>,
     pub filters: Vec<String>,
     pub backends: Vec<Backend>,
+}
+
+/// The path part of one match of a rule.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathMatch {
+    /// `Exact`, `PathPrefix`, `RegularExpression`; empty when the match has no path.
+    pub kind: String,
+    pub value: String,
+    /// Whatever else the match needs (`GET`, `header x=y`, `query a=b`); empty when nothing.
+    pub condition: String,
 }
 
 /// What a controller reports for one parent.
@@ -352,6 +364,15 @@ impl Route {
                 .map(|r| Rule {
                     name: str_at(r, "/name").to_string(),
                     matches: array_at(r, "/matches").iter().map(route_match).collect(),
+                    paths: {
+                        let matches = array_at(r, "/matches");
+                        // A rule without matches takes every request.
+                        if matches.is_empty() {
+                            vec![PathMatch::default()]
+                        } else {
+                            matches.iter().map(path_match).collect()
+                        }
+                    },
                     filters: array_at(r, "/filters")
                         .iter()
                         .map(|f| str_at(f, "/type").to_string())
@@ -460,6 +481,62 @@ impl Route {
         self.backends()
             .filter(|b| b.is_service() && b.namespace == namespace && b.name == name)
             .collect()
+    }
+}
+
+fn path_match(m: &Value) -> PathMatch {
+    let mut condition = Vec::new();
+    let method = str_at(m, "/method");
+    if !method.is_empty() {
+        condition.push(method.to_string());
+    }
+    for header in array_at(m, "/headers") {
+        condition.push(format!(
+            "header {}={}",
+            str_at(header, "/name"),
+            str_at(header, "/value")
+        ));
+    }
+    for query in array_at(m, "/queryParams") {
+        condition.push(format!(
+            "query {}={}",
+            str_at(query, "/name"),
+            str_at(query, "/value")
+        ));
+    }
+    // GRPCRoute: `method: {service, method}` is the request path `/<service>/<method>`.
+    if let Some(grpc) = m.get("method").filter(|v| v.is_object()) {
+        let (service, method) = (str_at(grpc, "/service"), str_at(grpc, "/method"));
+        let regex = str_at(grpc, "/type") == "RegularExpression";
+        let (kind, value) = match (service, method) {
+            _ if regex => ("RegularExpression", format!("/{service}/{method}")),
+            ("", "") => ("", String::new()),
+            // An exact method for any service (where the controller supports it).
+            ("", m) => ("Method", m.to_string()),
+            (s, "") => ("PathPrefix", format!("/{s}")),
+            (s, m) => ("Exact", format!("/{s}/{m}")),
+        };
+        return PathMatch {
+            kind: kind.to_string(),
+            value,
+            condition: condition.join(" · "),
+        };
+    }
+    let (kind, value) = match m.get("path") {
+        Some(path) => (
+            match str_at(path, "/type") {
+                "" => "PathPrefix",
+                t => t,
+            }
+            .to_string(),
+            str_at(path, "/value").to_string(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    PathMatch {
+        kind,
+        value,
+        condition: condition.join(" · "),
     }
 }
 

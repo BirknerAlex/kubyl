@@ -47,6 +47,7 @@ pub fn init_with(live: bool, cx: &mut App) {
     Settings::register::<settings::CostSettings>(cx);
     service::CostService::install(live, cx);
     view::init(cx);
+    ViewRegistry::register_single_instance(cx, ViewKind::Custom(VIEW_KIND.into()));
     ViewRegistry::register(
         cx,
         ViewKind::Custom(VIEW_KIND.into()),
