@@ -15,6 +15,7 @@
 //! - A quiet stream checks every [`IDLE_CHECK`] that its pod instance is still the one it
 //!   follows, so a connection that hangs after its pod was replaced doesn't freeze the view.
 
+use crate::ansi::{self, AnsiSpan};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -93,7 +94,10 @@ pub struct RawLine {
     pub pod: String,
     pub container: String,
     pub timestamp: Option<Timestamp>,
+    /// Without terminal escapes.
     pub text: String,
+    /// What the escapes colored.
+    pub spans: Vec<AnsiSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -679,15 +683,20 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_FETCH_BYTES: i64 = 64 * 1024 * 1024;
 
 /// Cuts `text` to at most `max` bytes on a char boundary, marking the cut.
-fn truncate_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
+fn truncate_text(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        text.truncate(floor_char_boundary(&text, max));
+        text.push_str(" … [line truncated]");
     }
-    let mut end = max;
+    text
+}
+
+/// The last char boundary at or before `end`.
+fn floor_char_boundary(text: &str, mut end: usize) -> usize {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{} … [line truncated]", &text[..end])
+    end
 }
 
 /// Reads up to and including the next `\n` into `buf`, keeping at most `max` bytes of it and
@@ -721,11 +730,16 @@ fn parse_line(pod: &str, container: &str, bytes: &[u8]) -> RawLine {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_end_matches(['\n', '\r']);
     let (timestamp, text) = split_timestamp(text);
+    let (text, mut spans) = ansi::parse(text);
+    if text.len() > MAX_LINE_BYTES {
+        ansi::truncate(&mut spans, floor_char_boundary(&text, MAX_LINE_BYTES));
+    }
     RawLine {
         pod: pod.to_string(),
         container: container.to_string(),
         timestamp,
         text: truncate_text(text, MAX_LINE_BYTES),
+        spans,
     }
 }
 
@@ -1131,6 +1145,7 @@ mod tests {
             container: "c".into(),
             timestamp: ts.map(|t| t.parse().unwrap()),
             text: text.into(),
+            spans: Vec::new(),
         }
     }
 
@@ -1141,6 +1156,15 @@ mod tests {
         assert!(raw.text.len() < MAX_LINE_BYTES + 32);
         assert!(raw.text.ends_with("[line truncated]"));
         assert_eq!(parse_line("p", "c", b"short\n").text, "short");
+        // Colors are cut with the text they belong to.
+        let colored = format!(
+            "\x1b[31mERROR\x1b[0m {}\x1b[32mlate",
+            "x".repeat(MAX_LINE_BYTES)
+        );
+        let raw = parse_line("p", "c", colored.as_bytes());
+        assert!(raw.text.starts_with("ERROR x"));
+        assert_eq!(raw.spans.len(), 1);
+        assert_eq!(raw.spans[0].range, 0..5);
     }
 
     #[test]

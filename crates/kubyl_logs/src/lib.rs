@@ -17,7 +17,7 @@ pub mod line;
 pub mod sessions;
 pub mod view;
 
-pub use kubyl_logs_core::{histogram, json, level, ring, search, settings, stream, waiting};
+pub use kubyl_logs_core::{ansi, histogram, json, level, ring, search, settings, stream, waiting};
 
 use gpui::{App, AppContext as _, Window, actions};
 use kubyl_core::actions::OpenView;

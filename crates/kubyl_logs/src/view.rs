@@ -47,12 +47,15 @@ use kubyl_core::{
 use kubyl_explorer::log_request::PendingPreviousLogs;
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
+use kubyl_settings::Settings;
 use kubyl_ui::{
     ActiveColors, Button, Chip, Colors, EmptyState, FilterChip, Icon, IconButton, IconName,
     LiveIndicator, dropdown_button, fonts, h_flex, sizes, truncate_middle, u, v_flex, view_bar,
     vsep,
 };
+use kubyl_ui_core::Rgb;
 
+use crate::ansi::{AnsiColor, AnsiSpan};
 use crate::histogram::Histogram;
 use crate::json::{self, FieldFilter, Token};
 use crate::level::{LogLevel, detect_level, is_continuation};
@@ -520,7 +523,7 @@ impl LogsView {
         });
         let kind = kind_label(&target.gvr.resource);
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let settings = kubyl_settings::Settings::get::<LogsSettings>(cx).clone();
+        let settings = Settings::get::<LogsSettings>(cx).clone();
         let mut subscriptions = vec![cx.subscribe_in(
             &search_input,
             window,
@@ -625,6 +628,9 @@ impl LogsView {
             this.phase = Phase::Failed("nothing to show".into());
         }
         this.take_pending_search(window, cx);
+        // `logs.ansi_colors` applies to open views.
+        this._subscriptions
+            .push(cx.observe_global::<Settings>(|_, cx| cx.notify()));
         // An open view switches when asked for the previous instance (the crash card).
         this._subscriptions
             .push(cx.observe_global::<PendingPreviousLogs>(|this, cx| {
@@ -736,7 +742,7 @@ impl LogsView {
 
     /// Drops the lines and every derived structure (before a restart with new options).
     fn clear_lines(&mut self, cx: &mut Context<Self>) {
-        let capacity = kubyl_settings::Settings::get::<LogsSettings>(cx).ring_buffer_lines;
+        let capacity = Settings::get::<LogsSettings>(cx).ring_buffer_lines;
         self.ring = LogRingBuffer::new(capacity);
         self.level_counts = [0; LogLevel::ALL.len()];
         self.last_levels.clear();
@@ -1127,10 +1133,11 @@ impl LogsView {
         let search_match = self.search.as_ref().is_some_and(|s| s.matches(&raw.text));
         let passes_fields = !self.hidden_pods.contains(&pod)
             && self.field_filters.iter().all(|f| f.matches(&raw.text));
-        let (timestamp, text) = (raw.timestamp, raw.text);
-        let (seq, evicted) = self
-            .ring
-            .push_with(|seq| LogLine::with_level(seq, pod, container, timestamp, text, level));
+        let (timestamp, text, spans) = (raw.timestamp, raw.text, raw.spans);
+        let (seq, evicted) = self.ring.push_with(|seq| LogLine {
+            spans,
+            ..LogLine::with_level(seq, pod, container, timestamp, text, level)
+        });
         self.level_counts[level_index(level)] += 1;
         self.after_push(evicted);
         if self.active_levels[level_index(level)] && passes_fields {
@@ -1974,6 +1981,19 @@ impl LogsView {
         )
     }
 
+    /// The colors the program gave the line, unless `logs.ansi_colors` is off.
+    fn own_highlights(
+        &self,
+        line: &LogLine,
+        colors: &Colors,
+        cx: &App,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if line.spans.is_empty() || !Settings::get::<LogsSettings>(cx).ansi_colors {
+            return Vec::new();
+        }
+        ansi_highlights(&line.spans, colors)
+    }
+
     fn render_message(
         &self,
         line: &LogLine,
@@ -1997,7 +2017,11 @@ impl LogsView {
                     .collect();
                 (rendered.text, highlights, rendered.fields)
             }
-            None => (line.text.clone(), Vec::new(), Vec::new()),
+            None => (
+                line.text.clone(),
+                self.own_highlights(line, colors, cx),
+                Vec::new(),
+            ),
         };
         if let Some(search) = &self.search {
             // `mark` / `mark.cur`: a soft amber tint, the current match solid.
@@ -3048,6 +3072,60 @@ fn token_style(token: Token, colors: &Colors) -> HighlightStyle {
     }
 }
 
+/// The colors the program gave its own output, in the theme's.
+fn ansi_highlights(spans: &[AnsiSpan], colors: &Colors) -> Vec<(Range<usize>, HighlightStyle)> {
+    spans
+        .iter()
+        .map(|span| {
+            let style = HighlightStyle {
+                color: span.color.map(|color| ansi_color(color, colors)),
+                font_weight: span.bold.then_some(FontWeight::BOLD),
+                ..Default::default()
+            };
+            (span.range.clone(), style)
+        })
+        .collect()
+}
+
+/// The 16 named colors come from the theme. Exact ones (the 256-color cube, true color) are
+/// lifted until they read on the log's background: programs pick them for a dark terminal.
+fn ansi_color(color: AnsiColor, colors: &Colors) -> Hsla {
+    let (r, g, b) = match color {
+        AnsiColor::Indexed(index @ 0..16) => {
+            return match index {
+                0 | 8 => colors.text_faint,
+                1 | 9 => colors.red,
+                2 | 10 => colors.green,
+                3 | 11 => colors.yellow,
+                4 | 12 => colors.accent,
+                5 | 13 => colors.purple,
+                6 | 14 => colors.cyan,
+                _ => colors.text,
+            };
+        }
+        AnsiColor::Indexed(index @ 16..232) => {
+            let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            let index = index - 16;
+            (level(index / 36), level(index / 6 % 6), level(index % 6))
+        }
+        AnsiColor::Indexed(index) => {
+            let gray = 8 + 10 * (index - 232);
+            (gray, gray, gray)
+        }
+        AnsiColor::Rgb(r, g, b) => (r, g, b),
+    };
+    let background: gpui::Rgba = colors.background.into();
+    let color = Rgb::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+        .ensure_contrast(Rgb::new(background.r, background.g, background.b), 4.5);
+    gpui::Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: 1.0,
+    }
+    .into()
+}
+
 fn level_color(level: LogLevel, colors: &Colors) -> Hsla {
     match level {
         LogLevel::Error | LogLevel::Fatal => colors.red,
@@ -3508,12 +3586,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn program_colors_read_on_both_themes() {
+        for colors in [Colors::graphite(), Colors::paper()] {
+            assert_eq!(ansi_color(AnsiColor::Indexed(1), &colors), colors.red);
+            assert_eq!(ansi_color(AnsiColor::Indexed(10), &colors), colors.green);
+            let background: gpui::Rgba = colors.background.into();
+            let background = Rgb::new(background.r, background.g, background.b);
+            // Navy, pale yellow and a gray: each unreadable on one of the themes as it is.
+            for color in [
+                AnsiColor::Indexed(17),
+                AnsiColor::Rgb(255, 255, 200),
+                AnsiColor::Indexed(238),
+            ] {
+                let shown: gpui::Rgba = ansi_color(color, &colors).into();
+                let contrast = Rgb::new(shown.r, shown.g, shown.b).contrast(background);
+                assert!(contrast >= 4.4, "{color:?}: {contrast}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn ansi_colors_can_be_turned_off(cx: &mut gpui::TestAppContext) {
+        let (_dir, window) = open_view(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let (text, spans) = crate::ansi::parse("\x1b[31mERROR\x1b[0m boom");
+                let mut line = raw("p", &text);
+                line.spans = spans;
+                view.apply_events(vec![StreamEvent::Lines(vec![line])], cx);
+                let colors = Colors::graphite();
+                let highlights = |view: &LogsView, cx: &App| {
+                    let line = view.ring.iter().next().unwrap();
+                    assert_eq!(line.text, "ERROR boom");
+                    view.own_highlights(line, &colors, cx).len()
+                };
+                assert_eq!(highlights(view, cx), 1);
+                Settings::update::<LogsSettings>(cx, |logs| logs.ansi_colors = false);
+                assert_eq!(highlights(view, cx), 0);
+            })
+            .unwrap();
+    }
+
     fn raw(pod: &str, text: &str) -> RawLine {
         RawLine {
             pod: pod.into(),
             container: "app".into(),
             timestamp: None,
             text: text.into(),
+            spans: Vec::new(),
         }
     }
 
@@ -3525,7 +3646,7 @@ mod tests {
             kubyl_core::init(cx);
             kubyl_settings::init_with_dir(cx, dir.path());
             kubyl_ui::init(cx);
-            kubyl_settings::Settings::register::<LogsSettings>(cx);
+            Settings::register::<LogsSettings>(cx);
             SessionRegistry::install(cx);
         });
         let window = cx.add_window(|window, cx| LogsView::new(None, window, cx));
@@ -3760,6 +3881,7 @@ mod tests {
                                 container: "api".into(),
                                 timestamp: Some(jiff::Timestamp::now()),
                                 text,
+                                spans: Vec::new(),
                             }
                         })
                         .collect();
