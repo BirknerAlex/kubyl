@@ -775,8 +775,7 @@ async fn credentials(
             let cluster = cluster_of(kube, info).and_then(|c| ExecAuthCluster::try_from(c).ok());
             let auth = ExecAuth::new(info.name.clone(), exec_config, cluster);
             // A test always runs the plugin, like kubectl would (nothing cached).
-            auth.invalidate().await;
-            match auth.credential().await {
+            match auth.test().await {
                 Ok(exec::Credential::Token(token)) => {
                     let expires = auth
                         .expires_at()
@@ -917,7 +916,7 @@ async fn credentials(
         }
     }
 
-    let built = match client::build(info, Arc::new(kube.clone()), &input.secrets).await {
+    let built = match client::build(info, Arc::new(kube.clone()), &input.secrets, true).await {
         Ok(built) => built,
         Err(err) => {
             let (message, stderr) = describe_connect(&err);
@@ -1037,6 +1036,7 @@ fn describe_connect(err: &ConnectError) -> (String, Option<String>) {
     match err {
         ConnectError::Auth { message, detail } => (message.clone(), detail.clone()),
         ConnectError::SignInRequired => ("sign-in required".into(), None),
+        ConnectError::Cancelled => ("the sign-in was cancelled".into(), None),
         ConnectError::Forbidden(m) => (format!("forbidden: {m}"), None),
         ConnectError::Unreachable(m) => (m.clone(), None),
         ConnectError::Config(m) => (format!("the kubeconfig can't be used: {m}"), None),

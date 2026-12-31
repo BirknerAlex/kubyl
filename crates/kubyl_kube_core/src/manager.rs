@@ -53,7 +53,8 @@ pub enum ConnectionState {
         /// `v1.33.1`.
         version: String,
     },
-    /// Credentials are missing or were rejected. `sign_in`: an OIDC sign-in fixes it.
+    /// Credentials are missing or were rejected. `sign_in`: an OIDC sign-in fixes it. Neither
+    /// `sign_in` nor `rejected`: the user cancelled an exec plugin's sign-in.
     AuthRequired {
         message: String,
         /// Exec plugin stderr.
@@ -73,6 +74,15 @@ pub enum ConnectionState {
 }
 
 impl ConnectionState {
+    fn sign_in_cancelled() -> Self {
+        ConnectionState::AuthRequired {
+            message: "Connect again to sign in.".into(),
+            detail: None,
+            sign_in: false,
+            rejected: false,
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
         matches!(self, ConnectionState::Connected { .. })
     }
@@ -90,6 +100,9 @@ impl ConnectionState {
                 rejected: false,
                 ..
             } => "Sign-in required".into(),
+            ConnectionState::AuthRequired {
+                rejected: false, ..
+            } => "Sign-in cancelled".into(),
             ConnectionState::AuthRequired { .. } => "Auth failed".into(),
             ConnectionState::Unreachable { .. } => "Unreachable".into(),
             ConnectionState::Forbidden(_) => "Forbidden".into(),
@@ -174,6 +187,15 @@ impl Default for Cluster {
 }
 
 impl Cluster {
+    /// Counts failures in a row. A sign-in the user cancelled isn't one: it gets no toast, and
+    /// the next real failure still does.
+    fn count_failure(&mut self, err: &ConnectError) {
+        self.failures = match err {
+            ConnectError::Cancelled => 0,
+            _ => self.failures + 1,
+        };
+    }
+
     /// The kube client, once connected.
     pub fn client(&self) -> Option<kube::Client> {
         self.client.as_ref().map(|c| c.client.clone())
@@ -658,7 +680,7 @@ impl ManagerCore {
         }
         for id in changed {
             tracing::info!(context = %id, "kubeconfig changed; reconnecting");
-            self.connect(&id, host);
+            self.reconnect(&id, host);
         }
         // Members and their namespaces may have changed.
         let ids: Vec<ClusterId> = self.clusters.keys().cloned().collect();
@@ -1054,9 +1076,18 @@ impl ManagerCore {
         }
     }
 
-    /// (Re)connects: builds a client, checks it, then starts discovery, watches and the health
-    /// ping.
+    /// (Re)connects because the user asked: builds a client, checks it, then starts discovery,
+    /// watches and the health ping.
     pub fn connect(&mut self, id: &ClusterId, host: &mut dyn Host<Self>) {
+        self.start_connection(id, true, host);
+    }
+
+    /// Connects again on Kubyl's own account, which doesn't repeat a sign-in the user cancelled.
+    fn reconnect(&mut self, id: &ClusterId, host: &mut dyn Host<Self>) {
+        self.start_connection(id, false, host);
+    }
+
+    fn start_connection(&mut self, id: &ClusterId, by_user: bool, host: &mut dyn Host<Self>) {
         let id = &self.resolve(id);
         let Some(info) = self.context(id).cloned() else {
             return;
@@ -1093,7 +1124,7 @@ impl ManagerCore {
         let task_info = info.clone();
         let credentials = self.credentials.clone();
         let connect = async move {
-            let built = client::build(&task_info, config, &credentials).await?;
+            let built = client::build(&task_info, config, &credentials, by_user).await?;
             let probe = match client::probe(&built.client).await {
                 // A cached exec token may have been revoked; run the plugin once more.
                 Err(ConnectError::Auth { .. })
@@ -1243,7 +1274,7 @@ impl ManagerCore {
         let Some(cluster) = self.current(id, generation) else {
             return;
         };
-        cluster.failures += 1;
+        cluster.count_failure(&err);
         let was_connected = cluster.state.is_connected();
         cluster.state = match &err {
             ConnectError::SignInRequired => ConnectionState::AuthRequired {
@@ -1252,6 +1283,7 @@ impl ManagerCore {
                 sign_in: true,
                 rejected: false,
             },
+            ConnectError::Cancelled => ConnectionState::sign_in_cancelled(),
             ConnectError::Auth { message, detail } => ConnectionState::AuthRequired {
                 message: message.clone(),
                 detail: detail.clone(),
@@ -1284,7 +1316,7 @@ impl ManagerCore {
                 ..
             } = &err
             {
-                message.push_str(&format!("\n{}", truncate(detail, 400)));
+                message.push_str(&format!("\n{}", shorten(detail, 400)));
             }
             host.toast(Notice::error(message).title(if was_connected {
                 "Connection lost"
@@ -1302,7 +1334,7 @@ impl ManagerCore {
                 let current = this.clusters.get(&this.key(&id)).map(|c| c.generation);
                 if current == Some(generation) {
                     // Replaces (and so cancels) this task; nothing runs after it.
-                    this.connect(&id, host);
+                    this.reconnect(&id, host);
                 }
             }));
         }
@@ -1352,7 +1384,7 @@ impl ManagerCore {
         let (client, rebuild_at) = (built.client.clone(), built.rebuild_at);
         if rebuild_at.is_some_and(|at| jiff::Timestamp::now() + Duration::from_secs(60) >= at) {
             // An exec client certificate is about to expire.
-            self.connect(id, host);
+            self.reconnect(id, host);
             return;
         }
         let task_id = id.clone();
@@ -1424,7 +1456,7 @@ impl ManagerCore {
                 let name = self.display_name(id);
                 let key = self.key(id);
                 let cluster = self.clusters.get_mut(&key).expect("checked above");
-                cluster.failures += 1;
+                cluster.count_failure(&err);
                 let first = cluster.failures == 1;
                 cluster.state = match &err {
                     ConnectError::SignInRequired => ConnectionState::AuthRequired {
@@ -1433,6 +1465,7 @@ impl ManagerCore {
                         sign_in: true,
                         rejected: false,
                     },
+                    ConnectError::Cancelled => ConnectionState::sign_in_cancelled(),
                     ConnectError::Auth { message, detail } => ConnectionState::AuthRequired {
                         message: message.clone(),
                         detail: detail.clone(),
@@ -1983,12 +2016,16 @@ fn backoff(failures: u32) -> Duration {
     (BACKOFF_START * factor).min(BACKOFF_MAX)
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        format!("{}…", text.chars().take(max).collect::<String>())
+/// At most `max` characters, leaving out the middle: a plugin's error starts with the reason and
+/// ends with what to do about it (Azure's `az login --scope …`).
+fn shorten(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
     }
+    let head: String = text.chars().take(max / 2).collect();
+    let tail: String = text.chars().skip(count - max / 2).collect();
+    format!("{head}…{tail}")
 }
 
 /// The namespaces of an entry's kubeconfig contexts (every member of a group).
@@ -2353,6 +2390,24 @@ mod tests {
             vec![file.parent().unwrap().to_path_buf(), folder.clone()]
         );
         assert!(relevant.contains(&file) && relevant.contains(&folder));
+    }
+
+    #[test]
+    fn shortened_errors_keep_the_reason_and_the_fix() {
+        assert_eq!(shorten("short", 10), "short");
+        let text = format!("AADSTS50173: {} az login --scope x", "é".repeat(500));
+        let short = shorten(&text, 100);
+        assert_eq!(short.chars().count(), 101);
+        assert!(short.starts_with("AADSTS50173") && short.ends_with("az login --scope x"));
+    }
+
+    #[test]
+    fn a_cancelled_sign_in_is_not_counted_as_a_failure() {
+        let mut cluster = Cluster::default();
+        cluster.count_failure(&ConnectError::Cancelled);
+        assert_eq!(cluster.failures, 0);
+        cluster.count_failure(&ConnectError::Unreachable("x".into()));
+        assert_eq!(cluster.failures, 1);
     }
 
     #[test]

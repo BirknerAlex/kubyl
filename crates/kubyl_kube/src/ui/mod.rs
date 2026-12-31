@@ -151,6 +151,13 @@ pub fn add_paths(paths: Vec<PathBuf>, cx: &mut App) {
 /// same kind there, other tabs open the cluster's Overview. An OIDC cluster without a valid
 /// session opens the sign-in modal (through [`crate::ConnectionEvent::SignInRequested`]).
 pub fn switch_to(id: &ClusterId, window: &mut Window, cx: &mut App) {
+    // Already the active one: there is nothing to switch, so nothing would connect it again after
+    // it failed or its sign-in was cancelled.
+    ConnectionManager::global(cx).update(cx, |m, cx| {
+        if m.active() == Some(id) {
+            m.ensure_connected(id, cx);
+        }
+    });
     window.dispatch_action(
         Box::new(ScopeActiveTab {
             cluster: id.clone(),

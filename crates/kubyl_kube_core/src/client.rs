@@ -35,6 +35,8 @@ pub enum ConnectError {
         message: String,
         detail: Option<String>,
     },
+    /// The user cancelled the sign-in of an exec plugin.
+    Cancelled,
     /// Authenticated, but not allowed to do even basic reads.
     Forbidden(String),
     /// Network, TLS or server errors.
@@ -48,6 +50,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::SignInRequired => f.write_str("sign-in required"),
             ConnectError::Auth { message, .. } => write!(f, "authentication failed: {message}"),
+            ConnectError::Cancelled => f.write_str("the sign-in was cancelled"),
             ConnectError::Forbidden(message) => write!(f, "forbidden: {message}"),
             ConnectError::Unreachable(message) => f.write_str(message),
             ConnectError::Config(message) => write!(f, "invalid kubeconfig: {message}"),
@@ -61,6 +64,7 @@ impl ConnectError {
         if let Some(auth) = AuthError::find(err) {
             return match auth {
                 AuthError::SignInRequired => ConnectError::SignInRequired,
+                AuthError::Cancelled => ConnectError::Cancelled,
                 AuthError::Exec { message, stderr } => ConnectError::Auth {
                     message: message.clone(),
                     detail: stderr.clone(),
@@ -119,11 +123,13 @@ pub struct BuiltClient {
 }
 
 /// Builds a client for `info` from its parsed kubeconfig. Runs exec plugins that return
-/// client certificates (they're needed for the TLS setup); token plugins run lazily.
+/// client certificates (they're needed for the TLS setup); token plugins run lazily. `by_user`:
+/// the user asked for this connection, so a sign-in they cancelled before may ask again.
 pub async fn build(
     info: &ContextInfo,
     kubeconfig: Arc<Kubeconfig>,
     store: &Credentials,
+    by_user: bool,
 ) -> Result<BuiltClient, ConnectError> {
     let options = KubeConfigOptions {
         context: Some(info.context.clone()),
@@ -186,6 +192,9 @@ pub async fn build(
                 .and_then(|c| c.cluster.as_ref())
                 .and_then(|c| ExecAuthCluster::try_from(c).ok());
             let auth = Arc::new(ExecAuth::new(info.name.clone(), exec_config, cluster));
+            if by_user {
+                auth.retry();
+            }
             match auth.credential().await {
                 Ok(exec::Credential::ClientCertificate { certificate, key }) => {
                     set_client_certificate(&mut config.auth_info, &certificate, &key);
@@ -254,6 +263,7 @@ impl ConnectError {
     fn from_auth(err: AuthError) -> Self {
         match err {
             AuthError::SignInRequired => ConnectError::SignInRequired,
+            AuthError::Cancelled => ConnectError::Cancelled,
             AuthError::Exec { message, stderr } => ConnectError::Auth {
                 message,
                 detail: stderr,
@@ -596,7 +606,12 @@ Z3lPxQKGPo1SKrMwSFLkpQOC7VYOF47/c1j7PhYl36GH07J3zyNj69OQ
         let token = |store: Credentials| {
             let config = loaded.configs[&info.file].clone();
             async move {
-                match build(info, config, &store).await.ok().unwrap().credentials {
+                match build(info, config, &store, true)
+                    .await
+                    .ok()
+                    .unwrap()
+                    .credentials
+                {
                     Some(CredentialSource::OpenShift(auth)) => auth.token().await,
                     _ => panic!("not an OpenShift context"),
                 }
@@ -647,6 +662,7 @@ Z3lPxQKGPo1SKrMwSFLkpQOC7VYOF47/c1j7PhYl36GH07J3zyNj69OQ
             dev,
             loaded.configs[&dev.file].clone(),
             &Credentials::default(),
+            true,
         )
         .await
         .ok()
@@ -659,6 +675,7 @@ Z3lPxQKGPo1SKrMwSFLkpQOC7VYOF47/c1j7PhYl36GH07J3zyNj69OQ
             oidc,
             loaded.configs[&oidc.file].clone(),
             &Credentials::default(),
+            true,
         )
         .await
         .ok()

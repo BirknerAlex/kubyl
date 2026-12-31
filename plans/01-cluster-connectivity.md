@@ -62,6 +62,38 @@ clusters can be connected at once.
 
 ## Handoff log
 
+### 2026-12-31: device-code sign-in of exec plugins (branch `fix/exec-device-code-sign-in`)
+- `az aks get-credentials` writes `kubelogin get-token --login devicecode` with
+  `interactiveMode: IfAvailable`. Its stderr (the page and the code) was captured but never shown:
+  the cluster sat on "Connecting…" until the 300 s timeout. Any plugin that prints a page and a
+  code (`auth::exec::device_prompt`, Azure and AWS SSO wording) now opens the exec prompt modal,
+  while connecting and when a token runs out later.
+- Everyone who needs a credential shares one plugin run (`Shared` in the slot, kept alive only by
+  its waiters). A sign-in that was cancelled or failed after asking is remembered until the user
+  connects again (`ExecAuth::retry`; `client::build` with `by_user`, not on automatic reconnects),
+  so neither open views nor other clusters with the same exec config bring the modal back.
+- A cancel isn't an error: `ConnectError::Cancelled`, "Sign-in cancelled" in the UI, no toast, not
+  counted in `failures`. Closing the modal any other way (its window, another view) cancels too.
+- Connection tests run the plugin with `ExecAuth::test`: a failed one leaves the credential of
+  clusters in use alone.
+- Plugins lead their own process group, killed with them (`kubelogin` starts `az`; Unix only).
+  Not when Kubyl runs from a terminal: there they may ask on `/dev/tty` and get Ctrl+C.
+  After the plugin exits its output is read for 2 s at most.
+- The sidebar no longer connects the active cluster a second time after its first attempt failed
+  (`connect_expanded`): it ran the plugin twice and brought a cancelled sign-in back.
+- "Connect & switch" on the active cluster connects it again (`ui::switch_to`); it did nothing after
+  a failed or cancelled connection.
+- Prompts close by dialog id: with two clusters signing in, `close_dialog` closed the other one.
+- Quitting stops running plugins (`exec::stop_all`). The runtime isn't dropped on quit, so
+  `kill_on_drop` never ran and a waiting plugin was left behind. Tests that run plugins hold
+  `PLUGINS`, since it kills those of other tests too.
+- The timeout error keeps the plugin's stderr, and the "Couldn't connect" toast shortens long
+  errors in the middle: Azure puts `az login --scope …` last.
+- Not done: other dialogs still use `close_dialog` when their work ends (`kubyl_argocd`,
+  `kubyl_alerts`, the OIDC and OpenShift sign-in), which closes this modal if it opened on top.
+- Not done: a button that runs the suggested `az login`; more of the login shell's environment
+  than `PATH` for plugins (`AZURE_CONFIG_DIR`, proxies).
+
 ### 2026-09-25: managing sources (branch `phase/01-kubeconfig-sources`)
 
 Gaps found in use: the Explorer's "+" (and its search button) said "not available in this build"
@@ -145,7 +177,8 @@ The Clusters tab is `ViewKind::Custom("clusters")` (`kubyl_kube::ui::clusters_vi
   `kubyl_ui`); `ClusterBadge.color` is filled, so it's a one-line change there.
 - Interactive exec plugins (`interactiveMode: Always`) get a prompt modal with their stderr and a
   stdin line input, not a real PTY; plugins that check `isatty` behave as non-interactive.
-  `IfAvailable` runs non-interactively.
+  `IfAvailable` runs non-interactively, but gets the modal once it asks for a device code (see
+  2026-12-31).
 - `NO_PROXY` supports hosts, domain suffixes, `*` and IPv4 CIDRs (no IPv6 CIDRs).
 - Prometheus candidates are only named (`monitoring.coreos.com`, OpenShift thanos-querier);
   phase 07 probes them. Gateway API presence is in `ClusterInfo.gateway_api` (not in

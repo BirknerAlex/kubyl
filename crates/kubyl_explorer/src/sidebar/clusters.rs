@@ -312,7 +312,11 @@ impl ClustersSection {
         self.started.extend(ids.iter().cloned());
         manager.update(cx, |m, cx| {
             for id in &ids {
-                m.ensure_connected(id, cx);
+                // The active cluster connects on its own. If that already failed (or its sign-in
+                // was cancelled), trying again right away would only ask a second time.
+                if matches!(m.state(id), kubyl_kube::ConnectionState::Disconnected) {
+                    m.ensure_connected(id, cx);
+                }
             }
         });
     }
@@ -1179,6 +1183,9 @@ pub(crate) fn state_line(state: &ConnectionState) -> String {
             message,
             ..
         } => format!("Authentication failed: {message} · click the status row to sign in"),
+        ConnectionState::AuthRequired {
+            rejected: false, ..
+        } => state.label(),
         ConnectionState::AuthRequired { message, .. } => {
             format!("Authentication failed: {message}")
         }
