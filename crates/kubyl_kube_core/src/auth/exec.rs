@@ -36,6 +36,9 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 /// How long output is read after the plugin exited: something it left running may hold the pipes.
 const DRAIN: Duration = Duration::from_secs(2);
 
+/// How much of the newest output is searched for a device code.
+const PROMPT_SIZE: usize = 4096;
+
 /// A credential returned by a plugin.
 #[derive(Clone)]
 pub enum Credential {
@@ -71,6 +74,15 @@ struct State {
     /// The user was asked to sign in, and cancelled or it failed. Returned until [`ExecAuth::retry`], so
     /// the requests of an open cluster don't ask again and again.
     declined: Option<AuthError>,
+}
+
+impl State {
+    /// Remembers that the user declined, unless a connection test signed in meanwhile.
+    fn decline(&mut self, err: AuthError) {
+        if !self.cached.as_ref().is_some_and(Cached::is_fresh) {
+            self.declined = Some(err);
+        }
+    }
 }
 
 type Slot = Arc<Mutex<State>>;
@@ -137,13 +149,13 @@ impl ExecAuth {
                     Ok(cached)
                 }
                 Err(Failure::Cancelled) => {
-                    state.declined = Some(AuthError::Cancelled);
+                    state.decline(AuthError::Cancelled);
                     Err(AuthError::Cancelled)
                 }
                 Err(Failure::Failed(err)) => {
                     // Declined on the web page, timed out…: don't ask again unprompted.
                     if asked {
-                        state.declined = Some(err.clone());
+                        state.decline(err.clone());
                     }
                     Err(err)
                 }
@@ -235,17 +247,23 @@ pub struct DevicePrompt {
 }
 
 /// The device code sign-in a plugin's output asks for, the last one if it asked again: the code,
-/// and the page named right before it (not a link in some later message). Azure:
+/// and the page named on its line, else right before it (not a link in some other message). Azure:
 /// `open the page https://microsoft.com/devicelogin and enter the code ABC123DEF to authenticate`;
 /// AWS SSO: the page, then `Then enter the code:` and the code on its own line. The output may
 /// still be arriving: a word at its very end isn't read before it is complete.
 pub fn device_prompt(output: &str) -> Option<DevicePrompt> {
     let complete = &output[..output.rfind(char::is_whitespace)?];
-    let words: Vec<&str> = complete
-        .split_whitespace()
-        .map(|word| word.trim_matches(['.', ',', ';', ':', '(', ')', '"', '\'', '<', '>']))
+    // Every word with the number of its line.
+    let words: Vec<(usize, &str)> = complete
+        .lines()
+        .enumerate()
+        .flat_map(|(line, text)| text.split_whitespace().map(move |word| (line, word)))
+        .map(|(line, word)| {
+            let word = word.trim_matches(['.', ',', ';', ':', '(', ')', '"', '\'', '<', '>']);
+            (line, word)
+        })
         .collect();
-    let is_page = |word: &&&str| {
+    let is_page = |(_, word): &&(usize, &str)| {
         url::Url::parse(word).is_ok_and(|url| match url.scheme() {
             "https" => url.has_host(),
             // A sign-in service on this machine (tests, simulators).
@@ -254,26 +272,38 @@ pub fn device_prompt(output: &str) -> Option<DevicePrompt> {
         })
     };
     // "the code" and not only "code", which error messages use too ("error code AADSTS50173").
-    let (at, code) = words.windows(3).enumerate().rev().find_map(|(at, w)| {
-        let code = w[2];
-        (w[0].eq_ignore_ascii_case("the")
-            && w[1].eq_ignore_ascii_case("code")
+    let (at, (line, code)) = words.windows(3).enumerate().rev().find_map(|(at, w)| {
+        let (_, code) = w[2];
+        (w[0].1.eq_ignore_ascii_case("the")
+            && w[1].1.eq_ignore_ascii_case("code")
             && (4..=24).contains(&code.len())
             && code
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-'))
-        .then_some((at, code))
+        .then_some((at, w[2]))
     })?;
     let (before, after) = words.split_at(at);
-    let url = before
+    let on_line = |word: &&(usize, &str)| word.0 == line && is_page(word);
+    let (_, url) = before
         .iter()
         .rev()
-        .find(is_page)
+        .find(on_line)
+        .or_else(|| after.iter().find(on_line))
+        .or_else(|| before.iter().rev().find(is_page))
         .or_else(|| after.iter().find(is_page))?;
     Some(DevicePrompt {
         url: url.to_string(),
         code: code.to_string(),
     })
+}
+
+/// At most the last `max` bytes of `text`.
+fn end_of(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 #[derive(Deserialize)]
@@ -516,11 +546,14 @@ async fn run(
         let read_stdout = stdout_pipe.read_to_end(&mut stdout);
         let read_stderr = async {
             let mut chunk = [0u8; 1024];
+            // An interactive plugin has its prompt already.
+            let mut watching = !interactive;
             while let Ok(n @ 1..) = stderr_pipe.read(&mut chunk).await {
                 let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
                 stderr.push_str(&text);
                 output_tx.unbounded_send(text).ok();
-                if device_prompt(&stderr).is_some() {
+                if watching && device_prompt(end_of(&stderr, PROMPT_SIZE)).is_some() {
+                    watching = false;
                     show(None);
                 }
             }
@@ -809,6 +842,22 @@ mod tests {
             device_prompt("Enter the code ABC123DEF at https://example.com/device now\n"),
             prompt("https://example.com/device", "ABC123DEF")
         );
+        // Asked twice: the page belongs to the last code, whichever comes first.
+        assert_eq!(
+            device_prompt(
+                "Enter the code ABCD at https://example.com/first now\nEnter the code EFGH at https://example.com/second now\n"
+            ),
+            prompt("https://example.com/second", "EFGH")
+        );
+        assert_eq!(
+            device_prompt(&format!(
+                "{AZURE}{}",
+                AZURE
+                    .replace("ABC123DEF", "XYZ789GHI")
+                    .replace("devicelogin", "again")
+            )),
+            prompt("https://microsoft.com/again", "XYZ789GHI")
+        );
         // Half a code has arrived.
         let cut = AZURE.find("123DEF").unwrap();
         assert_eq!(device_prompt(&AZURE[..cut]), None);
@@ -955,6 +1004,31 @@ mod tests {
         prompt.output.collect::<Vec<_>>().await;
         let helper = std::fs::read_to_string(path("helper")).unwrap();
         eventually("the helper is killed", || !alive(&helper)).await;
+
+        // Cancelled after a connection test signed in: the test's result stands, so the next
+        // run (its credential expired) isn't refused.
+        let dir = tempfile::tempdir().unwrap();
+        let signed_in = dir.path().join("signed-in");
+        let config = plugin(
+            dir.path(),
+            &format!(
+                "if [ ! -f '{}' ]; then echo '{}' >&2; exec sleep 60; fi\necho '{{\"status\":{{\"token\":\"abc\"}}}}'",
+                signed_in.display(),
+                AZURE.trim(),
+            ),
+        );
+        let auth = Arc::new(ExecAuth::new("aks".into(), config, None));
+        let waiting = {
+            let auth = auth.clone();
+            tokio::spawn(async move { auth.credential().await.map(|_| ()) })
+        };
+        let prompt = prompts.next().await.unwrap();
+        std::fs::write(&signed_in, "").unwrap();
+        assert!(auth.test().await.is_ok());
+        prompt.cancel.send(()).unwrap();
+        assert!(matches!(waiting.await.unwrap(), Err(AuthError::Cancelled)));
+        auth.slot.lock().cached = None;
+        assert!(auth.credential().await.is_ok());
     }
 
     #[cfg(unix)]

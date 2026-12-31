@@ -260,12 +260,18 @@ impl YamlEditor {
             subscriptions.push(cx.subscribe_in(
                 &manager,
                 window,
-                |this, _, event: &ConnectionEvent, window, cx| match event {
+                |this, manager, event: &ConnectionEvent, window, cx| match event {
                     ConnectionEvent::DiscoveryChanged(id) | ConnectionEvent::StateChanged(id)
                         if Some(id) == this.cluster.as_ref() =>
                     {
                         if this.object.is_some() && !this.loaded {
-                            this.load(window, cx);
+                            // `load` connects a cluster that isn't: only when the tab opens, or a
+                            // sign-in the user cancelled would come right back.
+                            if manager.read(cx).client(id).is_some() {
+                                this.load(window, cx);
+                            } else {
+                                this.state = LoadState::Waiting;
+                            }
                         }
                         this.schedule_analysis(cx);
                     }
@@ -1958,6 +1964,58 @@ mod tests {
         second.update(cx, |editor, cx| {
             assert_ne!(editor.text(cx), text);
             assert!(editor.draft_note.is_none());
+        });
+    }
+
+    /// An object's tab connects its cluster once: a failed connection or a cancelled sign-in
+    /// doesn't start the next one.
+    #[gpui::test]
+    fn a_failed_connection_is_not_repeated(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let kubeconfig = dir.path().join("kube.yaml");
+        std::fs::write(
+            &kubeconfig,
+            "apiVersion: v1\nkind: Config\ncontexts:\n- name: broken\n  context: {cluster: missing, user: missing}\n",
+        )
+        .unwrap();
+        let settings = serde_json::json!({"kubernetes": {
+            "load_default_kubeconfig": false,
+            "load_kubeconfig_env": false,
+            "kubeconfigs": [kubeconfig],
+        }});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let manager = cx.update(|cx| {
+            kubyl_core::init(cx);
+            kubyl_settings::init_with_dir(cx, dir.path());
+            kubyl_ui::init(cx);
+            Settings::register::<YamlSettings>(cx);
+            Settings::register::<kubyl_kube::settings::KubeSettings>(cx);
+            ConnectionManager::install(dir.path().join("pasted"), false, cx)
+        });
+        cx.run_until_parked();
+        let cluster = manager.read_with(cx, |m, _| m.all_contexts()[0].id.clone());
+        let changes = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let changes = changes.clone();
+            cx.subscribe(&manager, move |_, event: &ConnectionEvent, _| {
+                if matches!(event, ConnectionEvent::StateChanged(_)) {
+                    changes.set(changes.get() + 1);
+                    assert!(changes.get() < 10, "connects again and again");
+                }
+            })
+        });
+        let target = ResourceRef::object(
+            cluster,
+            Gvr::new("", "v1", "configmaps"),
+            Some("shop".into()),
+            "settings".into(),
+        );
+        let (editor, cx) =
+            cx.add_window_view(|window, cx| YamlEditor::new(Some(target), window, cx));
+        cx.run_until_parked();
+        assert_eq!(changes.get(), 1);
+        editor.read_with(cx, |editor, _| {
+            assert!(matches!(editor.state, LoadState::Waiting))
         });
     }
 
