@@ -478,19 +478,90 @@ fn skip_on_drain(pod: &Pod) -> bool {
     mirror || daemon
 }
 
+/// What draining a node costs, to say before it's confirmed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainPlan {
+    /// Pods to evict.
+    pub evict: usize,
+    /// Pods (`namespace/name`) without a controller: nothing makes them again elsewhere.
+    pub unmanaged: Vec<String>,
+    /// Pods (`namespace/name`) that lose what they keep in `emptyDir` volumes.
+    pub empty_dir: Vec<String>,
+}
+
+fn drain_plan_of(pods: &[Pod]) -> DrainPlan {
+    let mut plan = DrainPlan::default();
+    for pod in pods.iter().filter(|p| !skip_on_drain(p)) {
+        plan.evict += 1;
+        // A finished pod has nothing left to lose (like `kubectl drain`).
+        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+        if matches!(phase, Some("Succeeded" | "Failed")) {
+            continue;
+        }
+        let label = format!("{}/{}", pod.namespace().unwrap_or_default(), pod.name_any());
+        if !pod
+            .owner_references()
+            .iter()
+            .any(|o| o.controller == Some(true))
+        {
+            plan.unmanaged.push(label.clone());
+        }
+        let volumes = pod.spec.as_ref().and_then(|s| s.volumes.as_ref());
+        if volumes.is_some_and(|v| v.iter().any(|v| v.empty_dir.is_some())) {
+            plan.empty_dir.push(label);
+        }
+    }
+    plan
+}
+
+fn on_node(node: &str) -> ListParams {
+    ListParams::default().fields(&format!("spec.nodeName={node}"))
+}
+
+/// Looks at the node's pods without changing anything.
+pub async fn drain_plan(client: Client, node: String) -> Result<DrainPlan, String> {
+    let pods = Api::<Pod>::all(client)
+        .list(&on_node(&node))
+        .await
+        .map_err(error)?;
+    Ok(drain_plan_of(&pods.items))
+}
+
+/// Refuses pods without a controller that the user wasn't shown.
+fn check_unmanaged(pods: &[Pod], confirmed: &[String]) -> Result<(), String> {
+    let new: Vec<String> = drain_plan_of(pods)
+        .unmanaged
+        .into_iter()
+        .filter(|pod| !confirmed.contains(pod))
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was evicted: {} has no controller and would be deleted for good. Drain again to review it.",
+        new.join(", ")
+    ))
+}
+
 /// `kubectl drain --ignore-daemonsets --delete-emptydir-data`: cordons the node, then evicts
 /// its pods through the Eviction API, so PodDisruptionBudgets are respected. Blocked evictions
-/// are retried every 5 s until `timeout`. Reports progress on `tx`.
+/// are retried every 5 s until `timeout`. Reports progress on `tx`. `unmanaged` are the pods of
+/// [`DrainPlan::unmanaged`] the user agreed to lose; with any other, nothing is evicted.
 pub async fn drain(
     client: Client,
     node: String,
+    unmanaged: Vec<String>,
     timeout: Duration,
     tx: UnboundedSender<DrainProgress>,
 ) -> Result<DrainProgress, String> {
-    cordon(client.clone(), node.clone(), true).await?;
     let pods_api: Api<Pod> = Api::all(client.clone());
-    let on_node = ListParams::default().fields(&format!("spec.nodeName={node}"));
+    let on_node = on_node(&node);
     let pods = pods_api.list(&on_node).await.map_err(error)?.items;
+    check_unmanaged(&pods, &unmanaged)?;
+    cordon(client.clone(), node.clone(), true).await?;
+    // Again now that nothing new is scheduled here.
+    let pods = pods_api.list(&on_node).await.map_err(error)?.items;
+    check_unmanaged(&pods, &unmanaged).map_err(|err| format!("the node is cordoned, but {err}"))?;
     let (skipped, mut pending): (Vec<Pod>, Vec<Pod>) = pods.into_iter().partition(skip_on_drain);
     let mut progress = DrainProgress {
         total: pending.len(),
@@ -658,5 +729,62 @@ mod tests {
             "x".to_string(),
         )]));
         assert!(skip_on_drain(&mirror));
+    }
+
+    fn pod(value: serde_json::Value) -> Pod {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn node_pods() -> Vec<Pod> {
+        let owner = |kind: &str| json!([{"apiVersion": "v1", "kind": kind, "name": "o", "uid": "u", "controller": true}]);
+        vec![
+            pod(
+                json!({"metadata": {"name": "web", "namespace": "shop", "ownerReferences": owner("ReplicaSet")}}),
+            ),
+            pod(
+                json!({"metadata": {"name": "cache", "namespace": "shop", "ownerReferences": owner("ReplicaSet")},
+                "spec": {"containers": [], "volumes": [{"name": "tmp", "emptyDir": {}}]}}),
+            ),
+            pod(
+                json!({"metadata": {"name": "debug", "namespace": "ops"}, "status": {"phase": "Running"}}),
+            ),
+            // Finished: nothing to lose. A DaemonSet's stays.
+            pod(
+                json!({"metadata": {"name": "once", "namespace": "ops"}, "status": {"phase": "Succeeded"}}),
+            ),
+            pod(
+                json!({"metadata": {"name": "proxy", "namespace": "kube-system", "ownerReferences": owner("DaemonSet")},
+                "spec": {"containers": [], "volumes": [{"name": "tmp", "emptyDir": {}}]}}),
+            ),
+            // Owned, but by nothing that would make it again.
+            pod(
+                json!({"metadata": {"name": "orphan", "namespace": "ops", "ownerReferences":
+                [{"apiVersion": "v1", "kind": "ConfigMap", "name": "o", "uid": "u"}]}}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_drain_plan_names_the_pods_and_data_it_loses() {
+        assert_eq!(
+            drain_plan_of(&node_pods()),
+            DrainPlan {
+                evict: 5,
+                unmanaged: vec!["ops/debug".into(), "ops/orphan".into()],
+                empty_dir: vec!["shop/cache".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_drain_refuses_unmanaged_pods_that_were_not_confirmed() {
+        let pods = node_pods();
+        let shown = drain_plan_of(&pods).unmanaged;
+        assert_eq!(check_unmanaged(&pods, &shown), Ok(()));
+        let err = check_unmanaged(&pods, &shown[..1]).unwrap_err();
+        assert!(
+            err.contains("ops/orphan") && !err.contains("ops/debug"),
+            "{err}"
+        );
     }
 }
