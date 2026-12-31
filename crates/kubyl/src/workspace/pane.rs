@@ -257,8 +257,12 @@ impl Pane {
             return;
         }
         let old = self.active;
+        let dirty = self.items[old].is_dirty(cx);
         self.insert_item(old + 1, item, true, window, cx);
-        self.close(old, window, cx);
+        // Unsaved edits stay open beside the new tab.
+        if !dirty {
+            self.close(old, window, cx);
+        }
     }
 
     /// Inserts `item` at `index` (clamped) and activates it.
@@ -409,6 +413,35 @@ impl Pane {
         cx.notify();
     }
 
+    /// Closes a tab for the user: one with unsaved edits is shown and asked about first.
+    pub fn request_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        if !item.is_dirty(cx) {
+            self.close(index, window, cx);
+            return;
+        }
+        let (id, title) = (item.entity_id(), item.title(cx));
+        self.activate(index, true, window, cx);
+        let this = cx.entity().downgrade();
+        super::unsaved::ask(
+            vec![title],
+            "Discard",
+            move |window, cx| {
+                this.update(cx, |this, cx| {
+                    if let Some(index) = this.items.iter().position(|i| i.entity_id() == id) {
+                        this.close(index, window, cx);
+                    }
+                })
+                .ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Closes a tab without asking.
     pub fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.items.len() {
             return;
@@ -563,7 +596,7 @@ impl Pane {
             cx.emit(PaneEvent::Emptied);
             return;
         }
-        self.close(self.active, window, cx);
+        self.request_close(self.active, window, cx);
     }
 
     fn activate_next(&mut self, _: &ActivateNextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,7 +680,7 @@ impl Pane {
                 cx.listener(move |this, _, window, cx| this.activate(index, true, window, cx)),
             )
             .on_close(move |window, cx| {
-                this.update(cx, |this, cx| this.close(index, window, cx))
+                this.update(cx, |this, cx| this.request_close(index, window, cx))
                     .ok();
             })
             .decorate(move |tab| {

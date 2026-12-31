@@ -2,13 +2,21 @@
 //! it's downloaded and verified (Zed-style).
 
 use gpui::{
-    AnyView, App, AppContext as _, Context, IntoElement, Render, Subscription, Window, div,
-    prelude::*,
+    AnyView, App, AppContext as _, Context, IntoElement, Render, Subscription, Window, actions,
+    div, prelude::*,
 };
 use kubyl_core::{StatusBarItem, StatusBarPosition};
 use kubyl_ui::{ActiveColors, Icon, IconName, h_flex, u};
 
 use crate::service::{SelfUpdate, UpdateState};
+
+actions!(
+    self_update,
+    [
+        /// Restarts into the downloaded update.
+        RestartToUpdate,
+    ]
+);
 
 pub struct SelfUpdateStatusItem;
 
@@ -68,8 +76,10 @@ impl Render for SelfUpdateStatusView {
             .gap(u(5.0))
             .when_some(shown, |this, (label, color, restart)| {
                 this.when(restart, |this| {
-                    this.cursor_pointer()
-                        .on_click(|_, _, cx| SelfUpdate::restart(cx))
+                    this.cursor_pointer().on_click(|_, window, cx| {
+                        // The app handles it: unsaved edits are asked about first.
+                        window.dispatch_action(Box::new(RestartToUpdate), cx)
+                    })
                 })
                 .child(Icon::new(IconName::Download).size(12.0).color(color))
                 .child(div().text_color(color).child(label))

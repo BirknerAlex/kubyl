@@ -6,13 +6,14 @@ use gpui::{
 };
 use kubyl_core::actions::{OpenSettings, ShowNotifications, ToggleCommandPalette};
 use kubyl_core::{ActionRegistry, ActionSpec};
+use kubyl_selfupdate::{SelfUpdate, ui::RestartToUpdate};
 use kubyl_settings::State;
 
 use crate::workspace::layout::WorkspaceLayout;
 use crate::workspace::{
     About, ActivateNextTab, ActivatePreviousTab, CloseActiveTab, CloseWindow, GoBack, GoForward,
     NewTab, ResetZoom, SplitDown, SplitRight, ToggleBottomDock, ToggleFavoriteView, ToggleLeftDock,
-    ToggleRightDock, ToggleTheme, ToggleZoom, Workspace, ZoomIn, ZoomOut,
+    ToggleRightDock, ToggleTheme, ToggleZoom, Workspace, ZoomIn, ZoomOut, before_quitting,
 };
 
 actions!(
@@ -33,7 +34,12 @@ const REPOSITORY: &str = "https://github.com/BirknerAlex/kubyl";
 pub const MOBILE_URL: &str = "https://kubyl.dev/mobile";
 
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        cx.defer(|cx| before_quitting("Discard and quit", |cx| cx.quit(), cx))
+    });
+    cx.on_action(|_: &RestartToUpdate, cx| {
+        cx.defer(|cx| before_quitting("Discard and restart", SelfUpdate::restart, cx))
+    });
     cx.on_action(|_: &NewWindow, cx| open_window(cx));
     cx.on_action(|_: &OpenRepository, cx| cx.open_url(REPOSITORY));
     cx.on_action(|_: &OpenMobile, cx| cx.open_url(MOBILE_URL));

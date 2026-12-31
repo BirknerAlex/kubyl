@@ -371,12 +371,18 @@ impl Render for ConfirmDialog {
                     .border_t_1()
                     .border_color(colors.border_variant)
                     .child(
-                        Button::new("cancel")
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                        div().debug_selector(|| "dialog-cancel".into()).child(
+                            Button::new("cancel")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
                     )
-                    .child(confirm),
+                    .child(
+                        div()
+                            .debug_selector(|| "dialog-confirm".into())
+                            .child(confirm),
+                    ),
             )
     }
 }

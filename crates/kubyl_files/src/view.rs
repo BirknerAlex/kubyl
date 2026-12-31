@@ -320,6 +320,12 @@ struct EditSession {
     error: Option<String>,
 }
 
+impl EditSession {
+    fn is_dirty(&self, cx: &App) -> bool {
+        *self.editor.read(cx).text() != self.original
+    }
+}
+
 enum Overlay {
     Preview {
         side: Side,
@@ -1960,7 +1966,7 @@ impl FilesView {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Overlay::Edit(session)) = &self.overlay
-            && *session.editor.read(cx).text() != session.original
+            && session.is_dirty(cx)
             && !session.saving
         {
             let weak = cx.weak_entity();
@@ -3309,6 +3315,10 @@ impl TabView for FilesView {
 
     fn tab_icon(&self, _: &App) -> Option<SharedString> {
         Some(IconName::Folder.path())
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        matches!(&self.overlay, Some(Overlay::Edit(session)) if session.is_dirty(cx))
     }
 
     fn view_request(&self, _: &App) -> Option<ViewRequest> {
