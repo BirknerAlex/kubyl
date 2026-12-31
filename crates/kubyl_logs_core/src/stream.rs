@@ -749,18 +749,27 @@ fn params(container: &str, options: &LogOptions, follow: bool) -> LogParams {
     }
 }
 
-/// Fetches a finished (non-follow) log in one request.
+/// Fetches a finished (non-follow) log in one request. Read as bytes: kube's `Api::logs` fails
+/// the whole log when a single line isn't UTF-8.
 async fn fetch(
     api: &Api<Pod>,
     pod: &str,
     container: &str,
     params: &LogParams,
 ) -> kube::Result<Vec<RawLine>> {
-    let text = api.logs(pod, params).await?;
-    Ok(text
-        .lines()
-        .map(|line| parse_line(pod, container, line.as_bytes()))
-        .collect())
+    let stream = api.log_stream(pod, params).await?;
+    let mut stream = std::pin::pin!(stream);
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    while read_line_capped(&mut stream, &mut buf, MAX_LINE_BYTES + 64)
+        .await
+        .map_err(kube::Error::ReadEvents)?
+        > 0
+    {
+        lines.push(parse_line(pod, container, &buf));
+        buf.clear();
+    }
+    Ok(lines)
 }
 
 /// One container: the initial backlog (merged by the caller when `backlog` is set), then the
@@ -1305,5 +1314,56 @@ mod tests {
             ]}
         }));
         assert_eq!(finished_reason(&crashing, "app"), None);
+    }
+
+    /// Serves `body` as the answer to one request.
+    async fn serve_once(body: &'static [u8]) -> kube::Client {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                socket.read_buf(&mut request).await.unwrap();
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_finished_log_with_invalid_utf8_is_read() {
+        let client = serve_once(
+            b"2026-07-10T10:00:00Z caf\xe9 opened\n\
+              2026-07-10T10:00:01Z \xff\xfe\x00\r\n\
+              \n\
+              2026-07-10T10:00:02Z last, no newline",
+        )
+        .await;
+        let lines = fetch_all(
+            client,
+            "shop".into(),
+            vec![("web".into(), "app".into())],
+            false,
+        )
+        .await
+        .unwrap();
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "caf\u{fffd} opened",
+                "\u{fffd}\u{fffd}\0",
+                "",
+                "last, no newline"
+            ]
+        );
+        assert!(lines[0].timestamp.is_some());
     }
 }
