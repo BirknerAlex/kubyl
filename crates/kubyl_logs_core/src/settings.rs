@@ -16,7 +16,7 @@ pub struct LogsSettings {
     pub timestamps: bool,
     /// Wrap long lines by default.
     pub wrap: bool,
-    /// Show the ANSI colors programs give their own output. Off shows it as plain text.
+    /// Show ANSI colors in log lines. When off, lines are plain text.
     pub ansi_colors: bool,
     /// Follow (tail) new lines by default.
     pub follow: bool,
