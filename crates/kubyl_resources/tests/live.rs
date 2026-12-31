@@ -187,6 +187,7 @@ async fn cronjob_node_and_pod_actions() {
         pod_resource,
         Some(NS.into()),
         "kubyl-live-test".into(),
+        None,
         DeleteOptions {
             grace_period: None,
             force: true,

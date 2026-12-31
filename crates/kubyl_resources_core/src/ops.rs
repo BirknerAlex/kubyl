@@ -11,6 +11,7 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::api::{
     Api, DeleteParams, DynamicObject, EvictParams, ListParams, Patch, PatchParams, PostParams,
+    Preconditions,
 };
 use kube::discovery::ApiResource;
 use kube::{Client, ResourceExt as _};
@@ -49,28 +50,49 @@ pub struct DeleteOptions {
     pub force: bool,
 }
 
-pub async fn delete(
-    client: Client,
-    resource: ApiResource,
-    namespace: Option<String>,
-    name: String,
-    options: DeleteOptions,
-) -> Result<(), String> {
-    let api = dynamic(client, &resource, namespace.as_deref());
-    let params = DeleteParams {
+fn delete_params(options: DeleteOptions, uid: Option<String>) -> DeleteParams {
+    DeleteParams {
         grace_period_seconds: if options.force {
             Some(0)
         } else {
             options.grace_period
         },
         propagation_policy: Some(kube::api::PropagationPolicy::Background),
+        preconditions: uid.filter(|uid| !uid.is_empty()).map(|uid| Preconditions {
+            uid: Some(uid),
+            resource_version: None,
+        }),
         ..Default::default()
-    };
-    match api.delete(&name, &params).await {
+    }
+}
+
+/// Deletes an object. With `uid` only that object is deleted, not another one made since under
+/// its name (a StatefulSet's pod, a recreated ConfigMap).
+pub async fn delete(
+    client: Client,
+    resource: ApiResource,
+    namespace: Option<String>,
+    name: String,
+    uid: Option<String>,
+    options: DeleteOptions,
+) -> Result<(), String> {
+    let bound = uid.is_some();
+    let api = dynamic(client, &resource, namespace.as_deref());
+    match api.delete(&name, &delete_params(options, uid)).await {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+        Err(kube::Error::Api(status)) if bound && is_replaced(status.code, &status.message) => {
+            Err("replaced by a new one with the same name, so nothing was deleted".into())
+        }
         Err(err) => Err(error(err)),
     }
+}
+
+/// Whether a refused delete failed its uid precondition (other conflicts keep their message).
+fn is_replaced(code: u16, message: &str) -> bool {
+    // Worded by the storage layer or, for objects deleted gracefully, before it.
+    code == 409
+        && (message.contains("UID in precondition") || message.contains("UID in the precondition"))
 }
 
 /// Sets `spec.replicas` through the `scale` subresource.
@@ -641,6 +663,34 @@ pub async fn get_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delete_is_bound_to_the_uid() {
+        let params = delete_params(DeleteOptions::default(), Some("abc-123".into()));
+        assert_eq!(
+            params.preconditions.and_then(|p| p.uid).as_deref(),
+            Some("abc-123")
+        );
+        for uid in [None, Some(String::new())] {
+            let params = delete_params(DeleteOptions::default(), uid);
+            assert!(params.preconditions.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_uid_mismatch_reads_as_replaced() {
+        let mismatch = "Operation cannot be fulfilled on pods \"db-0\": Precondition failed: UID in precondition: a, UID in object meta: b";
+        assert!(is_replaced(409, mismatch));
+        assert!(is_replaced(
+            409,
+            "Operation cannot be fulfilled on Pod \"db-0\": the UID in the precondition (a) does not match the UID in record (b). The object might have been deleted and then recreated"
+        ));
+        assert!(!is_replaced(
+            409,
+            "The system is ensuring all content is removed from this namespace."
+        ));
+        assert!(!is_replaced(403, mismatch));
+    }
 
     #[test]
     fn drain_skips_daemonset_and_mirror_pods() {
