@@ -8,6 +8,7 @@
 //! - RBAC: [`access_for`] maps each action to the `SelfSubjectAccessReview` that decides it;
 //!   list views hide hints the user may not run, and handlers refuse them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{App, ClipboardItem, SharedString, Window, actions};
@@ -20,7 +21,7 @@ use kubyl_core::{
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::access::AccessQuery;
 use kubyl_resources::ops::{self, DeleteOptions};
-use kubyl_resources::{ResourceSelection, Selected, StoreMode, format};
+use kubyl_resources::{ResourceSelection, Selected, StoreMode, format, object_key};
 use kubyl_settings::Settings;
 
 use crate::dialogs::{self, ConfirmSpec, DrainDialog};
@@ -547,6 +548,22 @@ where
     .detach();
 }
 
+/// The uid of the object as its list shows it now. A list keeps its selection on a name, so the
+/// selection may still hold an object that was replaced since.
+fn current_uid(item: &Selected, cx: &App) -> Option<String> {
+    let name = item.target.name.as_deref()?;
+    let key = object_key(item.target.namespace.as_deref(), name);
+    let live = item
+        .store
+        .as_ref()
+        .and_then(|store| store.read(cx).get(&key).cloned());
+    live.or_else(|| item.object.clone())?
+        .pointer("/metadata/uid")?
+        .as_str()
+        .filter(|uid| !uid.is_empty())
+        .map(String::from)
+}
+
 /// The toast for a finished [`run_each`]: `Ok` only when every item was done. `skipped` items
 /// had no connected cluster and were never tried.
 fn run_report(
@@ -619,10 +636,18 @@ fn delete(force: bool, cx: &mut App) {
     } else {
         spec.grace_period = Some(Settings::get::<ExplorerSettings>(cx).default_grace_period);
     }
+    // The objects the user is looking at now, not ones made later under the same names.
+    let uids: Arc<HashMap<ResourceRef, String>> = Arc::new(
+        items
+            .iter()
+            .filter_map(|item| Some((item.target.clone(), current_uid(item, cx)?)))
+            .collect(),
+    );
     with_window(cx, move |window, cx| {
         dialogs::confirm(
             spec,
             move |result, _, cx| {
+                let uids = uids.clone();
                 let options = DeleteOptions {
                     grace_period: result.grace_period,
                     force,
@@ -632,11 +657,13 @@ fn delete(force: bool, cx: &mut App) {
                     if force { "Killed" } else { "Deleted" },
                     cx,
                     move |client, resource, target| {
+                        let uid = uids.get(&target).cloned();
                         ops::delete(
                             client,
                             resource,
                             target.namespace,
                             target.name.unwrap_or_default(),
+                            uid,
                             options,
                         )
                     },
@@ -1096,6 +1123,44 @@ mod tests {
         assert!(!yaml[0].contains("MIIEvQ"), "{}", yaml[0]);
         assert!(yaml[0].contains("key: ••••••••"), "{}", yaml[0]);
         assert!(yaml[1].contains("key: value"));
+    }
+
+    #[gpui::test]
+    fn a_delete_takes_the_object_the_list_shows_now(cx: &mut gpui::TestAppContext) {
+        use kubyl_resources::store::Change;
+        use kubyl_resources::{ResourceStores, StoreKey};
+        let pod = |uid: &str| {
+            Arc::new(
+                serde_json::json!({"metadata": {"name": "db-0", "namespace": "shop", "uid": uid}}),
+            )
+        };
+        cx.update(|cx| {
+            cx.default_global::<ResourceStores>();
+            let (cluster, gvr) = (ClusterId::new("c"), Gvr::new("", "v1", "pods"));
+            let handle =
+                ResourceStores::acquire(cx, StoreKey::new(cluster.clone(), gvr.clone(), None));
+            let show = |uid: &str, cx: &mut App| {
+                let change = Change::Upsert("shop/db-0".into(), pod(uid));
+                handle
+                    .entity()
+                    .clone()
+                    .update(cx, |store, cx| store.apply(vec![change], cx));
+            };
+            show("old", cx);
+            let mut item = Selected {
+                target: ResourceRef::object(cluster, gvr, Some("shop".into()), "db-0".into()),
+                kind: "Pod".into(),
+                object: Some(pod("old")),
+                store: Some(handle.entity().clone()),
+            };
+            // Replaced while selected: the list shows the new pod, the selection holds the old.
+            show("new", cx);
+            assert_eq!(current_uid(&item, cx).as_deref(), Some("new"));
+            item.store = None;
+            assert_eq!(current_uid(&item, cx).as_deref(), Some("old"));
+            item.object = None;
+            assert_eq!(current_uid(&item, cx), None);
+        });
     }
 
     #[test]
