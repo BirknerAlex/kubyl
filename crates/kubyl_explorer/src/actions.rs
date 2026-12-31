@@ -19,7 +19,7 @@ use kubyl_core::{
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_kube::access::AccessQuery;
-use kubyl_resources::ops::{self, DeleteOptions};
+use kubyl_resources::ops::{self, DeleteOptions, DrainPlan};
 use kubyl_resources::{ResourceSelection, Selected, StoreMode, format};
 use kubyl_settings::Settings;
 
@@ -852,14 +852,78 @@ fn drain(cx: &mut App) {
         return;
     };
     let node = item.target.name.clone().unwrap_or_default();
-    let mut spec = ConfirmSpec::new(format!("Drain node/{node}?"), "Drain");
-    spec.danger = true;
-    spec.lines = vec![node.clone().into()];
-    spec.note = Some(
-        "Cordons the node, then evicts its pods through the Eviction API (PodDisruptionBudgets are respected; blocked evictions are retried for up to 10 minutes). DaemonSet and mirror pods stay.".into(),
-    );
-    spec.typed = caps.production.then(|| node.clone());
     let cluster = item.target.cluster.clone();
+    let Some(client) = ConnectionManager::global(cx).read(cx).client(&cluster) else {
+        error(cx, "Not connected.");
+        return;
+    };
+    // What it costs is asked of the cluster first, so the dialog can name it.
+    let plan = spawn_kube(cx, ops::drain_plan(client, node.clone()));
+    cx.spawn(async move |cx| {
+        let plan = plan.await;
+        cx.update(|cx| match plan {
+            Ok(plan) => confirm_drain(node, cluster, caps.production, plan, cx),
+            Err(err) => error(
+                cx,
+                format!("Couldn't list the pods on node/{node}, so it wasn't drained: {err}"),
+            ),
+        });
+    })
+    .detach();
+}
+
+/// The drain confirmation: names the pods that are gone for good and whose data is lost.
+fn drain_spec(node: &str, production: bool, plan: &DrainPlan) -> ConfirmSpec {
+    let pods = |n: usize| {
+        if n == 1 {
+            "1 pod".to_string()
+        } else {
+            format!("{n} pods")
+        }
+    };
+    let lost = plan.unmanaged.len();
+    let label = if lost > 0 {
+        format!("Drain and delete {}", pods(lost))
+    } else {
+        "Drain".into()
+    };
+    let mut spec = ConfirmSpec::new(format!("Drain node/{node}?"), label);
+    spec.danger = true;
+    let mut notes = Vec::new();
+    if lost > 0 {
+        spec.lines = plan.unmanaged.iter().map(|p| p.clone().into()).collect();
+        notes.push(format!(
+            "No controller manages the {} above: draining deletes {} for good, and nothing starts {} again on another node.",
+            if lost == 1 { "pod" } else { "pods" },
+            if lost == 1 { "it" } else { "them" },
+            if lost == 1 { "it" } else { "them" },
+        ));
+    }
+    match plan.empty_dir.as_slice() {
+        [] => {}
+        [one] => notes.push(format!("{one} loses the data in its emptyDir volumes.")),
+        many => notes.push(format!(
+            "{} lose the data in their emptyDir volumes.",
+            pods(many.len())
+        )),
+    }
+    notes.push(format!(
+        "Cordons the node, then evicts {} through the Eviction API (PodDisruptionBudgets are respected; blocked evictions are retried for up to 10 minutes). DaemonSet and mirror pods stay.",
+        pods(plan.evict)
+    ));
+    spec.note = Some(notes.join("\n\n").into());
+    spec.typed = production.then(|| node.to_string());
+    spec
+}
+
+fn confirm_drain(
+    node: String,
+    cluster: ClusterId,
+    production: bool,
+    plan: DrainPlan,
+    cx: &mut App,
+) {
+    let spec = drain_spec(&node, production, &plan);
     with_window(cx, move |window, cx| {
         dialogs::confirm(
             spec,
@@ -875,6 +939,7 @@ fn drain(cx: &mut App) {
                     ops::drain(
                         client,
                         node.clone(),
+                        plan.unmanaged.clone(),
                         std::time::Duration::from_secs(600),
                         tx,
                     ),
@@ -1096,6 +1161,32 @@ mod tests {
         assert!(!yaml[0].contains("MIIEvQ"), "{}", yaml[0]);
         assert!(yaml[0].contains("key: ••••••••"), "{}", yaml[0]);
         assert!(yaml[1].contains("key: value"));
+    }
+
+    #[test]
+    fn the_drain_dialog_names_what_is_lost() {
+        let plan = DrainPlan {
+            evict: 4,
+            ..Default::default()
+        };
+        let spec = drain_spec("n1", false, &plan);
+        assert_eq!(spec.confirm_label.as_ref(), "Drain");
+        assert!(spec.lines.is_empty() && spec.typed.is_none());
+        let note = spec.note.unwrap();
+        assert!(note.contains("evicts 4 pods") && !note.contains("emptyDir"));
+
+        let plan = DrainPlan {
+            evict: 4,
+            unmanaged: vec!["ops/debug".into()],
+            empty_dir: vec!["shop/cache".into(), "shop/web".into()],
+        };
+        let spec = drain_spec("n1", true, &plan);
+        assert_eq!(spec.confirm_label.as_ref(), "Drain and delete 1 pod");
+        assert_eq!(spec.lines, ["ops/debug"]);
+        assert_eq!(spec.typed.as_deref(), Some("n1"));
+        let note = spec.note.unwrap();
+        assert!(note.contains("deletes it for good"), "{note}");
+        assert!(note.contains("2 pods lose the data"), "{note}");
     }
 
     #[test]

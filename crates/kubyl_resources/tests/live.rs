@@ -209,7 +209,17 @@ async fn drain_control_plane() {
         .items[0]
         .name_any();
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
-    let result = ops::drain(client.clone(), node.clone(), Duration::from_secs(120), tx).await;
+    let result = ops::drain(
+        client.clone(),
+        node.clone(),
+        ops::drain_plan(client.clone(), node.clone())
+            .await
+            .unwrap()
+            .unmanaged,
+        Duration::from_secs(120),
+        tx,
+    )
+    .await;
     ops::cordon(client.clone(), node.clone(), false)
         .await
         .unwrap();
