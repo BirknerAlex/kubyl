@@ -296,6 +296,66 @@ pub fn job_tone(status: &str) -> Tone {
     }
 }
 
+/// The tone of one of an object's `status.conditions`. Most are good when `True`; some report a
+/// problem, and some a state that is neither.
+pub fn condition_tone(kind: &str, object: &Value, condition: &Value) -> Tone {
+    let name = str_at(condition, "/type");
+    let reason = str_at(condition, "/reason");
+    let on = str_at(condition, "/status") == "True";
+    let when_on = |tone: Tone| if on { tone } else { Tone::Good };
+    match (kind, name) {
+        // A finished pod is no longer ready.
+        ("Pod", "Ready" | "ContainersReady" | "PodReadyToStartContainers")
+            if !on && str_at(object, "/status/phase") == "Succeeded" =>
+        {
+            Tone::Muted
+        }
+        ("Pod", "DisruptionTarget") | ("Job", "Suspended") => when_on(Tone::Warning),
+        // Held at the maximum; at the minimum or slowed down by its policy is normal.
+        ("HorizontalPodAutoscaler", "ScalingLimited") => when_on(match reason {
+            "TooManyReplicas" => Tone::Warning,
+            _ => Tone::Muted,
+        }),
+        // Scaled to zero.
+        ("HorizontalPodAutoscaler", "ScalingActive") if !on && reason == "ScalingDisabled" => {
+            Tone::Muted
+        }
+        ("ClusterOperator" | "ClusterVersion", "Progressing") => when_on(Tone::Info),
+        _ if reports_problem(kind, name) => match str_at(condition, "/status") {
+            "True" => Tone::Bad,
+            "False" => Tone::Good,
+            _ => Tone::Warning,
+        },
+        _ if on => Tone::Good,
+        _ => Tone::Bad,
+    }
+}
+
+/// Whether a condition type is bad when `True`.
+fn reports_problem(kind: &str, name: &str) -> bool {
+    match kind {
+        // Pressure, NetworkUnavailable and what the node problem detector adds.
+        "Node" => name != "Ready",
+        "PersistentVolumeClaim" if name == "Unused" => true,
+        "Job" if name == "FailureTarget" => true,
+        "Namespace"
+            if matches!(
+                name,
+                "NamespaceContentRemaining" | "NamespaceFinalizersRemaining"
+            ) =>
+        {
+            true
+        }
+        // `Failed`, `ReplicaFailure`, `ControllerResizeError`; also those of custom resources
+        // (Flux's `Stalled`, OpenShift's `Degraded`).
+        _ => [
+            "Failed", "Failure", "Failing", "Error", "Degraded", "Stalled", "Denied",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix)),
+    }
+}
+
 /// `succeeded/wanted`, with `X/1 of N` for a work queue (no `completions`, parallelism N).
 pub fn job_completions(job: &Value) -> String {
     let succeeded = int_at(job, "/status/succeeded");
@@ -603,5 +663,68 @@ mod tests {
         first["status"]["containerStatuses"][0]["restartCount"] = 0.into();
         first["status"]["containerStatuses"][0]["lastState"] = serde_json::json!({});
         assert_eq!(pod_status(&first).reason, "Error");
+    }
+
+    #[test]
+    fn condition_tones() {
+        let tone = |kind: &str, name: &str, status: &str, reason: &str| {
+            condition_tone(
+                kind,
+                &json!({"status": {"phase": "Running"}}),
+                &json!({"type": name, "status": status, "reason": reason}),
+            )
+        };
+        // Good when True.
+        assert_eq!(tone("Pod", "Ready", "True", ""), Tone::Good);
+        assert_eq!(tone("Pod", "Ready", "False", ""), Tone::Bad);
+        assert_eq!(tone("Node", "Ready", "Unknown", ""), Tone::Bad);
+        assert_eq!(tone("Deployment", "Progressing", "False", ""), Tone::Bad);
+        assert_eq!(tone("Job", "Complete", "True", ""), Tone::Good);
+        // Bad when True.
+        for (kind, name) in [
+            ("Job", "Failed"),
+            ("Job", "FailureTarget"),
+            ("Deployment", "ReplicaFailure"),
+            ("ReplicaSet", "ReplicaFailure"),
+            ("Node", "DiskPressure"),
+            ("PersistentVolumeClaim", "Unused"),
+            ("Namespace", "NamespaceDeletionContentFailure"),
+            ("Kustomization", "Stalled"),
+            ("ClusterOperator", "Degraded"),
+        ] {
+            assert_eq!(tone(kind, name, "True", ""), Tone::Bad, "{kind} {name}");
+            assert_eq!(tone(kind, name, "False", ""), Tone::Good, "{kind} {name}");
+        }
+        assert_eq!(tone("Node", "DiskPressure", "Unknown", ""), Tone::Warning);
+        // Neither.
+        let hpa = "HorizontalPodAutoscaler";
+        let limited = |status, reason| tone(hpa, "ScalingLimited", status, reason);
+        assert_eq!(limited("True", "TooManyReplicas"), Tone::Warning);
+        assert_eq!(limited("True", "TooFewReplicas"), Tone::Muted);
+        assert_eq!(limited("False", "DesiredWithinRange"), Tone::Good);
+        assert_eq!(
+            tone(hpa, "ScalingActive", "False", "ScalingDisabled"),
+            Tone::Muted
+        );
+        assert_eq!(
+            tone(hpa, "ScalingActive", "False", "FailedGetResourceMetric"),
+            Tone::Bad
+        );
+        assert_eq!(tone("Job", "Suspended", "True", ""), Tone::Warning);
+        assert_eq!(tone("Job", "Suspended", "False", ""), Tone::Good);
+        assert_eq!(
+            tone("ClusterOperator", "Progressing", "False", ""),
+            Tone::Good
+        );
+    }
+
+    #[test]
+    fn a_finished_pod_is_not_unready() {
+        let ready = json!({"type": "Ready", "status": "False", "reason": "PodCompleted"});
+        let tone =
+            |phase: &str| condition_tone("Pod", &json!({"status": {"phase": phase}}), &ready);
+        assert_eq!(tone("Succeeded"), Tone::Muted);
+        assert_eq!(tone("Failed"), Tone::Bad);
+        assert_eq!(tone("Running"), Tone::Bad);
     }
 }

@@ -32,8 +32,8 @@ use kubyl_core::{
 };
 use kubyl_kube::ConnectionManager;
 use kubyl_resources::columns::{
-    event_message, event_time, job_status, job_tone, node_roles, node_status, pod_status,
-    status_tone,
+    condition_tone, event_message, event_time, job_status, job_tone, node_roles, node_status,
+    pod_status, status_tone,
 };
 use kubyl_resources::format::{
     array_at, format_bytes, format_cpu, human_duration, int_at, map_pairs, object_age,
@@ -1624,28 +1624,21 @@ impl DetailsContent {
         if !conditions.is_empty() {
             let mut grid = h_flex().flex_wrap().gap(u(4.0)).text_size(u(12.0));
             for (ix, condition) in conditions.iter().enumerate() {
-                let ok = str_at(condition, "/status") == "True";
                 let kind = str_at(condition, "/type").to_string();
-                // Node pressure conditions and a claim's `Unused` are healthy when False.
-                let negative = (target.kind == "Node" && kind != "Ready")
-                    || (target.kind == "PersistentVolumeClaim" && kind == "Unused");
-                let healthy = if negative { !ok } else { ok };
+                let tone = condition_tone(&target.kind, object, condition);
                 grid = grid.child(
                     h_flex()
                         .w(u(150.0))
                         .gap(u(6.0))
                         .child(
-                            Icon::new(if healthy {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::CircleX
+                            Icon::new(match tone {
+                                Tone::Good => IconName::CircleCheck,
+                                Tone::Bad => IconName::CircleX,
+                                Tone::Warning => IconName::TriangleAlert,
+                                _ => IconName::Minus,
                             })
                             .size(12.0)
-                            .color(if healthy {
-                                colors.green
-                            } else {
-                                colors.red
-                            }),
+                            .color(tone_color(tone, &colors)),
                         )
                         .child(div().truncate().child(Selectable::new(
                             SharedString::from(format!("condition-{ix}")),
