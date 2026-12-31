@@ -6,6 +6,7 @@ pub mod layout;
 mod pane;
 mod pane_group;
 mod sidebar;
+mod unsaved;
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
@@ -35,6 +36,7 @@ pub use pane::{
 };
 use pane_group::PaneGroup;
 use sidebar::Sidebar;
+pub use unsaved::before_quitting;
 
 use crate::views::PlaceholderView;
 
@@ -244,7 +246,42 @@ impl Workspace {
             active_tab: None,
         };
         focus_pane(&this.active_pane, window, cx);
+        // The window's own close button.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(workspace) = weak.upgrade() else {
+                return true;
+            };
+            workspace.update(cx, |this, cx| this.may_close(window, cx))
+        });
         this
+    }
+
+    /// The titles of the tabs with unsaved edits.
+    pub(crate) fn unsaved_tabs(&self, cx: &App) -> Vec<SharedString> {
+        self.center
+            .panes()
+            .iter()
+            .flat_map(|pane| pane.read(cx).items())
+            .filter(|item| item.is_dirty(cx))
+            .map(|item| item.title(cx))
+            .collect()
+    }
+
+    /// Whether the window may close now. With unsaved edits it asks, and closes it on yes.
+    fn may_close(&self, window: &mut Window, cx: &mut App) -> bool {
+        let titles = self.unsaved_tabs(cx);
+        if titles.is_empty() {
+            return true;
+        }
+        unsaved::ask(
+            titles,
+            "Discard and close",
+            |window, _| window.remove_window(),
+            window,
+            cx,
+        );
+        false
     }
 
     fn new_pane(window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
@@ -792,6 +829,7 @@ impl Workspace {
         let sidebar = self.docks.sidebar.visible && !zoomed;
         WindowToolbar::new(title)
             .subtitle(subtitle)
+            .close_action(Box::new(CloseWindow))
             .unread(unread)
             .menu_button(
                 (!cfg!(target_os = "macos") && !sidebar)
@@ -1059,7 +1097,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &ActivateDockPanel, window, cx| {
                 this.activate_dock_panel(&action.0, window, cx)
             }))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
             .on_action(cx.listener(|this, action: &ScopeActiveTab, window, cx| {
                 this.scope_active_tab(action, window, cx)
             }))
@@ -1232,7 +1274,7 @@ mod tests {
             _: &mut gpui::Window,
             _: &mut Context<Self>,
         ) -> impl gpui::IntoElement {
-            gpui::div()
+            gpui::div().size_full().track_focus(&self.focus)
         }
     }
 
@@ -1365,6 +1407,106 @@ mod tests {
                 ));
             })
             .unwrap();
+    }
+
+    /// A window as the app opens it (dialogs need `Root`) with a dirty tab after the welcome one.
+    fn open_with_unsaved(
+        cx: &mut TestAppContext,
+    ) -> (gpui::AnyWindowHandle, Entity<Workspace>, EntityId) {
+        let mut opened = None;
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(WorkspaceLayout::default(), window, cx));
+            opened = Some(workspace.clone());
+            gpui_component::Root::new(workspace, window, cx)
+        });
+        let workspace = opened.unwrap();
+        let id = window
+            .update(cx, |_, window, cx| {
+                let tab = cx.new(|cx| DirtyTab {
+                    request: ViewRequest::new(kubyl_core::ViewKind::Custom("dirty".into())),
+                    focus: cx.focus_handle(),
+                });
+                let id = tab.entity_id();
+                let pane = workspace.read(cx).active_pane.clone();
+                pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(tab), true, window, cx)
+                });
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (window.into(), workspace, id)
+    }
+
+    fn has_tab(workspace: &Entity<Workspace>, id: EntityId, cx: &mut TestAppContext) -> bool {
+        cx.read(|cx| {
+            let pane = workspace.read(cx).active_pane.read(cx);
+            pane.items().iter().any(|i| i.entity_id() == id)
+        })
+    }
+
+    /// Clicks a button of the open dialog, once it has moved into place, and lets it close.
+    fn click(cx: &mut gpui::VisualTestContext, id: &'static str) {
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        settle(cx);
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("no {id} button"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        // The click may have closed the window.
+        if !cx.windows().is_empty() {
+            settle(cx);
+        }
+    }
+
+    #[gpui::test]
+    fn closing_an_unsaved_tab_asks_first(cx: &mut TestAppContext) {
+        let _dir = init(cx);
+        let (window, workspace, tab) = open_with_unsaved(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+
+        visual.dispatch_action(CloseActiveTab);
+        visual.run_until_parked();
+        assert!(has_tab(&workspace, tab, &mut visual), "asked, not closed");
+        click(&mut visual, "dialog-cancel");
+        assert!(has_tab(&workspace, tab, &mut visual), "cancel keeps it");
+
+        // Asked again after a cancel, and closed on yes.
+        visual.dispatch_action(CloseActiveTab);
+        click(&mut visual, "dialog-confirm");
+        assert!(!has_tab(&workspace, tab, &mut visual));
+
+        // A clean tab closes at once.
+        visual.dispatch_action(CloseActiveTab);
+        visual.run_until_parked();
+        assert!(visual.read(|cx| workspace.read(cx).active_pane.read(cx).items().is_empty()));
+    }
+
+    #[gpui::test]
+    fn closing_a_window_or_quitting_asks_about_unsaved_tabs(cx: &mut TestAppContext) {
+        let _dir = init(cx);
+        let (window, workspace, tab) = open_with_unsaved(cx);
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+
+        // The window's close button, the menu and quitting; each may be cancelled.
+        assert!(!visual.simulate_close(), "the close button is held back");
+        click(&mut visual, "dialog-cancel");
+        visual.dispatch_action(CloseWindow);
+        click(&mut visual, "dialog-cancel");
+        visual.dispatch_action(crate::app::Quit);
+        click(&mut visual, "dialog-cancel");
+        assert_eq!(visual.windows().len(), 1);
+        assert!(has_tab(&workspace, tab, &mut visual));
+
+        visual.dispatch_action(CloseWindow);
+        click(&mut visual, "dialog-confirm");
+        assert!(cx.windows().is_empty(), "closed on yes");
     }
 
     /// A tab that asks to be closed once `close` is set.

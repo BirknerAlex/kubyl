@@ -93,6 +93,7 @@ pub struct WindowToolbar {
     menu_button: Option<AnyElement>,
     /// Leaves room for the traffic lights (macOS, sidebar hidden).
     inset_traffic_lights: bool,
+    close_action: Option<Box<dyn Action>>,
     end: Vec<AnyElement>,
 }
 
@@ -104,6 +105,7 @@ impl WindowToolbar {
             unread: 0,
             menu_button: None,
             inset_traffic_lights: false,
+            close_action: None,
             end: Vec::new(),
         }
     }
@@ -123,6 +125,13 @@ impl WindowToolbar {
     /// Windows and Linux) is hidden.
     pub fn menu_button(mut self, button: Option<AnyElement>) -> Self {
         self.menu_button = button;
+        self
+    }
+
+    /// What the close button of the Linux window controls does, instead of closing the window
+    /// at once.
+    pub fn close_action(mut self, action: Box<dyn Action>) -> Self {
+        self.close_action = Some(action);
         self
     }
 
@@ -207,6 +216,11 @@ impl RenderOnce for WindowToolbar {
             18.0
         };
         gpui_component::TitleBar::new()
+            .when_some(self.close_action, |this, action| {
+                this.on_close_window(move |_, window, cx| {
+                    window.dispatch_action(action.boxed_clone(), cx)
+                })
+            })
             .h(u(sizes::VIEW_TOOLBAR))
             .pl(u(left_pad))
             .bg(colors.background)
