@@ -744,6 +744,12 @@ impl ClustersView {
         ];
 
         let error = match &state {
+            // The user cancelled the sign-in: the status says so, it isn't an error.
+            ConnectionState::AuthRequired {
+                sign_in: false,
+                rejected: false,
+                ..
+            } => None,
             ConnectionState::AuthRequired {
                 message, detail, ..
             } => Some((message.clone(), detail.clone())),
@@ -1049,10 +1055,10 @@ fn connection_steps(
             (Step::Ok, host),
             (
                 Step::Warn,
-                if *sign_in && !*rejected {
-                    "sign-in required".to_string()
-                } else {
-                    "credentials rejected".to_string()
+                match (*sign_in, *rejected) {
+                    (_, true) => "credentials rejected".to_string(),
+                    (true, false) => "sign-in required".to_string(),
+                    (false, false) => "sign-in cancelled".to_string(),
                 },
             ),
             idle("—"),

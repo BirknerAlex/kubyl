@@ -191,6 +191,9 @@ pub enum AuthError {
         message: String,
         stderr: Option<String>,
     },
+    /// The user cancelled the prompt of an exec plugin.
+    #[error("the sign-in was cancelled")]
+    Cancelled,
     #[error("{0}")]
     Failed(String),
 }

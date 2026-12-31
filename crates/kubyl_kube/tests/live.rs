@@ -72,6 +72,7 @@ async fn kind_connects_discovers_and_lists_namespaces() {
         info,
         loaded.configs[&info.file].clone(),
         &kubyl_kube::auth::Credentials::default(),
+        true,
     )
     .await
     .unwrap();
@@ -213,6 +214,7 @@ async fn exec_plugin_with_a_client_certificate_connects() {
         info,
         loaded.configs[&info.file].clone(),
         &kubyl_kube::auth::Credentials::default(),
+        true,
     )
     .await
     .unwrap();
@@ -237,6 +239,7 @@ async fn oidc_signs_in_and_refreshes() {
         info,
         loaded.configs[&info.file].clone(),
         &kubyl_kube::auth::Credentials::default(),
+        true,
     )
     .await
     .unwrap();
