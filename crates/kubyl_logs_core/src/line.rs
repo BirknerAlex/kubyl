@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 use kubyl_base::SharedString;
 
+use crate::ansi::AnsiSpan;
 use crate::level::{LogLevel, detect_level};
 
 /// One log line, plus the metadata Kubyl attaches (source pod/container, detected level).
@@ -18,6 +19,8 @@ pub struct LogLine {
     /// When the container wrote the line (from the API's `timestamps=true` prefix).
     pub timestamp: Option<Timestamp>,
     pub text: String,
+    /// What the line's own terminal escapes colored.
+    pub spans: Vec<AnsiSpan>,
     pub level: LogLevel,
     /// `true` for the synthetic lines Kubyl inserts: reconnect gaps, pods joining or leaving.
     pub marker: bool,
@@ -53,6 +56,7 @@ impl LogLine {
             pod_color_index,
             timestamp,
             text,
+            spans: Vec::new(),
             level,
             marker: false,
         }

@@ -22,6 +22,7 @@ kubyl_logs_core.workspace = true
 kubyl_resources.workspace = true
 kubyl_settings.workspace = true
 kubyl_ui.workspace = true
+kubyl_ui_core.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 anyhow.workspace = true

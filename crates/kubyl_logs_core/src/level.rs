@@ -1,6 +1,9 @@
 //! Log level detection: JSON `level`/`severity` fields (names or pino/bunyan numbers), logfmt
 //! (`level=info`), klog and Ruby prefixes, and level words near the start of text lines, after a
 //! timestamp, thread or logger name (`2026-09-25 10:25:01,798 WARN [x]`, `[error]`, `ERRO[0000]`).
+//! Also syslog priorities, OpenTelemetry, MongoDB and journald JSON, Redis marks, the first line
+//! of a crash, and the HTTP status of access logs. Lines come without terminal escapes
+//! (see [`crate::ansi`]).
 //! [`is_continuation`] recognizes stack-trace lines, which take the level of the line before.
 
 use serde_json::Value;
@@ -45,14 +48,13 @@ impl LogLevel {
     fn from_word(word: &str) -> Option<LogLevel> {
         let upper = word.trim().to_ascii_uppercase();
         Some(match upper.as_str() {
-            "TRACE" | "TRC" | "TRAC" | "FINER" | "FINEST" => LogLevel::Trace,
-            "DEBUG" | "DBG" | "DEBU" | "FINE" | "VERBOSE" => LogLevel::Debug,
-            "INFO" | "INF" | "NOTICE" | "NOTE" | "SYSTEM" => LogLevel::Info,
+            "TRACE" | "TRC" | "TRAC" | "TRCE" | "VRB" | "FINER" | "FINEST" => LogLevel::Trace,
+            "DEBUG" | "DBG" | "DEBU" | "DBUG" | "FINE" | "VERBOSE" => LogLevel::Debug,
+            "INFO" | "INF" | "INFORMATION" | "NOTICE" | "NOTE" | "SYSTEM" => LogLevel::Info,
             "WARN" | "WARNING" | "WRN" => LogLevel::Warn,
             "ERROR" | "ERR" | "ERRO" | "SEVERE" => LogLevel::Error,
-            "FATAL" | "FATA" | "CRITICAL" | "CRIT" | "PANIC" | "PANI" | "EMERG" | "ALERT" => {
-                LogLevel::Fatal
-            }
+            "FATAL" | "FATA" | "FTL" | "CRITICAL" | "CRIT" | "PANIC" | "PANI" | "EMERG"
+            | "EMERGENCY" | "ALERT" => LogLevel::Fatal,
             _ => return None,
         })
     }
@@ -66,6 +68,41 @@ impl LogLevel {
             30.. => LogLevel::Info,
             20.. => LogLevel::Debug,
             10.. => LogLevel::Trace,
+            _ => return None,
+        })
+    }
+
+    /// Syslog severities: 0 emergency … 7 debug.
+    fn from_syslog(severity: u64) -> Option<LogLevel> {
+        Some(match severity {
+            0..=2 => LogLevel::Fatal,
+            3 => LogLevel::Error,
+            4 => LogLevel::Warn,
+            5 | 6 => LogLevel::Info,
+            7 => LogLevel::Debug,
+            _ => return None,
+        })
+    }
+
+    /// OpenTelemetry's `severityNumber`: 1 trace … 24 fatal.
+    fn from_otel(number: u64) -> Option<LogLevel> {
+        Some(match number {
+            1..=4 => LogLevel::Trace,
+            5..=8 => LogLevel::Debug,
+            9..=12 => LogLevel::Info,
+            13..=16 => LogLevel::Warn,
+            17..=20 => LogLevel::Error,
+            21..=24 => LogLevel::Fatal,
+            _ => return None,
+        })
+    }
+
+    /// How serious an answered HTTP request is: a server error, a client error, or neither.
+    fn from_http_status(status: u64) -> Option<LogLevel> {
+        Some(match status {
+            500..=599 => LogLevel::Error,
+            400..=499 => LogLevel::Warn,
+            100..=399 => LogLevel::Info,
             _ => return None,
         })
     }
@@ -92,11 +129,16 @@ pub fn detect_level(line: &str) -> LogLevel {
             "level",
             "severity",
             "loglevel",
+            "logLevel",
             "log_level",
             "log.level",
             "levelname",
             "lvl",
             "@l",
+            "Level",
+            "LogLevel",
+            "severityText",
+            "severity_text",
         ] {
             let level = match map.get(key) {
                 Some(Value::String(s)) => LogLevel::from_word(s),
@@ -107,10 +149,13 @@ pub fn detect_level(line: &str) -> LogLevel {
                 return level;
             }
         }
+        if let Some(level) = json_format_level(&map) {
+            return level;
+        }
     }
 
     // logfmt: `... level=info ...` or `... severity=ERROR ...`.
-    for key in ["level=", "severity=", "loglevel="] {
+    for key in ["level=", "severity=", "loglevel=", "logLevel="] {
         if let Some(pos) = trimmed.find(key) {
             let rest = &trimmed[pos + key.len()..];
             let value = rest
@@ -150,7 +195,125 @@ pub fn detect_level(line: &str) -> LogLevel {
         }
     }
 
-    text_level(trimmed).unwrap_or(LogLevel::Unknown)
+    syslog_level(trimmed)
+        .or_else(|| crash_level(trimmed))
+        .or_else(|| redis_level(trimmed))
+        .or_else(|| access_log_level(trimmed))
+        .or_else(|| text_level(trimmed))
+        .unwrap_or(LogLevel::Unknown)
+}
+
+/// The level of JSON lines that don't say it in a plain level field.
+fn json_format_level(map: &serde_json::Map<String, Value>) -> Option<LogLevel> {
+    let text = |key: &str| map.get(key).and_then(Value::as_str);
+    let number = |key: &str| {
+        let value = map.get(key)?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    };
+    // ECS, nested: `{"log": {"level": "error"}}`.
+    if let Some(Value::String(level)) = map.get("log").and_then(|log| log.get("level")) {
+        return LogLevel::from_word(level);
+    }
+    if let Some(level) = number("severityNumber").or_else(|| number("severity_number")) {
+        return LogLevel::from_otel(level);
+    }
+    // journald.
+    if let Some(level) = number("PRIORITY") {
+        return LogLevel::from_syslog(level);
+    }
+    // GELF counts like syslog. Elsewhere a small `level` may be a verbosity (Go's logr).
+    if map.contains_key("short_message")
+        && let Some(level) = number("level")
+    {
+        return LogLevel::from_syslog(level);
+    }
+    // MongoDB: `{"t": {"$date": …}, "s": "W", "c": "NETWORK", …}`.
+    if map.contains_key("t")
+        && map.contains_key("c")
+        && let Some(severity) = text("s")
+    {
+        return Some(match severity.as_bytes().first()? {
+            b'F' => LogLevel::Fatal,
+            b'E' => LogLevel::Error,
+            b'W' => LogLevel::Warn,
+            b'I' => LogLevel::Info,
+            b'D' => LogLevel::Debug,
+            _ => return None,
+        });
+    }
+    // An access log: a status only counts beside a request method.
+    if ["method", "request_method", "http_method", "requestMethod"]
+        .iter()
+        .any(|key| text(key).is_some())
+    {
+        return ["status", "status_code", "statusCode"]
+            .iter()
+            .find_map(|key| number(key))
+            .and_then(LogLevel::from_http_status);
+    }
+    None
+}
+
+/// Syslog's `<11>` in front: the facility times eight plus the severity.
+fn syslog_level(line: &str) -> Option<LogLevel> {
+    let (priority, _) = line.strip_prefix('<')?.split_once('>')?;
+    if priority.len() > 3 {
+        return None;
+    }
+    let priority: u64 = priority.parse().ok()?;
+    (priority <= 191)
+        .then(|| LogLevel::from_syslog(priority % 8))
+        .flatten()
+}
+
+/// The first line of a crash: a Rust panic, a Java, .NET or Python exception, a Go stack.
+fn crash_level(line: &str) -> Option<LogLevel> {
+    if line.contains("' panicked at ") || line.starts_with("fatal error: ") {
+        return Some(LogLevel::Fatal);
+    }
+    let starts = [
+        "Exception in thread ",
+        "Unhandled exception",
+        "Unhandled Exception",
+        "Traceback (most recent call last)",
+    ];
+    if starts.iter().any(|start| line.starts_with(start)) {
+        return Some(LogLevel::Error);
+    }
+    // `ValueError: …`, `java.lang.IllegalStateException: …`.
+    let (name, _) = line.split_once(": ")?;
+    let named = name.ends_with("Error") || name.ends_with("Exception");
+    let identifier = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'));
+    (named && identifier).then_some(LogLevel::Error)
+}
+
+/// Redis' mark after the time: `1:M 14 Oct 2026 13:45:01.123 * Ready to accept connections`.
+fn redis_level(line: &str) -> Option<LogLevel> {
+    let mut words = line.split(' ');
+    let (pid, role) = words.next()?.split_once(':')?;
+    if pid.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || !matches!(role, "M" | "S" | "C" | "X")
+    {
+        return None;
+    }
+    match words.nth(4)? {
+        "." => Some(LogLevel::Debug),
+        "-" | "*" => Some(LogLevel::Info),
+        "#" => Some(LogLevel::Warn),
+        _ => None,
+    }
+}
+
+/// The status after the quoted request of an access log: `"GET /x HTTP/1.1" 502 157`.
+fn access_log_level(line: &str) -> Option<LogLevel> {
+    line.match_indices("HTTP/").find_map(|(at, _)| {
+        let rest = line[at + 5..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let status = rest.strip_prefix("\" ")?.split(' ').next()?;
+        LogLevel::from_http_status(status.parse().ok()?)
+    })
 }
 
 /// A level word near the start of a text line. Accepted when it's uppercase (`WARN`, `ERRO[0000]`,
@@ -191,6 +354,10 @@ fn text_level(line: &str) -> Option<LogLevel> {
         if !glued {
             if uppercase && word == "LOG" && after == Some(b':') {
                 return Some(LogLevel::Info);
+            }
+            // .NET's `fail: `. Elsewhere `FAIL` is a result (`3 FAIL`), not a level.
+            if words == 0 && word.eq_ignore_ascii_case("fail") && prefix[ix..].starts_with(':') {
+                return Some(LogLevel::Error);
             }
             if (uppercase || enclosed || tabbed || words == 0)
                 && let Some(level) = LogLevel::from_word(word)
@@ -370,6 +537,84 @@ mod tests {
         ];
         for (line, level) in cases {
             assert_eq!(detect_level(line), level, "{line}");
+        }
+    }
+
+    #[test]
+    fn detects_formats_with_their_own_levels() {
+        let cases = [
+            // .NET console logger.
+            ("fail: Microsoft.AspNetCore.Server[13]", LogLevel::Error),
+            ("dbug: Microsoft.Extensions.Hosting[1]", LogLevel::Debug),
+            // OpenTelemetry, ECS, MongoDB, journald, GELF.
+            (r#"{"severityText":"ERROR","body":"x"}"#, LogLevel::Error),
+            (r#"{"severityNumber":13,"body":"x"}"#, LogLevel::Warn),
+            (
+                r#"{"log":{"level":"error"},"message":"x"}"#,
+                LogLevel::Error,
+            ),
+            (
+                r#"{"t":{"$date":"x"},"s":"W","c":"NETWORK","msg":"x"}"#,
+                LogLevel::Warn,
+            ),
+            (r#"{"PRIORITY":"3","MESSAGE":"x"}"#, LogLevel::Error),
+            (
+                r#"{"version":"1.1","short_message":"x","level":4}"#,
+                LogLevel::Warn,
+            ),
+            // Access logs.
+            (
+                r#"10.0.0.1 - - [13/Oct/2026:05:04:45 +0000] "GET /x HTTP/1.1" 502 157"#,
+                LogLevel::Error,
+            ),
+            (
+                r#"10.0.0.1 - - [13/Oct/2026:05:04:45 +0000] "GET /x HTTP/2.0" 404 0"#,
+                LogLevel::Warn,
+            ),
+            (
+                r#"{"status":503,"method":"GET","path":"/x"}"#,
+                LogLevel::Error,
+            ),
+            // Crashes.
+            (
+                "thread 'main' panicked at src/main.rs:4:5:",
+                LogLevel::Fatal,
+            ),
+            (
+                r#"Exception in thread "main" java.lang.NullPointerException"#,
+                LogLevel::Error,
+            ),
+            ("ValueError: invalid literal for int()", LogLevel::Error),
+            ("Traceback (most recent call last):", LogLevel::Error),
+            // Syslog, Redis.
+            (
+                "<11>1 2026-10-13T05:04:45Z host app - - - boom",
+                LogLevel::Error,
+            ),
+            (
+                "1:M 13 Oct 2026 05:04:45.000 * Ready to accept connections",
+                LogLevel::Info,
+            ),
+        ];
+        for (line, level) in cases {
+            assert_eq!(detect_level(line), level, "{line}");
+        }
+    }
+
+    #[test]
+    fn does_not_guess_a_level_from_lookalikes() {
+        for line in [
+            // logr's verbosity, not syslog's emergency.
+            r#"{"level":0,"msg":"reconciled"}"#,
+            // Not a request's status, and not MongoDB's severity.
+            r#"{"status":500,"msg":"batch size"}"#,
+            r#"{"s":"E","msg":"x"}"#,
+            "tests finished: 3 FAIL",
+            "failed over to node-2",
+            "<b>bold</b>",
+            "Retry on NetworkError: see docs",
+        ] {
+            assert_eq!(detect_level(line), LogLevel::Unknown, "{line}");
         }
     }
 
