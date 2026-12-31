@@ -386,8 +386,8 @@ fn description(schema: &Value) -> Option<String> {
 }
 
 const ACRONYMS: &[&str] = &[
-    "ui", "api", "url", "urls", "yaml", "json", "mcp", "tls", "oidc", "id", "ids", "ai", "cpu",
-    "dns", "http", "https", "ssh", "pdb", "crd", "crds", "ttl", "acp", "cli", "uri",
+    "ansi", "ui", "api", "url", "urls", "yaml", "json", "mcp", "tls", "oidc", "id", "ids", "ai",
+    "cpu", "dns", "http", "https", "ssh", "pdb", "crd", "crds", "ttl", "acp", "cli", "uri",
 ];
 
 /// `scrollback_lines` → "Scrollback lines", `ui_font_size` → "UI font size".
@@ -552,6 +552,7 @@ mod tests {
     fn titles() {
         assert_eq!(title("scrollback_lines"), "Scrollback lines");
         assert_eq!(title("yaml_editor"), "YAML editor");
+        assert_eq!(title("ansi_colors"), "ANSI colors");
         assert_eq!(section_title("argocd"), "Argo CD");
     }
 }

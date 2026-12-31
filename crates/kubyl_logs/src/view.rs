@@ -47,6 +47,7 @@ use kubyl_core::{
 use kubyl_explorer::log_request::PendingPreviousLogs;
 use kubyl_kube::{ConnectionEvent, ConnectionManager};
 use kubyl_resources::{ResourceStores, StoreHandle, StoreKey};
+use kubyl_settings::Settings;
 use kubyl_ui::{
     ActiveColors, Button, Chip, Colors, EmptyState, FilterChip, Icon, IconButton, IconName,
     LiveIndicator, dropdown_button, fonts, h_flex, sizes, truncate_middle, u, v_flex, view_bar,
@@ -522,7 +523,7 @@ impl LogsView {
         });
         let kind = kind_label(&target.gvr.resource);
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let settings = kubyl_settings::Settings::get::<LogsSettings>(cx).clone();
+        let settings = Settings::get::<LogsSettings>(cx).clone();
         let mut subscriptions = vec![cx.subscribe_in(
             &search_input,
             window,
@@ -627,6 +628,9 @@ impl LogsView {
             this.phase = Phase::Failed("nothing to show".into());
         }
         this.take_pending_search(window, cx);
+        // `logs.ansi_colors` applies to open views.
+        this._subscriptions
+            .push(cx.observe_global::<Settings>(|_, cx| cx.notify()));
         // An open view switches when asked for the previous instance (the crash card).
         this._subscriptions
             .push(cx.observe_global::<PendingPreviousLogs>(|this, cx| {
@@ -738,7 +742,7 @@ impl LogsView {
 
     /// Drops the lines and every derived structure (before a restart with new options).
     fn clear_lines(&mut self, cx: &mut Context<Self>) {
-        let capacity = kubyl_settings::Settings::get::<LogsSettings>(cx).ring_buffer_lines;
+        let capacity = Settings::get::<LogsSettings>(cx).ring_buffer_lines;
         self.ring = LogRingBuffer::new(capacity);
         self.level_counts = [0; LogLevel::ALL.len()];
         self.last_levels.clear();
@@ -1977,6 +1981,19 @@ impl LogsView {
         )
     }
 
+    /// The colors the program gave the line, unless `logs.ansi_colors` is off.
+    fn own_highlights(
+        &self,
+        line: &LogLine,
+        colors: &Colors,
+        cx: &App,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if line.spans.is_empty() || !Settings::get::<LogsSettings>(cx).ansi_colors {
+            return Vec::new();
+        }
+        ansi_highlights(&line.spans, colors)
+    }
+
     fn render_message(
         &self,
         line: &LogLine,
@@ -2002,7 +2019,7 @@ impl LogsView {
             }
             None => (
                 line.text.clone(),
-                ansi_highlights(&line.spans, colors),
+                self.own_highlights(line, colors, cx),
                 Vec::new(),
             ),
         };
@@ -3589,6 +3606,28 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn ansi_colors_can_be_turned_off(cx: &mut gpui::TestAppContext) {
+        let (_dir, window) = open_view(cx);
+        window
+            .update(cx, |view, _, cx| {
+                let (text, spans) = crate::ansi::parse("\x1b[31mERROR\x1b[0m boom");
+                let mut line = raw("p", &text);
+                line.spans = spans;
+                view.apply_events(vec![StreamEvent::Lines(vec![line])], cx);
+                let colors = Colors::graphite();
+                let highlights = |view: &LogsView, cx: &App| {
+                    let line = view.ring.iter().next().unwrap();
+                    assert_eq!(line.text, "ERROR boom");
+                    view.own_highlights(line, &colors, cx).len()
+                };
+                assert_eq!(highlights(view, cx), 1);
+                Settings::update::<LogsSettings>(cx, |logs| logs.ansi_colors = false);
+                assert_eq!(highlights(view, cx), 0);
+            })
+            .unwrap();
+    }
+
     fn raw(pod: &str, text: &str) -> RawLine {
         RawLine {
             pod: pod.into(),
@@ -3607,7 +3646,7 @@ mod tests {
             kubyl_core::init(cx);
             kubyl_settings::init_with_dir(cx, dir.path());
             kubyl_ui::init(cx);
-            kubyl_settings::Settings::register::<LogsSettings>(cx);
+            Settings::register::<LogsSettings>(cx);
             SessionRegistry::install(cx);
         });
         let window = cx.add_window(|window, cx| LogsView::new(None, window, cx));

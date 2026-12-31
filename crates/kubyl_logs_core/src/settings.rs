@@ -16,6 +16,8 @@ pub struct LogsSettings {
     pub timestamps: bool,
     /// Wrap long lines by default.
     pub wrap: bool,
+    /// Show the ANSI colors programs give their own output. Off shows it as plain text.
+    pub ansi_colors: bool,
     /// Follow (tail) new lines by default.
     pub follow: bool,
     /// Lines requested when a stream starts (`kubectl logs --tail`).
@@ -28,6 +30,7 @@ impl Default for LogsSettings {
             ring_buffer_lines: DEFAULT_CAPACITY,
             timestamps: true,
             wrap: false,
+            ansi_colors: true,
             follow: true,
             tail_lines: 1000,
         }
